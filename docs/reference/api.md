@@ -34,7 +34,11 @@ The spec is the full reference. A brief summary of the surfaces:
   `GET /v0/city/{cityName}/readiness`,
   `PATCH /v0/city/{cityName}` (suspend or resume).
 - **Health & readiness.** `GET /health`, `GET /v0/readiness`,
-  `GET /v0/provider-readiness`.
+  `GET /v0/provider-readiness`, and per city
+  `GET /v0/city/{cityName}/health/store`: 200 while the city can reach its
+  bead database, 503 `store_degraded` once a store's cache is cut off from
+  it. Use it as a readiness probe, never as a liveness probe: restarting a
+  city does not bring its database back.
 - **Agents.** `GET/POST` under `/v0/city/{cityName}/agents`, plus
   `GET/PATCH/DELETE` on `/v0/city/{cityName}/agent/{base}` and SSE
   `/v0/city/{cityName}/agent/{base}/output/stream`.
