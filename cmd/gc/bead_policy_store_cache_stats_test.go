@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -82,5 +84,59 @@ func TestBeadPolicyStoreReportsItsCacheStatsButNotLiveness(t *testing.T) {
 				t.Errorf("%T reports IsLive: the API's cache_not_live gate would then refuse city and rig reads (remote targets exit 1, the dashboard errors) while the cache primes", wrapped)
 			}
 		})
+	}
+}
+
+// scanFailingStore is a beads.Store whose List fails once failList is set, as
+// a backing store does when its database is unreachable.
+type scanFailingStore struct {
+	beads.Store
+	failList atomic.Bool
+}
+
+func (s *scanFailingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.failList.Load() {
+		return nil, errors.New("dial tcp db.example.com:3306: connect: connection refused")
+	}
+	return s.Store.List(q)
+}
+
+// A cache cut off from its database reports State "degraded" through the
+// bead-policy layer, while IsLive stays hidden. The layer's Stats forward is
+// how the API can tell "cut off from the database" from "not primed yet"
+// without reviving the cache_not_live gate on /status.
+func TestBeadPolicyStoreForwardsDegradedCacheState(t *testing.T) {
+	backing := &scanFailingStore{Store: beads.NewMemStore()}
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(t.Context()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	wrapped := wrapStoreWithBeadPolicies(cache, &config.City{})
+
+	reporter, ok := beads.As[cacheStatsReporter](wrapped)
+	if !ok {
+		t.Fatalf("%T does not report Stats", wrapped)
+	}
+	if got := reporter.Stats().State; got != "live" {
+		t.Fatalf("State before the outage = %q, want live", got)
+	}
+
+	backing.failList.Store(true)
+	for i := 0; i < 5; i++ {
+		cache.ReconcileNowForTest()
+	}
+
+	got := reporter.Stats()
+	if got.State != "degraded" {
+		t.Errorf("State after 5 failed re-scans = %q, want degraded", got.State)
+	}
+	if got.SyncFailures != 5 {
+		t.Errorf("SyncFailures = %d, want 5", got.SyncFailures)
+	}
+	if got.LastProblem == "" || got.LastProblemAt.IsZero() {
+		t.Errorf("LastProblem/LastProblemAt = %q/%v, want both set", got.LastProblem, got.LastProblemAt)
+	}
+	if _, ok := beads.As[beads.CacheLivenessReporter](wrapped); ok {
+		t.Errorf("%T reports IsLive: forwarding it would make the API refuse /status with cache_not_live during an outage and during every priming", wrapped)
 	}
 }
