@@ -1987,6 +1987,21 @@ export type HealthOutputBody = {
     version?: string;
 };
 
+export type HealthStoreOutputBody = {
+    /**
+     * City name.
+     */
+    city?: string;
+    /**
+     * ok: every bead store with a cache is live. priming: at least one cache is not primed yet (or only partly) and none is cut off from its database; the city answers reads from the database meanwhile, so this is still a 200. A cache cut off from its database is a 503 instead.
+     */
+    status: 'ok' | 'priming';
+    /**
+     * The city's work store first, then each rig's, in config order. Every entry is read from the in-memory bead cache; this endpoint never queries the database.
+     */
+    stores: Array<StoreReachability> | null;
+};
+
 export type HeartbeatEvent = {
     /**
      * ISO 8601 timestamp when the heartbeat was sent.
@@ -6555,6 +6570,41 @@ export type StoreProbeFailedPayload = {
      * Canonical scope root path of the failing probe.
      */
     scope: string;
+};
+
+export type StoreReachability = {
+    /**
+     * When the cache last took in fresh data from the database. Omitted when it never has.
+     */
+    last_fresh_at?: string;
+    /**
+     * The cache's last recorded problem, as the database client reported it. It can name the database's host and port.
+     */
+    last_problem?: string;
+    /**
+     * When the cache last recorded a problem with its database. Omitted when it has not.
+     */
+    last_problem_at?: string;
+    /**
+     * True while the cache's periodic re-scans are paused (the city is suspended with no session running); a paused cache cannot notice an outage.
+     */
+    refresh_paused: boolean;
+    /**
+     * Rig name when scope is rig.
+     */
+    rig?: string;
+    /**
+     * city: the city's own bead store. rig: a rig's bead store.
+     */
+    scope: 'city' | 'rig';
+    /**
+     * live: the cache serves reads. partial: primed with some data missing. uninitialized: not primed yet, or never primed because the database could not be reached at startup (see sync_failures and last_problem). degraded: five consecutive re-scans of the database failed (or one returned a partial result) and the cache is cut off from it. uncached: the store reports no cache. suspended: a suspended rig, whose store runs no cache and is not read.
+     */
+    state: 'live' | 'partial' | 'uninitialized' | 'degraded' | 'uncached' | 'suspended';
+    /**
+     * Consecutive failed re-scans of the database since the last successful one. A live cache can already show a nonzero count; degraded needs five.
+     */
+    sync_failures: number;
 };
 
 export type StoreRecoveredPayload = {
@@ -17137,6 +17187,48 @@ export type GetV0CityByCityNameHealthResponses = {
 };
 
 export type GetV0CityByCityNameHealthResponse = GetV0CityByCityNameHealthResponses[keyof GetV0CityByCityNameHealthResponses];
+
+export type GetV0CityByCityNameHealthStoreData = {
+    body?: never;
+    path: {
+        /**
+         * City name.
+         */
+        cityName: string;
+    };
+    query?: never;
+    url: '/v0/city/{cityName}/health/store';
+};
+
+export type GetV0CityByCityNameHealthStoreErrors = {
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+};
+
+export type GetV0CityByCityNameHealthStoreError = GetV0CityByCityNameHealthStoreErrors[keyof GetV0CityByCityNameHealthStoreErrors];
+
+export type GetV0CityByCityNameHealthStoreResponses = {
+    /**
+     * OK
+     */
+    200: HealthStoreOutputBody;
+};
+
+export type GetV0CityByCityNameHealthStoreResponse = GetV0CityByCityNameHealthStoreResponses[keyof GetV0CityByCityNameHealthStoreResponses];
 
 export type GetV0CityByCityNameMailData = {
     body?: never;

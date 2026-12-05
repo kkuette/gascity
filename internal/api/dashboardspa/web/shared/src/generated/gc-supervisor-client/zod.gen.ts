@@ -3779,6 +3779,30 @@ export const zStoreProbeFailedPayload = z.object({
     scope: z.string()
 });
 
+export const zStoreReachability = z.object({
+    last_fresh_at: z.iso.datetime().optional(),
+    last_problem: z.string().optional(),
+    last_problem_at: z.iso.datetime().optional(),
+    refresh_paused: z.boolean(),
+    rig: z.string().optional(),
+    scope: z.enum(['city', 'rig']),
+    state: z.enum([
+        'live',
+        'partial',
+        'uninitialized',
+        'degraded',
+        'uncached',
+        'suspended'
+    ]),
+    sync_failures: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
+export const zHealthStoreOutputBody = z.object({
+    city: z.string().optional(),
+    status: z.enum(['ok', 'priming']),
+    stores: z.array(zStoreReachability).nullable()
+});
+
 export const zStoreRecoveredPayload = z.object({
     class: z.string().optional(),
     scope: z.string()
@@ -10841,6 +10865,15 @@ export const zGetV0CityByCityNameHealthPath = z.object({
  * OK
  */
 export const zGetV0CityByCityNameHealthResponse = zHealthOutputBody;
+
+export const zGetV0CityByCityNameHealthStorePath = z.object({
+    cityName: z.string().min(1).regex(/\S/)
+});
+
+/**
+ * OK
+ */
+export const zGetV0CityByCityNameHealthStoreResponse = zHealthStoreOutputBody;
 
 export const zGetV0CityByCityNameMailPath = z.object({
     cityName: z.string().min(1).regex(/\S/)

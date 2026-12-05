@@ -4969,6 +4969,41 @@
         ],
         "type": "object"
       },
+      "HealthStoreOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "city": {
+            "description": "City name.",
+            "type": "string"
+          },
+          "status": {
+            "description": "ok: every bead store with a cache is live. priming: at least one cache is not primed yet (or only partly) and none is cut off from its database; the city answers reads from the database meanwhile, so this is still a 200. A cache cut off from its database is a 503 instead.",
+            "enum": [
+              "ok",
+              "priming"
+            ],
+            "examples": [
+              "ok"
+            ],
+            "type": "string"
+          },
+          "stores": {
+            "description": "The city's work store first, then each rig's, in config order. Every entry is read from the in-memory bead cache; this endpoint never queries the database.",
+            "items": {
+              "$ref": "#/components/schemas/StoreReachability"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "stores"
+        ],
+        "type": "object"
+      },
       "HeartbeatEvent": {
         "additionalProperties": false,
         "properties": {
@@ -14740,6 +14775,65 @@
         "required": [
           "scope",
           "probe"
+        ],
+        "type": "object"
+      },
+      "StoreReachability": {
+        "additionalProperties": false,
+        "properties": {
+          "last_fresh_at": {
+            "description": "When the cache last took in fresh data from the database. Omitted when it never has.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_problem": {
+            "description": "The cache's last recorded problem, as the database client reported it. It can name the database's host and port.",
+            "type": "string"
+          },
+          "last_problem_at": {
+            "description": "When the cache last recorded a problem with its database. Omitted when it has not.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "refresh_paused": {
+            "description": "True while the cache's periodic re-scans are paused (the city is suspended with no session running); a paused cache cannot notice an outage.",
+            "type": "boolean"
+          },
+          "rig": {
+            "description": "Rig name when scope is rig.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "city: the city's own bead store. rig: a rig's bead store.",
+            "enum": [
+              "city",
+              "rig"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "description": "live: the cache serves reads. partial: primed with some data missing. uninitialized: not primed yet, or never primed because the database could not be reached at startup (see sync_failures and last_problem). degraded: five consecutive re-scans of the database failed (or one returned a partial result) and the cache is cut off from it. uncached: the store reports no cache. suspended: a suspended rig, whose store runs no cache and is not read.",
+            "enum": [
+              "live",
+              "partial",
+              "uninitialized",
+              "degraded",
+              "uncached",
+              "suspended"
+            ],
+            "type": "string"
+          },
+          "sync_failures": {
+            "description": "Consecutive failed re-scans of the database since the last successful one. A live cache can already show a nonzero count; degraded needs five.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scope",
+          "state",
+          "sync_failures",
+          "refresh_paused"
         ],
         "type": "object"
       },
@@ -44992,6 +45086,104 @@
           }
         },
         "summary": "Get v0 city by city name health"
+      }
+    },
+    "/v0/city/{cityName}/health/store": {
+      "get": {
+        "description": "Reports whether the city can still reach its bead database, from the state of the in-memory bead caches over it (the city's work store and each rig's). It never queries the database.\n\n200 with status \"ok\": every bead store with a cache is live. 200 with status \"priming\": a cache is not primed yet, or only partly, and none is cut off from the database; the city answers reads from the database meanwhile. 503 store-unavailable with a detail starting \"store_degraded:\": a cache has lost its database (five consecutive failed re-scans, or one partial result), and errors[] names each such store with when it was last fresh and the last problem it recorded. One rig's outage makes the whole city answer 503, so a probe on this endpoint takes the city out of service for it; stores[] on a 200 and errors[] on a 503 say which store. A suspended rig is listed as \"suspended\" and does not count. GET /status and GET /health are unchanged.\n\nThis is a readiness signal, not a liveness signal. Do not use it as a liveness probe or to decide to restart the city: restarting does not bring the database back, and it discards the cache. Use GET /health for liveness.\n\nTiming, as read from the cache's re-scan loop and not measured. It flips to 503 after five failed re-scans. The first failed re-scan comes within one scan interval (30 s for a small city, up to 120 s for a large one), then four retries wait 4, 8, 16 and 32 s (60 s) plus the time each failed read takes: roughly 1 to 2 minutes when the connection is refused, and up to about 12 minutes when packets are dropped, since a read can take up to 120 s to time out. It returns to 200 on the first successful re-scan after the database is back, which waits out the retry backoff (up to 10 minutes after a long outage) and does not hurry for requests. A database that is unreachable from the controller's start leaves its cache \"uninitialized\" and never \"degraded\": the endpoint answers 200 \"priming\", with sync_failures and last_problem set in stores[]. A cache whose re-scans are paused (refresh_paused) cannot notice an outage.\n\nlast_problem is the database client's own error text and can name the database's host and port. The route is served under the same read authentication as the other /v0/city/{cityName} routes: a probe without credentials gets the 401 those routes give.",
+        "operationId": "get-v0-city-by-city-name-health-store",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStoreOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name health store"
       }
     },
     "/v0/city/{cityName}/mail": {

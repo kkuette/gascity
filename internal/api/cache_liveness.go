@@ -4,6 +4,7 @@ import (
 	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // livenessClock is the clock cacheAgeSeconds reads to compute cache age. It is
@@ -156,4 +157,74 @@ func cacheAgeSeconds[H apiClassStore](store H) cacheFreshness {
 			State:     state,
 		},
 	}
+}
+
+// Store reachability states beyond the cache's own (live, partial, degraded,
+// uninitialized): a store that reports no cache, and a suspended rig's store,
+// which runs none.
+const (
+	storeStateUncached  = "uncached"
+	storeStateSuspended = "suspended"
+	storeStateDegraded  = "degraded"
+)
+
+// storeReachability projects one store's bead-cache statistics into the entry
+// GET /v0/city/{cityName}/health/store reports (Stats, which a CachingStore
+// and the controller's bead-policy layer over one report, reached through
+// beads.As). It reads values only and judges nothing: the state is the
+// cache's own, and the cache decides when it counts as degraded. A store that
+// reports no cache stats, or empty ones, is "uncached".
+func storeReachability[H apiClassStore](scope, rig string, store H) StoreReachability {
+	out := StoreReachability{Scope: scope, Rig: rig, State: storeStateUncached}
+	sr, ok := classAs[beads.CacheStatsReporter](store)
+	if !ok {
+		return out
+	}
+	s := sr.Stats()
+	if s.State == "" {
+		return out
+	}
+	out.State = s.State
+	out.SyncFailures = s.SyncFailures
+	out.LastProblem = s.LastProblem
+	out.RefreshPaused = s.ReconcilePaused
+	if !s.LastFreshAt.IsZero() {
+		t := s.LastFreshAt
+		out.LastFreshAt = &t
+	}
+	if !s.LastProblemAt.IsZero() {
+		t := s.LastProblemAt
+		out.LastProblemAt = &t
+	}
+	return out
+}
+
+// cityStoreReachability reports the city's bead-store reachability: the city
+// work store's entry first, then one per rig in the order the stores list
+// them. A rig named in suspended gets the "suspended" state without its store
+// being read: its store runs no cache, so its stats say nothing about the
+// database. It returns the entries and the verdict over them: "degraded" when
+// any cache is cut off from its database, else "priming" when any cache is not
+// live yet, else "ok". Stores that report no cache and suspended rigs do not
+// count toward the verdict.
+func cityStoreReachability(stores storeref.Stores, suspended map[string]bool) (string, []StoreReachability) {
+	entries := []StoreReachability{storeReachability("city", "", stores.Work())}
+	for _, rig := range stores.Rigs() {
+		if suspended[rig.Name] {
+			entries = append(entries, StoreReachability{Scope: "rig", Rig: rig.Name, State: storeStateSuspended})
+			continue
+		}
+		entries = append(entries, storeReachability("rig", rig.Name, rig.Work))
+	}
+	verdict := "ok"
+	for _, e := range entries {
+		switch e.State {
+		case storeStateDegraded:
+			return storeStateDegraded, entries
+		case "live", storeStateUncached, storeStateSuspended:
+		default: // partial, uninitialized
+			verdict = "priming"
+		}
+	}
+	return verdict, entries
 }

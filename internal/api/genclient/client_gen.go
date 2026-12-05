@@ -540,6 +540,24 @@ func (e EventRotateArchiveCompressionStatus) Valid() bool {
 	}
 }
 
+// Defines values for HealthStoreOutputBodyStatus.
+const (
+	Ok      HealthStoreOutputBodyStatus = "ok"
+	Priming HealthStoreOutputBodyStatus = "priming"
+)
+
+// Valid indicates whether the value is a known member of the HealthStoreOutputBodyStatus enum.
+func (e HealthStoreOutputBodyStatus) Valid() bool {
+	switch e {
+	case Ok:
+		return true
+	case Priming:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsRecordingDegradedPayloadGate.
 const (
 	OpsContent   OpsRecordingDegradedPayloadGate = "ops.content"
@@ -1607,16 +1625,16 @@ func (e SlingChildOutcomeOutcome) Valid() bool {
 
 // Defines values for SlingResponseStatus.
 const (
-	Partial SlingResponseStatus = "partial"
-	Slung   SlingResponseStatus = "slung"
+	SlingResponseStatusPartial SlingResponseStatus = "partial"
+	SlingResponseStatusSlung   SlingResponseStatus = "slung"
 )
 
 // Valid indicates whether the value is a known member of the SlingResponseStatus enum.
 func (e SlingResponseStatus) Valid() bool {
 	switch e {
-	case Partial:
+	case SlingResponseStatusPartial:
 		return true
-	case Slung:
+	case SlingResponseStatusSlung:
 		return true
 	default:
 		return false
@@ -1725,6 +1743,54 @@ func (e StatusConditionalWritesOrigin) Valid() bool {
 	case Config:
 		return true
 	case Env:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StoreReachabilityScope.
+const (
+	City StoreReachabilityScope = "city"
+	Rig  StoreReachabilityScope = "rig"
+)
+
+// Valid indicates whether the value is a known member of the StoreReachabilityScope enum.
+func (e StoreReachabilityScope) Valid() bool {
+	switch e {
+	case City:
+		return true
+	case Rig:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StoreReachabilityState.
+const (
+	StoreReachabilityStateDegraded      StoreReachabilityState = "degraded"
+	StoreReachabilityStateLive          StoreReachabilityState = "live"
+	StoreReachabilityStatePartial       StoreReachabilityState = "partial"
+	StoreReachabilityStateSuspended     StoreReachabilityState = "suspended"
+	StoreReachabilityStateUncached      StoreReachabilityState = "uncached"
+	StoreReachabilityStateUninitialized StoreReachabilityState = "uninitialized"
+)
+
+// Valid indicates whether the value is a known member of the StoreReachabilityState enum.
+func (e StoreReachabilityState) Valid() bool {
+	switch e {
+	case StoreReachabilityStateDegraded:
+		return true
+	case StoreReachabilityStateLive:
+		return true
+	case StoreReachabilityStatePartial:
+		return true
+	case StoreReachabilityStateSuspended:
+		return true
+	case StoreReachabilityStateUncached:
+		return true
+	case StoreReachabilityStateUninitialized:
 		return true
 	default:
 		return false
@@ -3835,6 +3901,21 @@ type HealthOutputBody struct {
 	// Version Server version.
 	Version *string `json:"version,omitempty"`
 }
+
+// HealthStoreOutputBody defines model for HealthStoreOutputBody.
+type HealthStoreOutputBody struct {
+	// City City name.
+	City *string `json:"city,omitempty"`
+
+	// Status ok: every bead store with a cache is live. priming: at least one cache is not primed yet (or only partly) and none is cut off from its database; the city answers reads from the database meanwhile, so this is still a 200. A cache cut off from its database is a 503 instead.
+	Status HealthStoreOutputBodyStatus `json:"status"`
+
+	// Stores The city's work store first, then each rig's, in config order. Every entry is read from the in-memory bead cache; this endpoint never queries the database.
+	Stores *[]StoreReachability `json:"stores"`
+}
+
+// HealthStoreOutputBodyStatus ok: every bead store with a cache is live. priming: at least one cache is not primed yet (or only partly) and none is cut off from its database; the city answers reads from the database meanwhile, so this is still a 200. A cache cut off from its database is a 503 instead.
+type HealthStoreOutputBodyStatus string
 
 // HeartbeatEvent defines model for HeartbeatEvent.
 type HeartbeatEvent struct {
@@ -7644,6 +7725,39 @@ type StoreProbeFailedPayload struct {
 	// Scope Canonical scope root path of the failing probe.
 	Scope string `json:"scope"`
 }
+
+// StoreReachability defines model for StoreReachability.
+type StoreReachability struct {
+	// LastFreshAt When the cache last took in fresh data from the database. Omitted when it never has.
+	LastFreshAt *time.Time `json:"last_fresh_at,omitempty"`
+
+	// LastProblem The cache's last recorded problem, as the database client reported it. It can name the database's host and port.
+	LastProblem *string `json:"last_problem,omitempty"`
+
+	// LastProblemAt When the cache last recorded a problem with its database. Omitted when it has not.
+	LastProblemAt *time.Time `json:"last_problem_at,omitempty"`
+
+	// RefreshPaused True while the cache's periodic re-scans are paused (the city is suspended with no session running); a paused cache cannot notice an outage.
+	RefreshPaused bool `json:"refresh_paused"`
+
+	// Rig Rig name when scope is rig.
+	Rig *string `json:"rig,omitempty"`
+
+	// Scope city: the city's own bead store. rig: a rig's bead store.
+	Scope StoreReachabilityScope `json:"scope"`
+
+	// State live: the cache serves reads. partial: primed with some data missing. uninitialized: not primed yet, or never primed because the database could not be reached at startup (see sync_failures and last_problem). degraded: five consecutive re-scans of the database failed (or one returned a partial result) and the cache is cut off from it. uncached: the store reports no cache. suspended: a suspended rig, whose store runs no cache and is not read.
+	State StoreReachabilityState `json:"state"`
+
+	// SyncFailures Consecutive failed re-scans of the database since the last successful one. A live cache can already show a nonzero count; degraded needs five.
+	SyncFailures int64 `json:"sync_failures"`
+}
+
+// StoreReachabilityScope city: the city's own bead store. rig: a rig's bead store.
+type StoreReachabilityScope string
+
+// StoreReachabilityState live: the cache serves reads. partial: primed with some data missing. uninitialized: not primed yet, or never primed because the database could not be reached at startup (see sync_failures and last_problem). degraded: five consecutive re-scans of the database failed (or one returned a partial result) and the cache is cut off from it. uncached: the store reports no cache. suspended: a suspended rig, whose store runs no cache and is not read.
+type StoreReachabilityState string
 
 // StoreRecoveredPayload defines model for StoreRecoveredPayload.
 type StoreRecoveredPayload struct {
@@ -26801,6 +26915,9 @@ type ClientInterface interface {
 	// GetV0CityByCityNameHealth request
 	GetV0CityByCityNameHealth(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetV0CityByCityNameHealthStore request
+	GetV0CityByCityNameHealthStore(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetV0CityByCityNameMail request
 	GetV0CityByCityNameMail(ctx context.Context, cityName string, params *GetV0CityByCityNameMailParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -28309,6 +28426,18 @@ func (c *Client) PostV0CityByCityNameFormulasByNameValidateWithBody(ctx context.
 
 func (c *Client) GetV0CityByCityNameHealth(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetV0CityByCityNameHealthRequest(c.Server, cityName)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetV0CityByCityNameHealthStore(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameHealthStoreRequest(c.Server, cityName)
 	if err != nil {
 		return nil, err
 	}
@@ -34539,6 +34668,40 @@ func NewGetV0CityByCityNameHealthRequest(server string, cityName string) (*http.
 	}
 
 	operationPath := fmt.Sprintf("/v0/city/%s/health", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetV0CityByCityNameHealthStoreRequest generates requests for GetV0CityByCityNameHealthStore
+func NewGetV0CityByCityNameHealthStoreRequest(server string, cityName string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/health/store", pathParam0)
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -41521,6 +41684,9 @@ type ClientWithResponsesInterface interface {
 	// GetV0CityByCityNameHealthWithResponse request
 	GetV0CityByCityNameHealthWithResponse(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameHealthResponse, error)
 
+	// GetV0CityByCityNameHealthStoreWithResponse request
+	GetV0CityByCityNameHealthStoreWithResponse(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameHealthStoreResponse, error)
+
 	// GetV0CityByCityNameMailWithResponse request
 	GetV0CityByCityNameMailWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameMailParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameMailResponse, error)
 
@@ -43830,6 +43996,32 @@ func (r GetV0CityByCityNameHealthResponse) Status() string {
 
 // StatusCode returns HTTPResponse.StatusCode
 func (r GetV0CityByCityNameHealthResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+type GetV0CityByCityNameHealthStoreResponse struct {
+	Body                      []byte
+	HTTPResponse              *http.Response
+	JSON200                   *HealthStoreOutputBody
+	ApplicationproblemJSON404 *ErrorModel
+	ApplicationproblemJSON422 *ErrorModel
+	ApplicationproblemJSON500 *ErrorModel
+	ApplicationproblemJSON503 *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameHealthStoreResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameHealthStoreResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -47474,6 +47666,15 @@ func (c *ClientWithResponses) GetV0CityByCityNameHealthWithResponse(ctx context.
 		return nil, err
 	}
 	return ParseGetV0CityByCityNameHealthResponse(rsp)
+}
+
+// GetV0CityByCityNameHealthStoreWithResponse request returning *GetV0CityByCityNameHealthStoreResponse
+func (c *ClientWithResponses) GetV0CityByCityNameHealthStoreWithResponse(ctx context.Context, cityName string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameHealthStoreResponse, error) {
+	rsp, err := c.GetV0CityByCityNameHealthStore(ctx, cityName, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameHealthStoreResponse(rsp)
 }
 
 // GetV0CityByCityNameMailWithResponse request returning *GetV0CityByCityNameMailResponse
@@ -53084,6 +53285,60 @@ func ParseGetV0CityByCityNameHealthResponse(rsp *http.Response) (*GetV0CityByCit
 			return nil, err
 		}
 		response.ApplicationproblemJSON500 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetV0CityByCityNameHealthStoreResponse parses an HTTP response from a GetV0CityByCityNameHealthStoreWithResponse call
+func ParseGetV0CityByCityNameHealthStoreResponse(rsp *http.Response) (*GetV0CityByCityNameHealthStoreResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameHealthStoreResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest HealthStoreOutputBody
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
 
 	}
 

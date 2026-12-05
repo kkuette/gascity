@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -1463,3 +1464,84 @@ func (s *Server) humaHandleHealth(_ context.Context, _ *HealthInput) (*HealthOut
 	out.Body.UptimeSec = uptime
 	return out, nil
 }
+
+// HealthStoreInput is the Huma input for GET /v0/city/{cityName}/health/store.
+type HealthStoreInput struct {
+	CityScope
+}
+
+// humaHandleHealthStore is the Huma-typed handler for GET
+// /v0/city/{cityName}/health/store. It reports whether the city can still
+// reach its bead database, from the state of the in-memory bead caches over
+// it: 200 while none is cut off from the database, 503 store_degraded once one
+// is. It never queries the database. GET /status keeps its own gate and is not
+// touched by this verdict.
+func (s *Server) humaHandleHealthStore(_ context.Context, _ *HealthStoreInput) (*HealthStoreOutput, error) {
+	verdict, entries := cityStoreReachability(s.state.Stores(), s.loadCacheColdRigs())
+	if verdict == storeStateDegraded {
+		return nil, storeDegradedError(entries)
+	}
+	out := &HealthStoreOutput{}
+	out.Body.Status = verdict
+	out.Body.City = s.state.CityName()
+	out.Body.Stores = entries
+	return out, nil
+}
+
+// storeDegradedError is the 503 for a city with a bead store cut off from its
+// database. Its detail does not start with "cache_not_live:", so
+// internal/api.Client does not take it for the fallbackable priming refusal:
+// retrying through another path does not bring the database back. errors[]
+// carries one entry per degraded store.
+func storeDegradedError(entries []StoreReachability) error {
+	var details []*huma.ErrorDetail
+	for _, e := range entries {
+		if e.State != storeStateDegraded {
+			continue
+		}
+		location := "stores.city"
+		if e.Scope == "rig" {
+			location = "stores.rig." + e.Rig
+		}
+		details = append(details, &huma.ErrorDetail{
+			Message:  degradedStoreMessage(e),
+			Location: location,
+			Value:    e.SyncFailures,
+		})
+	}
+	detail := fmt.Sprintf("store_degraded: %d of %d bead stores cut off from their database", len(details), len(entries))
+	if len(details) == 1 {
+		detail = fmt.Sprintf("store_degraded: 1 of %d bead stores cut off from its database", len(entries))
+	}
+	for _, d := range details {
+		detail += "; " + d.Location + ": " + d.Message
+	}
+	return apierr.StoreUnavailable.With(detail, details...)
+}
+
+// degradedStoreMessage says since when and why one store is cut off.
+func degradedStoreMessage(e StoreReachability) string {
+	since := "never fresh"
+	if e.LastFreshAt != nil {
+		since = "last fresh " + e.LastFreshAt.UTC().Format(time.RFC3339)
+	}
+	msg := fmt.Sprintf("%s, %d failed re-scans", since, e.SyncFailures)
+	if e.LastProblem != "" {
+		msg += ", last problem: " + e.LastProblem
+	}
+	return msg
+}
+
+// healthStoreDescription is the published contract of GET
+// /v0/city/{cityName}/health/store: what the probe means, what it must not be
+// used for, and how long it takes to flip. The timings are read from the bead
+// cache's re-scan loop, not measured.
+const healthStoreDescription = `Reports whether the city can still reach its bead database, from the state of the in-memory bead caches over it (the city's work store and each rig's). It never queries the database.
+
+200 with status "ok": every bead store with a cache is live. 200 with status "priming": a cache is not primed yet, or only partly, and none is cut off from the database; the city answers reads from the database meanwhile. 503 store-unavailable with a detail starting "store_degraded:": a cache has lost its database (five consecutive failed re-scans, or one partial result), and errors[] names each such store with when it was last fresh and the last problem it recorded. One rig's outage makes the whole city answer 503, so a probe on this endpoint takes the city out of service for it; stores[] on a 200 and errors[] on a 503 say which store. A suspended rig is listed as "suspended" and does not count. GET /status and GET /health are unchanged.
+
+This is a readiness signal, not a liveness signal. Do not use it as a liveness probe or to decide to restart the city: restarting does not bring the database back, and it discards the cache. Use GET /health for liveness.
+
+Timing, as read from the cache's re-scan loop and not measured. It flips to 503 after five failed re-scans. The first failed re-scan comes within one scan interval (30 s for a small city, up to 120 s for a large one), then four retries wait 4, 8, 16 and 32 s (60 s) plus the time each failed read takes: roughly 1 to 2 minutes when the connection is refused, and up to about 12 minutes when packets are dropped, since a read can take up to 120 s to time out. It returns to 200 on the first successful re-scan after the database is back, which waits out the retry backoff (up to 10 minutes after a long outage) and does not hurry for requests. A database that is unreachable from the controller's start leaves its cache "uninitialized" and never "degraded": the endpoint answers 200 "priming", with sync_failures and last_problem set in stores[]. A cache whose re-scans are paused (refresh_paused) cannot notice an outage.
+
+last_problem is the database client's own error text and can name the database's host and port. The route is served under the same read authentication as the other /v0/city/{cityName} routes: a probe without credentials gets the 401 those routes give.`
