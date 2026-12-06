@@ -145,6 +145,72 @@ func TestResolveTemplateCarriesSelectedAndCityK8SIdentities(t *testing.T) {
 		}
 	})
 
+	// session = "tmux" names the transport, not the runtime: the hybrid and
+	// k8s providers still route the session by name, so the pod must carry the
+	// store identity it verifies.
+	t.Run("tmux transport under hybrid city provider receives pod store identity", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "")
+		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test", Session: config.SessionTransportTmux}
+		p := params()
+		p.sessionProvider = "hybrid"
+		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if got := tp.Env["GC_STORE_ROOT"]; got != cityPath {
+			t.Errorf("GC_STORE_ROOT = %q, want %q", got, cityPath)
+		}
+		if got := tp.Env["GC_K8S_CITY_STORE_ROOT"]; got != cityPath {
+			t.Errorf("GC_K8S_CITY_STORE_ROOT = %q, want %q", got, cityPath)
+		}
+	})
+
+	t.Run("tmux transport under GC_SESSION hybrid receives pod store identity", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "hybrid")
+		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test", Session: config.SessionTransportTmux}
+		p := params()
+		p.sessionProvider = ""
+		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if got := tp.Env["GC_STORE_ROOT"]; got != cityPath {
+			t.Errorf("GC_STORE_ROOT = %q, want %q", got, cityPath)
+		}
+	})
+
+	t.Run("tmux transport under a tmux city provider gets no pod store identity", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "")
+		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test", Session: config.SessionTransportTmux}
+		p := params()
+		p.sessionProvider = ""
+		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if got := tp.Env["GC_K8S_CITY_STORE_ROOT"]; got != "" {
+			t.Errorf("GC_K8S_CITY_STORE_ROOT = %q, want empty for a local tmux session", got)
+		}
+	})
+
+	t.Run("acp transport under hybrid city provider gets no pod store identity", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "")
+		supportsACP := true
+		cfgACP := *cfg
+		cfgACP.Providers = map[string]config.ProviderSpec{"test": {Command: "echo", PromptMode: "none", SupportsACP: &supportsACP}}
+		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test", Session: config.SessionTransportACP}
+		p := params()
+		p.providers = cfgACP.Providers
+		p.sessionProvider = "hybrid"
+		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		if got := tp.Env["GC_K8S_CITY_STORE_ROOT"]; got != "" {
+			t.Errorf("GC_K8S_CITY_STORE_ROOT = %q, want empty for an ACP session", got)
+		}
+	})
+
 	t.Run("HQ worker receives HQ identity", func(t *testing.T) {
 		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test"}
 		tp, err := resolveTemplate(params(), agent, agent.QualifiedName(), nil)

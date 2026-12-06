@@ -389,8 +389,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	storeScopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 	sessionRigRoot := rigRoot
 	// Any session that can land in a pod needs the store identity pods verify.
-	podSession := sessionProviderUsesK8sPods(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)) ||
-		(strings.TrimSpace(cfgAgent.Session) == "" && sessionProviderUsesK8sPods(strings.TrimSpace(os.Getenv("GC_SESSION"))))
+	podSession := agentSessionCanLandInPod(cfgAgent.Session, p.sessionProvider, strings.TrimSpace(os.Getenv("GC_SESSION")))
 	if podSession {
 		if samePath(storeScopeRoot, p.cityPath) {
 			sessionRigRoot = ""
@@ -1158,6 +1157,27 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 }
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
+
+// agentSessionCanLandInPod reports whether the session provider routing can
+// send an agent's session to a Kubernetes pod, which is what decides whether
+// the session needs the store identity pods verify. agentSession is the
+// agent's session transport field; configProvider and envProvider are the
+// city's [session] provider and the GC_SESSION override.
+//
+// A tmux transport ("" or "tmux") is still routed by the city's session
+// provider, and hybrid and k8s send it to a pod, so the city provider decides.
+// An ACP session runs as a local process outside that routing.
+func agentSessionCanLandInPod(agentSession, configProvider, envProvider string) bool {
+	agentSession = strings.TrimSpace(agentSession)
+	if sessionProviderUsesK8sPods(effectiveSessionProvider(agentSession, configProvider)) {
+		return true
+	}
+	if agentSession != "" && agentSession != config.SessionTransportTmux {
+		return false
+	}
+	return sessionProviderUsesK8sPods(strings.TrimSpace(configProvider)) ||
+		sessionProviderUsesK8sPods(strings.TrimSpace(envProvider))
+}
 
 // sessionProviderUsesK8sPods reports whether a session provider can run sessions
 // in generated Kubernetes pods.
