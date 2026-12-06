@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -808,4 +809,291 @@ func statusPartialErrorsContain(errors []string, substr string) bool {
 		}
 	}
 	return false
+}
+
+// outageStore is a backing store whose reads fail while down is set, as they do
+// when its database is unreachable.
+type outageStore struct {
+	beads.Store
+	down atomic.Bool
+}
+
+func (s *outageStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.down.Load() {
+		return nil, errors.New("dial tcp db.example.com:3306: connect: connection refused")
+	}
+	return s.Store.List(q)
+}
+
+// policyLayerCache is what the API sees over a city or rig cache in
+// production: the controller's bead-policy layer forwards the cache's Stats
+// and deliberately hides IsLive (cmd/gc/bead_policy_store_cache_stats.go, which
+// has its own test of exactly that). Over a bare CachingStore GET /status
+// would answer 503 cache_not_live once the cache degrades, which the
+// controller never lets it do.
+type policyLayerCache struct {
+	beads.Store
+	cache *beads.CachingStore
+}
+
+func (p policyLayerCache) Stats() beads.CacheStats { return p.cache.Stats() }
+
+// outageCity is a fake city whose work store is a real CachingStore over a
+// backing store a test can cut off. prime says whether the cache is primed
+// while the backing store is still reachable.
+type outageCity struct {
+	state   *fakeState
+	cache   *beads.CachingStore
+	backing *outageStore
+	h       http.Handler
+}
+
+func newOutageCity(t *testing.T, prime bool) *outageCity {
+	t.Helper()
+	backing := &outageStore{Store: beads.NewMemStore()}
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if prime {
+		if err := cache.Prime(t.Context()); err != nil {
+			t.Fatalf("Prime: %v", err)
+		}
+	}
+	state := newFakeState(t)
+	state.cityBeadStore = policyLayerCache{Store: cache, cache: cache}
+	return &outageCity{state: state, cache: cache, backing: backing, h: newTestCityHandler(t, state)}
+}
+
+// rescan runs n re-scans of the backing store.
+func (c *outageCity) rescan(n int) {
+	for i := 0; i < n; i++ {
+		c.cache.ReconcileNowForTest()
+	}
+}
+
+func (c *outageCity) get(t *testing.T, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c.h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, cityURL(c.state, path), nil))
+	return rec
+}
+
+// healthStoreBody is the 200 body of GET /health/store.
+type healthStoreBody struct {
+	Status string              `json:"status"`
+	City   string              `json:"city"`
+	Stores []StoreReachability `json:"stores"`
+}
+
+func decodeHealthStore(t *testing.T, rec *httptest.ResponseRecorder) healthStoreBody {
+	t.Helper()
+	var body healthStoreBody
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return body
+}
+
+func (c *outageCity) wantHealthStore200(t *testing.T, wantStatus, wantCityState string) healthStoreBody {
+	t.Helper()
+	rec := c.get(t, "/health/store")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health/store = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	body := decodeHealthStore(t, rec)
+	if body.Status != wantStatus {
+		t.Errorf("status = %q, want %q", body.Status, wantStatus)
+	}
+	if len(body.Stores) == 0 || body.Stores[0].Scope != "city" || body.Stores[0].State != wantCityState {
+		t.Fatalf("stores = %+v, want the city's first, in state %q", body.Stores, wantCityState)
+	}
+	return body
+}
+
+// healthStoreProblem is the problem+json of a refused GET /health/store.
+type healthStoreProblem struct {
+	Code   string `json:"code"`
+	Status int    `json:"status"`
+	Detail string `json:"detail"`
+	Errors []struct {
+		Message  string `json:"message"`
+		Location string `json:"location"`
+		Value    any    `json:"value"`
+	} `json:"errors"`
+}
+
+func TestHandleHealthStore_LiveStore200(t *testing.T) {
+	c := newOutageCity(t, true)
+	body := c.wantHealthStore200(t, "ok", "live")
+	if body.City != "test-city" {
+		t.Errorf("city = %q, want test-city", body.City)
+	}
+	if body.Stores[0].LastFreshAt == nil {
+		t.Error("a primed cache's entry has no last_fresh_at")
+	}
+	if body.Stores[0].SyncFailures != 0 {
+		t.Errorf("sync_failures = %d, want 0", body.Stores[0].SyncFailures)
+	}
+}
+
+// The probe flips on the cache's own threshold: four failed re-scans leave it
+// live, the fifth degrades it. A live cache with failures shows them in the
+// body without failing the probe.
+func TestHandleHealthStore_DegradedAfterFiveFailedRescans503(t *testing.T) {
+	c := newOutageCity(t, true)
+	c.backing.down.Store(true)
+
+	c.rescan(4)
+	body := c.wantHealthStore200(t, "ok", "live")
+	if body.Stores[0].SyncFailures != 4 {
+		t.Errorf("sync_failures after 4 failed re-scans = %d, want 4", body.Stores[0].SyncFailures)
+	}
+
+	c.rescan(1)
+	rec := c.get(t, "/health/store")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health/store after 5 failed re-scans = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "problem+json") {
+		t.Errorf("Content-Type = %q, want problem+json", ct)
+	}
+	var p healthStoreProblem
+	if err := json.NewDecoder(rec.Body).Decode(&p); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if p.Code != "store-unavailable" || p.Status != http.StatusServiceUnavailable {
+		t.Errorf("code/status = %q/%d, want store-unavailable/503", p.Code, p.Status)
+	}
+	if !strings.HasPrefix(p.Detail, "store_degraded:") {
+		t.Errorf("detail = %q, want the store_degraded: prefix", p.Detail)
+	}
+	if strings.HasPrefix(p.Detail, "cache_not_live:") {
+		t.Errorf("detail = %q: it must not read as the fallbackable cache_not_live refusal", p.Detail)
+	}
+	if len(p.Errors) != 1 {
+		t.Fatalf("errors = %+v, want one entry for the city's store", p.Errors)
+	}
+	e := p.Errors[0]
+	if e.Location != "stores.city" {
+		t.Errorf("errors[0].location = %q, want stores.city", e.Location)
+	}
+	for _, want := range []string{"last fresh ", "5 failed re-scans", "connection refused"} {
+		if !strings.Contains(e.Message, want) {
+			t.Errorf("errors[0].message = %q, want it to contain %q", e.Message, want)
+		}
+	}
+	if v, ok := e.Value.(float64); !ok || v != 5 {
+		t.Errorf("errors[0].value = %v, want 5 (sync_failures)", e.Value)
+	}
+}
+
+func TestHandleHealthStore_RecoversTo200(t *testing.T) {
+	c := newOutageCity(t, true)
+	c.backing.down.Store(true)
+	c.rescan(5)
+	if rec := c.get(t, "/health/store"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("precondition: GET /health/store = %d, want 503", rec.Code)
+	}
+
+	c.backing.down.Store(false)
+	c.rescan(1)
+	body := c.wantHealthStore200(t, "ok", "live")
+	if body.Stores[0].SyncFailures != 0 {
+		t.Errorf("sync_failures after the database returned = %d, want 0", body.Stores[0].SyncFailures)
+	}
+}
+
+// A cache that has not primed yet is the answer the upstream chose to keep
+// serving (it reads from its database meanwhile): 200, not a failure.
+func TestHandleHealthStore_PrimingIs200(t *testing.T) {
+	c := newOutageCity(t, false)
+	c.wantHealthStore200(t, "priming", "uninitialized")
+}
+
+// Pins a known limit: a cache that never primed because the database was
+// unreachable from the start is never "degraded" (the cache only degrades from
+// live or partial), so the probe stays 200 "priming" and the outage shows only
+// in sync_failures and last_problem. A change that makes the cache degrade
+// from uninitialized should break this test on purpose.
+func TestHandleHealthStore_NeverPrimedWithUnreachableDatabaseStaysPriming(t *testing.T) {
+	c := newOutageCity(t, false)
+	c.backing.down.Store(true)
+	c.rescan(7)
+
+	body := c.wantHealthStore200(t, "priming", "uninitialized")
+	if body.Stores[0].SyncFailures != 7 {
+		t.Errorf("sync_failures = %d, want 7", body.Stores[0].SyncFailures)
+	}
+	if !strings.Contains(body.Stores[0].LastProblem, "connection refused") {
+		t.Errorf("last_problem = %q, want the database error", body.Stores[0].LastProblem)
+	}
+}
+
+func TestHandleHealthStore_DegradedRig503(t *testing.T) {
+	c := newOutageCity(t, true)
+	rigBacking := &outageStore{Store: beads.NewMemStore()}
+	rigCache := beads.NewCachingStoreForTest(rigBacking, nil)
+	if err := rigCache.Prime(t.Context()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	c.state.stores["myrig"] = policyLayerCache{Store: rigCache, cache: rigCache}
+	rigBacking.down.Store(true)
+	for i := 0; i < 5; i++ {
+		rigCache.ReconcileNowForTest()
+	}
+
+	rec := c.get(t, "/health/store")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health/store = %d, want 503 for a degraded rig under a live city: %s", rec.Code, rec.Body.String())
+	}
+	var p healthStoreProblem
+	if err := json.NewDecoder(rec.Body).Decode(&p); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(p.Errors) != 1 || p.Errors[0].Location != "stores.rig.myrig" {
+		t.Errorf("errors = %+v, want one entry located at stores.rig.myrig", p.Errors)
+	}
+	if !strings.Contains(p.Detail, "stores.rig.myrig") {
+		t.Errorf("detail = %q, want it to name the rig", p.Detail)
+	}
+}
+
+// A suspended rig's store runs no cache. Its cache, never primed, would read
+// "uninitialized" and turn the verdict into "priming" forever if the handler
+// did not skip it by the effective suspension state.
+func TestHandleHealthStore_SuspendedRigIsListedAndIgnored(t *testing.T) {
+	c := newOutageCity(t, true)
+	rigCache := beads.NewCachingStoreForTest(beads.NewMemStore(), nil)
+	c.state.stores["myrig"] = policyLayerCache{Store: rigCache, cache: rigCache}
+	c.state.cfg.Rigs[0].SuspendedOnStart = true
+
+	body := c.wantHealthStore200(t, "ok", "live")
+	if len(body.Stores) != 2 || body.Stores[1].Rig != "myrig" || body.Stores[1].State != "suspended" {
+		t.Errorf("stores = %+v, want the rig listed as suspended", body.Stores)
+	}
+}
+
+// The probe is additive: while the store is cut off, /health stays the
+// constant liveness answer and /status keeps answering 200 (the upstream's
+// choice, behind the policy layer's hidden IsLive).
+func TestHealthAndStatusUnchangedWhileStoreDegraded(t *testing.T) {
+	c := newOutageCity(t, true)
+	c.backing.down.Store(true)
+	c.rescan(5)
+	if rec := c.get(t, "/health/store"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("precondition: GET /health/store = %d, want 503", rec.Code)
+	}
+
+	rec := c.get(t, "/health")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health = %d, want 200", rec.Code)
+	}
+	var h map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&h); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if h["status"] != "ok" {
+		t.Errorf("/health status = %v, want ok", h["status"])
+	}
+	if rec := c.get(t, "/status"); rec.Code != http.StatusOK {
+		t.Errorf("GET /status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
 }

@@ -210,6 +210,29 @@ type HealthOutput struct {
 	}
 }
 
+// HealthStoreOutput is the response body for GET /v0/city/{cityName}/health/store.
+type HealthStoreOutput struct {
+	Body struct {
+		Status string              `json:"status" enum:"ok,priming" doc:"ok: every bead store with a cache is live. priming: at least one cache is not primed yet (or only partly) and none is cut off from its database; the city answers reads from the database meanwhile, so this is still a 200. A cache cut off from its database is a 503 instead." example:"ok"`
+		City   string              `json:"city,omitempty" doc:"City name."`
+		Stores []StoreReachability `json:"stores" doc:"The city's work store first, then each rig's, in config order. Every entry is read from the in-memory bead cache; this endpoint never queries the database."`
+	}
+}
+
+// StoreReachability is one bead store's cache state as GET
+// /v0/city/{cityName}/health/store reports it. It projects the bead cache's
+// own statistics and adds no judgment of its own.
+type StoreReachability struct {
+	Scope         string     `json:"scope" enum:"city,rig" doc:"city: the city's own bead store. rig: a rig's bead store."`
+	Rig           string     `json:"rig,omitempty" doc:"Rig name when scope is rig."`
+	State         string     `json:"state" enum:"live,partial,uninitialized,degraded,uncached,suspended" doc:"live: the cache serves reads. partial: primed with some data missing. uninitialized: not primed yet, or never primed because the database could not be reached at startup (see sync_failures and last_problem). degraded: five consecutive re-scans of the database failed (or one returned a partial result) and the cache is cut off from it. uncached: the store reports no cache. suspended: a suspended rig, whose store runs no cache and is not read."`
+	SyncFailures  int        `json:"sync_failures" doc:"Consecutive failed re-scans of the database since the last successful one. A live cache can already show a nonzero count; degraded needs five."`
+	LastFreshAt   *time.Time `json:"last_fresh_at,omitempty" doc:"When the cache last took in fresh data from the database. Omitted when it never has."`
+	LastProblemAt *time.Time `json:"last_problem_at,omitempty" doc:"When the cache last recorded a problem with its database. Omitted when it has not."`
+	LastProblem   string     `json:"last_problem,omitempty" doc:"The cache's last recorded problem, as the database client reported it. It can name the database's host and port."`
+	RefreshPaused bool       `json:"refresh_paused" doc:"True while the cache's periodic re-scans are paused (the city is suspended with no session running); a paused cache cannot notice an outage."`
+}
+
 // StatusAgentCounts holds agent state counts for the status endpoint.
 type StatusAgentCounts struct {
 	Total       int `json:"total" doc:"Total number of agents."`

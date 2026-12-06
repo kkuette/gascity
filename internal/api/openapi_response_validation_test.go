@@ -52,6 +52,7 @@ func TestResponseBodiesMatchSpec(t *testing.T) {
 		// Per-city scope.
 		{"city detail", "/v0/city/{cityName}"},
 		{"city status", "/v0/city/{cityName}/status"},
+		{"city store health", "/v0/city/{cityName}/health/store"},
 		{"agent list", "/v0/city/{cityName}/agents"},
 		{"bead list", "/v0/city/{cityName}/beads"},
 		{"mail inbox", "/v0/city/{cityName}/mail"},

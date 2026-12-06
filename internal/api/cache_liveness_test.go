@@ -529,3 +529,152 @@ func TestFreshStatusReadReportsTheCacheNotARebuild(t *testing.T) {
 		t.Errorf("plain X-GC-Cache-Refresh = %q, want scheduled", got)
 	}
 }
+
+// cacheStatsStore is a store whose cache statistics a test sets outright. It
+// reports Stats and no liveness, the shape the controller's bead-policy layer
+// presents over a city or rig cache.
+type cacheStatsStore struct {
+	beads.Store
+	stats beads.CacheStats
+}
+
+func (s cacheStatsStore) Stats() beads.CacheStats { return s.stats }
+
+func TestStoreReachability_States(t *testing.T) {
+	fresh := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	problemAt := fresh.Add(3 * time.Minute)
+	const problem = "reconcile cache: dial tcp db.example.com:3306: connection refused"
+
+	for _, tc := range []struct {
+		name  string
+		store beads.Store
+		want  StoreReachability
+	}{
+		{
+			name:  "live",
+			store: cacheStatsStore{stats: beads.CacheStats{State: "live", LastFreshAt: fresh}},
+			want:  StoreReachability{Scope: "rig", Rig: "r1", State: "live", LastFreshAt: &fresh},
+		},
+		{
+			name:  "live with failures under the threshold stays live",
+			store: cacheStatsStore{stats: beads.CacheStats{State: "live", LastFreshAt: fresh, SyncFailures: 3, LastProblemAt: problemAt, LastProblem: problem}},
+			want: StoreReachability{
+				Scope: "rig", Rig: "r1", State: "live", SyncFailures: 3,
+				LastFreshAt: &fresh, LastProblemAt: &problemAt, LastProblem: problem,
+			},
+		},
+		{
+			name:  "partial",
+			store: cacheStatsStore{stats: beads.CacheStats{State: "partial", LastFreshAt: fresh}},
+			want:  StoreReachability{Scope: "rig", Rig: "r1", State: "partial", LastFreshAt: &fresh},
+		},
+		{
+			name:  "uninitialized with failures",
+			store: cacheStatsStore{stats: beads.CacheStats{State: "uninitialized", SyncFailures: 2, LastProblemAt: problemAt, LastProblem: problem}},
+			want: StoreReachability{
+				Scope: "rig", Rig: "r1", State: "uninitialized", SyncFailures: 2,
+				LastProblemAt: &problemAt, LastProblem: problem,
+			},
+		},
+		{
+			name: "degraded carries the cache's own numbers and nothing else",
+			store: cacheStatsStore{stats: beads.CacheStats{
+				State: "degraded", LastFreshAt: fresh, SyncFailures: 5,
+				LastProblemAt: problemAt, LastProblem: problem, ReconcilePaused: true,
+			}},
+			want: StoreReachability{
+				Scope: "rig", Rig: "r1", State: "degraded", SyncFailures: 5,
+				LastFreshAt: &fresh, LastProblemAt: &problemAt, LastProblem: problem, RefreshPaused: true,
+			},
+		},
+		{
+			name:  "no cache stats",
+			store: beads.NewMemStore(),
+			want:  StoreReachability{Scope: "rig", Rig: "r1", State: "uncached"},
+		},
+		{
+			name:  "empty cache stats",
+			store: cacheStatsStore{},
+			want:  StoreReachability{Scope: "rig", Rig: "r1", State: "uncached"},
+		},
+		{
+			name:  "nil store",
+			store: nil,
+			want:  StoreReachability{Scope: "rig", Rig: "r1", State: "uncached"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := storeReachability("rig", "r1", beadstest.Work(tc.store))
+			if !reachabilityEqual(got, tc.want) {
+				t.Errorf("storeReachability = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// reachabilityEqual compares two entries by value, following the time
+// pointers.
+func reachabilityEqual(a, b StoreReachability) bool {
+	timeEq := func(x, y *time.Time) bool {
+		if x == nil || y == nil {
+			return x == y
+		}
+		return x.Equal(*y)
+	}
+	return a.Scope == b.Scope && a.Rig == b.Rig && a.State == b.State &&
+		a.SyncFailures == b.SyncFailures && a.LastProblem == b.LastProblem &&
+		a.RefreshPaused == b.RefreshPaused &&
+		timeEq(a.LastFreshAt, b.LastFreshAt) && timeEq(a.LastProblemAt, b.LastProblemAt)
+}
+
+// reachabilityState builds a fake city whose work store and rig "myrig" report
+// the given cache states, and returns what cityStoreReachability says of it.
+func reachabilityState(t *testing.T, city, rig string, suspendedRigs ...string) (string, []StoreReachability) {
+	t.Helper()
+	state := newFakeState(t)
+	state.cityBeadStore = cacheStatsStore{Store: beads.NewMemStore(), stats: beads.CacheStats{State: city}}
+	state.stores = map[string]beads.Store{"myrig": cacheStatsStore{Store: beads.NewMemStore(), stats: beads.CacheStats{State: rig}}}
+	suspended := map[string]bool{}
+	for _, r := range suspendedRigs {
+		suspended[r] = true
+	}
+	return cityStoreReachability(state.Stores(), suspended)
+}
+
+func TestCityStoreReachability_Verdict(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		city, rig string
+		suspended []string
+		want      string
+	}{
+		{"all live", "live", "live", nil, "ok"},
+		{"rig degraded wins over city live", "live", "degraded", nil, "degraded"},
+		{"city degraded wins over rig priming", "degraded", "uninitialized", nil, "degraded"},
+		{"priming when none is degraded", "live", "uninitialized", nil, "priming"},
+		{"partial is priming", "partial", "live", nil, "priming"},
+		{"rig without a cache does not count", "live", "", nil, "ok"},
+		{"suspended rig is not read even when its cache never primed", "live", "uninitialized", []string{"myrig"}, "ok"},
+		{"suspended rig is not read even when its cache looks degraded", "live", "degraded", []string{"myrig"}, "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, entries := reachabilityState(t, tc.city, tc.rig, tc.suspended...)
+			if got != tc.want {
+				t.Errorf("verdict = %q, want %q (entries %+v)", got, tc.want, entries)
+			}
+			if len(entries) != 2 || entries[0].Scope != "city" || entries[1].Scope != "rig" || entries[1].Rig != "myrig" {
+				t.Fatalf("entries = %+v, want the city's then rig myrig's", entries)
+			}
+		})
+	}
+}
+
+func TestCityStoreReachability_SuspendedRigListedWithoutReadingItsStore(t *testing.T) {
+	_, entries := reachabilityState(t, "live", "uninitialized", "myrig")
+	if entries[1].State != "suspended" {
+		t.Errorf("suspended rig's state = %q, want suspended", entries[1].State)
+	}
+	if entries[1].SyncFailures != 0 || entries[1].LastProblem != "" {
+		t.Errorf("suspended rig's entry = %+v, want none of its cache's numbers", entries[1])
+	}
+}
