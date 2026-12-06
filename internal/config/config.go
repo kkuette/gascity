@@ -3904,7 +3904,10 @@ type Agent struct {
 	// "" (default) uses the city-level session provider (typically tmux).
 	// "acp" uses the Agent Client Protocol (JSON-RPC over stdio).
 	// The agent's resolved provider must have supports_acp = true.
-	Session string `toml:"session,omitempty" jsonschema:"enum=acp"`
+	// "tmux" pins the CLI transport for a provider that defaults to ACP
+	// (such as opencode); the city-level session provider still routes the
+	// session, so under hybrid or k8s it can land in a pod.
+	Session string `toml:"session,omitempty" jsonschema:"enum=acp,enum=tmux"`
 	// Provider names the provider preset to use for this agent.
 	Provider string `toml:"provider,omitempty"`
 	// ContextAdvisory overrides context-pressure guidance for this agent.
