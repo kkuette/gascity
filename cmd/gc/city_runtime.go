@@ -2358,7 +2358,7 @@ func bulkDeleteMaxAge(_ *config.City) time.Duration {
 }
 
 // runOrderTrackingRetentionWatchdog deletes closed order-tracking beads that
-// are past their TTL (defaulting to 7d) and beyond the retain-10 floor, at
+// are past their TTL (defaulting to 24h) and beyond the retain-10 floor, at
 // most once every orderTrackingRetentionWatchdogInterval. It deletes at most
 // orderTrackingRetentionWatchdogDeleteBudget beads per invocation. The orders
 // lane runs it with its pass's config snapshot.

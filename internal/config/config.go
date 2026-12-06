@@ -1818,7 +1818,7 @@ type BeadPolicyConfig struct {
 	// DeleteAfterClose deletes matching GC-owned beads after they have been
 	// closed for this duration. Accepts Go duration syntax plus whole-day "d"
 	// units, e.g. "7d" or "1d12h". ApplyBeadPolicyDefaults fills in a
-	// non-empty default for recognized policy types (order_tracking: "7d"),
+	// non-empty default for recognized policy types (order_tracking: "24h"),
 	// so this field is populated after config load even when the city.toml
 	// omits it.
 	DeleteAfterClose string `toml:"delete_after_close,omitempty"`
@@ -4699,13 +4699,13 @@ func ApplyAgentDefaults(cfg *City) {
 // [beads.policies.order_tracking].delete_after_close is unset in city.toml.
 // cmd/gc/order_dispatch.go derives its runtime fallback from this constant so
 // both values stay in sync.
-const DefaultOrderTrackingDeleteAfterClose = "7d"
+const DefaultOrderTrackingDeleteAfterClose = "24h"
 
 // ApplyBeadPolicyDefaults fills in controller-managed defaults for bead
 // policies that have sane non-empty defaults. Call after all config
 // composition layers have been merged so user-supplied values take
 // precedence. Currently:
-//   - [beads.policies.order_tracking].delete_after_close defaults to "7d".
+//   - [beads.policies.order_tracking].delete_after_close defaults to "24h".
 func ApplyBeadPolicyDefaults(cfg *City) {
 	if cfg == nil {
 		return
