@@ -190,6 +190,7 @@ go_library(
         "cmd_citystatus.go",
         "cmd_commands.go",
         "cmd_config.go",
+        "cmd_config_ready_query_lint.go",
         "cmd_context.go",
         "cmd_converge.go",
         "cmd_convoy.go",
@@ -1425,6 +1426,7 @@ go_test(
         "cmd_config_chain_annotations_test.go",
         "cmd_config_explain_idle_test.go",
         "cmd_config_explain_provider_test.go",
+        "cmd_config_ready_query_lint_test.go",
         "cmd_config_test.go",
         "cmd_config_validation_test.go",
         "cmd_context_test.go",
@@ -1790,6 +1792,7 @@ go_test(
         "dolt_handoff_refusal_test.go",
         "dolt_identity_test.go",
         "dolt_init_wait_test.go",
+        "dolt_leak_guard_mntns_test.go",
         "dolt_leak_helper_test.go",
         "dolt_lifecycle_race_test.go",
         "dolt_mode_configstate_test.go",
@@ -2527,6 +2530,7 @@ go_test(
         "session_scaffold_staging_test.go",
         "session_sleep_acp_idle_probe_test.go",
         "session_sleep_attached_test.go",
+        "session_sleep_background_work_test.go",
         "session_sleep_exec_test.go",
         "session_sleep_probe_budget_test.go",
         "session_sleep_test.go",
@@ -3091,7 +3095,7 @@ go_variant_test(
 # hooks, running only the tests that need them.
 go_variant_test(
     name = "gc_productmetrics_testhook_test",
-    args = ["-test.run=^(TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow)$$"],
+    args = ["-test.run=^(TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow|TestProductMetricsControlPTYPeer)$$"],
     gotags = ["productmetrics_testhook"],
     test = ":gc_test",
 )

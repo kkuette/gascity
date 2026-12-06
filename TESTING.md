@@ -1891,6 +1891,19 @@ A ledger that still carries a leftover per-row count from before policy version
 3 fails to parse with a message naming the key. Delete the key and regenerate;
 the count it held now lives in the counts file.
 
+Every pull request gets a census growth report, produced by
+`scripts/census-growth.go` from the base and head copies of the counts file and
+`test/test-resources.toml` and written to the job summary (same-repo pull
+requests also get one updatable comment). For each counted policy row it shows
+the aggregate and Small calls and files before and after, then the changed
+records, and labels a decrease matched by an equal increase of the same resource
+elsewhere as moved. **GROWTH** means a figure increased or a record was added;
+**POLICY-ROW** means any policy row was added, removed or changed, including
+`expires` and `owner_bead`, which the counts do not cover. The workflow is
+report-only: it never fails a run for growth and decides nothing. To make it blocking, add
+`--enforce` to the command in `.github/workflows/census-growth.yml`; a maintainer
+then clears a flagged pull request with the `ledger-growth-approved` label.
+
 ## Five test categories, clear boundaries
 
 ### 1. Unit tests (`*_test.go` next to the code)
@@ -2058,6 +2071,21 @@ path/text exclusions from `.golangci.yml`; keep the two in step while the
 macOS job still runs golangci-lint. `unused` and `unparam` report only from
 compile units that include test files, because golangci-lint analyzes a tested
 package together with its tests; see `tools/nogo/analyzers/internal/testunit`.
+
+The analyzer modules in `tools/nogo/go.mod` equal what the golangci-lint
+release pinned in the Makefile (`GOLANGCI_LINT_VERSION`) compiles in. The
+bundle record `tools/nogo/golangci-lint-bundle.txt` lists those versions,
+including gofumpt's, which `MODULE.bazel` pins. It is generated, never edited
+by hand, and covers the pinned version only. `TestAnalyzerPinsMatchGolangciLintBundle`
+(`tools/nogo/bundle_test.go`) reads the record, the Makefile, `go.mod` and
+`MODULE.bazel` offline and fails on every disagreement, naming the file to
+edit; there is no waiver list. When Renovate or a person bumps
+`GOLANGCI_LINT_VERSION`, run `scripts/nogo-bundle-record.sh` to rewrite the
+record and print the `go mod edit` and `MODULE.bazel` edits it implies, apply
+them (then `go mod tidy` in `tools/nogo`), and fix what the newer analyzers
+now report. A reviewer re-derives the record online with
+`scripts/nogo-bundle-record.sh --check`. That script needs the network, so run
+it by hand and never under `bazel test`.
 
 `make test-ci-policy` runs the focused lint-placement and formatting-scope
 contracts. A self-binding test in the CI policy package rejects any Makefile
