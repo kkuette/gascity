@@ -1166,7 +1166,9 @@ const startupPromptNudgeSeparator = "\n\n---\n\n"
 //
 // A tmux transport ("" or "tmux") is still routed by the city's session
 // provider, and hybrid and k8s send it to a pod, so the city provider decides.
-// An ACP session runs as a local process outside that routing.
+// An explicit session = "acp" runs as a local process outside that routing.
+// An agent with no session field whose provider defaults to ACP is still
+// resolved by the city provider, as it was before.
 func agentSessionCanLandInPod(agentSession, configProvider, envProvider string) bool {
 	agentSession = strings.TrimSpace(agentSession)
 	if sessionProviderUsesK8sPods(effectiveSessionProvider(agentSession, configProvider)) {
