@@ -21,6 +21,26 @@ standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
 
+## Session pod owner reference
+
+`GC_K8S_OWNER_REFERENCE` (a JSON object with `apiVersion`, `kind`, `name`,
+`uid`, and optional `controller` and `blockOwnerDeletion`) is parsed once by
+`parseOwnerReferenceEnv` when the provider is built and set by `buildPod` as
+`metadata.ownerReferences` on every session Pod. Kubernetes garbage collection
+then removes the Pods when the owner goes away, with no cleanup code in Gas City.
+
+- **The owner is a stable object, never the controller Pod.** Session Pods must
+  survive a controller restart. Gas City does not check that the owner exists or
+  shares the Pod's namespace; the API server decides.
+- **A bad value fails provider construction.** Unknown fields, trailing data and
+  an empty required field are errors that name the variable. There is no
+  `city.toml` form: a `uid` is not something an operator writes by hand.
+- **Pods are still found by labels, not by owner.** Adoption, `ListRunning` and
+  the informer ignore `ownerReferences`. A Pod created without a reference stays
+  managed and is not patched to gain one on adoption.
+- **Garbage collection does not cover finished Pods.** A `Succeeded` or `Failed`
+  Pod whose owner still exists is not collected by this mechanism.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer
