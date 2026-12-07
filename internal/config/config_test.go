@@ -838,8 +838,8 @@ func TestApplyBeadPolicyDefaults_SetsOrderTrackingDefault(t *testing.T) {
 	if !ok {
 		t.Fatal("order_tracking policy not set after ApplyBeadPolicyDefaults")
 	}
-	if p.DeleteAfterClose != "7d" {
-		t.Errorf("order_tracking.delete_after_close = %q, want 7d", p.DeleteAfterClose)
+	if p.DeleteAfterClose != "24h" {
+		t.Errorf("order_tracking.delete_after_close = %q, want 24h", p.DeleteAfterClose)
 	}
 }
 
@@ -874,8 +874,8 @@ func TestApplyBeadPolicyDefaults_PreservesOtherPolicies(t *testing.T) {
 		t.Errorf("control.delete_after_close = %q, want 24h (must be preserved)", control.DeleteAfterClose)
 	}
 	orderTracking := cfg.Beads.Policies["order_tracking"]
-	if orderTracking.DeleteAfterClose != "7d" {
-		t.Errorf("order_tracking.delete_after_close = %q, want 7d", orderTracking.DeleteAfterClose)
+	if orderTracking.DeleteAfterClose != "24h" {
+		t.Errorf("order_tracking.delete_after_close = %q, want 24h", orderTracking.DeleteAfterClose)
 	}
 }
 
@@ -890,8 +890,8 @@ func TestApplyBeadPolicyDefaults_StorageFieldPreserved(t *testing.T) {
 	ApplyBeadPolicyDefaults(cfg)
 
 	p := cfg.Beads.Policies["order_tracking"]
-	if p.DeleteAfterClose != "7d" {
-		t.Errorf("order_tracking.delete_after_close = %q, want 7d (default should be applied when only Storage is set)", p.DeleteAfterClose)
+	if p.DeleteAfterClose != "24h" {
+		t.Errorf("order_tracking.delete_after_close = %q, want 24h (default should be applied when only Storage is set)", p.DeleteAfterClose)
 	}
 	if p.Storage != BeadStorageNoHistory {
 		t.Errorf("order_tracking.storage = %q, want no_history (must be preserved)", p.Storage)
