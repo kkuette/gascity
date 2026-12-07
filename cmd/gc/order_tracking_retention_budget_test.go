@@ -576,6 +576,33 @@ func TestSweepClosedOrderTrackingRetentionExamineBoundIsSharedAcrossStores(t *te
 	}
 }
 
+// TestSweepClosedOrderTrackingRetentionAcrossStoresBoundedStopsAtItsExamineBound
+// is the controller cycle's own entry point, with a backlog of more candidates
+// than its bound whose candidates all own live work: nothing is ever deleted, so
+// the delete cap (100) is never reached, and the pass still stops after the
+// candidates the cycle may examine instead of reading the whole backlog.
+func TestSweepClosedOrderTrackingRetentionAcrossStoresBoundedStopsAtItsExamineBound(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 1300+minClosedOrderTrackingRetained, func(int) bool { return true })
+	if len(candidates) <= orderTrackingRetentionWatchdogExamineBudget {
+		t.Fatalf("fixture: %d candidates do not exceed the examine bound %d", len(candidates), orderTrackingRetentionWatchdogExamineBudget)
+	}
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(10000, seed, nil)}
+	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded([]beads.Store{store}, now, retentionTestPolicy, nil, orderTrackingRetentionWatchdogDeleteBudget)
+	if err != nil || deleted != 0 {
+		t.Fatalf("sweep = (%d, %v), want (0, nil)", deleted, err)
+	}
+	// Every batch is kept whole, so there is no re-check: one read of the open
+	// beads per batch, and the batches stop at the bound. A batch never holds
+	// more candidates than the delete cap still allows, so here they are the
+	// size of the cap.
+	size := min(orderTrackingRetentionBatch, orderTrackingRetentionWatchdogDeleteBudget)
+	wantBatches := (orderTrackingRetentionWatchdogExamineBudget + size - 1) / size
+	if got := int(store.openLists.Load()); got != wantBatches {
+		t.Fatalf("reads of the open beads = %d, want %d (the batches that fit in the %d candidates the cycle may examine)", got, wantBatches, orderTrackingRetentionWatchdogExamineBudget)
+	}
+}
+
 // openListFailsStore cannot read the open beads, as a store whose server went
 // away between the closed history and the screen cannot.
 type openListFailsStore struct {
