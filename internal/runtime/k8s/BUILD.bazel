@@ -61,6 +61,7 @@ go_test(
         "staging_test.go",
         "testenv_helpers_test.go",
         "testenv_import_test.go",
+        "volume_mounts_test.go",
     ],
     data = glob(
         ["**"],

@@ -440,6 +440,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	if err := validateSecretProjection(p.secretEnv, p.secretMounts); err != nil {
 		return nil, err
 	}
+	if err := validateVolumeMounts(p.volumeMounts, p.secretMounts, "k8s volume_mounts"); err != nil {
+		return nil, err
+	}
 	podName := SanitizeName(name)
 	label := SanitizeLabel(name)
 	agentName := cfg.Env["GC_ALIAS"]
@@ -458,14 +461,14 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	if _, err := resolvePodHostedDoltIdentity(cfg.Env, "", p.managedServiceHost, p.managedServicePort); err != nil {
 		return nil, fmt.Errorf("scoped store identity: %w", err)
 	}
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		if _, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort); err != nil {
 			return nil, fmt.Errorf("city store identity: %w", err)
 		}
 	}
 
 	rigProjectionMarker := ""
-	if strings.TrimSpace(cfg.Env["GC_RIG"]) != "" {
+	if strings.TrimSpace(cfg.Env["GC_RIG"]) != "" && !p.cityVolume() {
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return nil, fmt.Errorf("creating rig projection readiness marker: %w", err)
@@ -509,11 +512,11 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	credCopy := podCredCopy(cfg)
 	wsWait := ""
 	storeReadyMarker := ""
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		wsWait = `while [ ! -f /workspace/.gc-workspace-ready ]; do sleep 0.5; done; `
 	} else {
-		// A prebaked image brings its own workspace, so hold the entrypoint on a
-		// launch-specific path the image cannot already contain.
+		// A prebaked image or a city volume brings its own workspace, so hold
+		// the entrypoint on a launch-specific path neither can already contain.
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return nil, fmt.Errorf("creating store readiness marker: %w", err)
@@ -573,10 +576,11 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 
 	// Build volume mounts for the main container.
 	// When prebaked, skip the ws EmptyDir — it would shadow baked image content.
+	// A city volume mounted at /workspace takes its place, so it is skipped too.
 	var mainVolMounts []corev1.VolumeMount
 	var volumes []corev1.Volume
 
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		mainVolMounts = append(mainVolMounts, corev1.VolumeMount{
 			Name: "ws", MountPath: "/workspace",
 		})
@@ -608,8 +612,31 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		})
 	}
 
-	// If GC_CITY differs from work_dir, add a city volume (not needed when prebaked).
-	if !p.prebaked && ctrlCity != "" && ctrlCity != cfg.WorkDir {
+	// PersistentVolumeClaims from [session.k8s] volume_mounts. Under /workspace
+	// the init container writes while it stages, so it gets them too: what it
+	// stages there must land on the volume the agent sees.
+	var stageVolMounts []corev1.VolumeMount
+	for i, mount := range p.volumeMounts {
+		volumeName := fmt.Sprintf("gc-volume-%d", i)
+		volumeMount := corev1.VolumeMount{
+			Name: volumeName, MountPath: mount.MountPath, SubPath: mount.SubPath, ReadOnly: mount.ReadOnly,
+		}
+		mainVolMounts = append(mainVolMounts, volumeMount)
+		if config.K8sPathUnderWorkspace(mount.MountPath) {
+			stageVolMounts = append(stageVolMounts, volumeMount)
+		}
+		volumes = append(volumes, corev1.Volume{
+			Name: volumeName, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: mount.Claim, ReadOnly: mount.ReadOnly,
+				},
+			},
+		})
+	}
+
+	// If GC_CITY differs from work_dir, add a city volume (not needed when the
+	// city is in place).
+	if !p.cityInPlace() && ctrlCity != "" && ctrlCity != cfg.WorkDir {
 		mainVolMounts = append(mainVolMounts, corev1.VolumeMount{
 			Name: "city", MountPath: ctrlCity,
 		})
@@ -677,11 +704,12 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	}
 	pod.Spec.PriorityClassName = p.priorityClassName
 
-	// Add init container when staging is needed (skip when prebaked).
-	if !p.prebaked && needsStaging(cfg, ctrlCity) {
+	// Add init container when staging is needed (skip when the city is in place).
+	if !p.cityInPlace() && needsStaging(cfg, ctrlCity) {
 		initVolMounts := []corev1.VolumeMount{
 			{Name: "ws", MountPath: "/workspace"},
 		}
+		initVolMounts = append(initVolMounts, stageVolMounts...)
 		if ctrlCity != "" && ctrlCity != cfg.WorkDir {
 			initVolMounts = append(initVolMounts, corev1.VolumeMount{
 				Name: "city", MountPath: "/city-stage",
@@ -920,6 +948,27 @@ func validateSecretProjection(secretEnv []runtime.K8sSecretEnv, secretMounts []r
 		seenMount[projection.MountPath] = struct{}{}
 	}
 	return nil
+}
+
+// validateVolumeMounts applies the configuration-load rules of
+// [session.k8s] volume_mounts to the mounts a provider holds, whichever of the
+// config and GC_K8S_VOLUME_MOUNTS they came from.
+func validateVolumeMounts(mounts []runtime.K8sVolumeMount, secretMounts []runtime.K8sSecretMount, field string) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	cfgMounts := make([]config.K8sVolumeMount, 0, len(mounts))
+	for _, m := range mounts {
+		cfgMounts = append(cfgMounts, config.K8sVolumeMount{Claim: m.Claim, MountPath: m.MountPath, SubPath: m.SubPath, ReadOnly: m.ReadOnly})
+	}
+	secretPaths := []string{config.K8sDefaultSecretMountPath}
+	if len(secretMounts) > 0 {
+		secretPaths = secretPaths[:0]
+		for _, m := range secretMounts {
+			secretPaths = append(secretPaths, m.MountPath)
+		}
+	}
+	return config.ValidateK8sVolumeMounts(cfgMounts, secretPaths, field)
 }
 
 func podEnvValue(pod *corev1.Pod, name string) string {

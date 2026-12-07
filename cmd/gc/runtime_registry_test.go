@@ -517,6 +517,40 @@ func TestK8sSecretProjectionChanged(t *testing.T) {
 	}
 }
 
+func TestK8sVolumeMountsChanged(t *testing.T) {
+	city := func(mounts []config.K8sVolumeMount) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{VolumeMounts: mounts}}}
+	}
+	mounts := []config.K8sVolumeMount{{Claim: "city-data", MountPath: "/workspace", SubPath: "cities/c"}}
+	otherClaim := []config.K8sVolumeMount{{Claim: "other-data", MountPath: "/workspace", SubPath: "cities/c"}}
+	readOnly := []config.K8sVolumeMount{{Claim: "city-data", MountPath: "/cache", ReadOnly: true}}
+	for _, tc := range []struct {
+		name           string
+		oldCfg, newCfg *config.City
+		provider       string
+		want           bool
+	}{
+		{name: "nil configs", oldCfg: nil, newCfg: nil, provider: "k8s", want: false},
+		{name: "same mounts", oldCfg: city(mounts), newCfg: city(mounts), provider: "k8s", want: false},
+		{name: "none to some under k8s", oldCfg: city(nil), newCfg: city(mounts), provider: "k8s", want: true},
+		{name: "claim changed under hybrid", oldCfg: city(mounts), newCfg: city(otherClaim), provider: "hybrid", want: true},
+		{name: "read-only changed", oldCfg: city(readOnly), newCfg: city([]config.K8sVolumeMount{{Claim: "city-data", MountPath: "/cache"}}), provider: "k8s", want: true},
+		{name: "changed under tmux", oldCfg: city(mounts), newCfg: city(otherClaim), provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sVolumeMountsChanged(tc.oldCfg, tc.newCfg, tc.provider); got != tc.want {
+				t.Errorf("k8sVolumeMountsChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := sessionProviderRebuildNeeded(city(mounts), city(otherClaim), "k8s", "k8s"); !got {
+		t.Error("a volume mount change does not rebuild the k8s provider")
+	}
+	if got := providerSwapSummaryFor(city(mounts), city(otherClaim), "k8s", "k8s", false); !strings.Contains(got, "volume mounts changed") {
+		t.Errorf("providerSwapSummaryFor = %q, want it to say the volume mounts changed", got)
+	}
+}
+
 func TestK8sPodIdentityChanged(t *testing.T) {
 	city := func(runAsUser, runAsGroup, fsGroup *int64) *config.City {
 		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{RunAsUser: runAsUser, RunAsGroup: runAsGroup, FSGroup: fsGroup}}}
@@ -560,9 +594,10 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 
 	wantEnv := []runtime.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
 	wantMounts := []runtime.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}}
+	wantVolumes := []runtime.K8sVolumeMount{{Claim: "shared-data", MountPath: "/workspace", SubPath: "cities/c", ReadOnly: false}}
 	var calls int
 	runAsUser, runAsGroup, fsGroup := int64(12345), int64(2000), int64(1001)
-	newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
+	newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, volumes []runtime.K8sVolumeMount, cityName string) (runtime.Provider, error) {
 		calls++
 		if podSecurity.RunAsUser == nil || *podSecurity.RunAsUser != runAsUser ||
 			podSecurity.RunAsGroup == nil || *podSecurity.RunAsGroup != runAsGroup ||
@@ -578,12 +613,16 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 		if len(mounts) != len(wantMounts) || mounts[0] != wantMounts[0] {
 			t.Errorf("K8s constructor call %d secret mounts = %#v, want %#v", calls, mounts, wantMounts)
 		}
+		if len(volumes) != len(wantVolumes) || volumes[0] != wantVolumes[0] {
+			t.Errorf("K8s constructor call %d volume mounts = %#v, want %#v", calls, volumes, wantVolumes)
+		}
 		return runtime.NewFake(), nil
 	}
 
 	sc := config.SessionConfig{RemoteMatch: "remote", K8s: config.K8sConfig{
 		SecretEnv:    []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}},
 		SecretMounts: []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}},
+		VolumeMounts: []config.K8sVolumeMount{{Claim: "shared-data", MountPath: "/workspace", SubPath: "cities/c"}},
 		RunAsUser:    &runAsUser,
 		RunAsGroup:   &runAsGroup,
 		FSGroup:      &fsGroup,

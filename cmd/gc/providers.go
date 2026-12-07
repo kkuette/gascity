@@ -1425,15 +1425,25 @@ func newHybridProvider(sc config.SessionConfig, cityName, cityPath string) (runt
 
 func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Provider, error) {
 	secretEnv, secretMounts := k8sSecretProjectionFromConfig(cfg)
-	return newSeamBackedK8sProvider(k8sPodSecurityFromConfig(cfg), secretEnv, secretMounts, cityName)
+	return newSeamBackedK8sProvider(k8sPodSecurityFromConfig(cfg), secretEnv, secretMounts, k8sVolumeMountsFromConfig(cfg), cityName)
 }
 
 // newSeamBackedK8sProvider keeps provider construction behind the same narrow
 // seam for builtin and hybrid routing, and lets wiring tests verify the exact
 // pod identity, projections and city name passed to the K8s provider without
 // creating a cluster client.
-var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
-	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, sessionk8s.WithCityName(cityName))
+var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount, cityName string) (runtime.Provider, error) {
+	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, volumeMounts, sessionk8s.WithCityName(cityName))
+}
+
+func k8sVolumeMountsFromConfig(cfg config.K8sConfig) []runtime.K8sVolumeMount {
+	volumeMounts := make([]runtime.K8sVolumeMount, 0, len(cfg.VolumeMounts))
+	for _, item := range cfg.VolumeMounts {
+		volumeMounts = append(volumeMounts, runtime.K8sVolumeMount{
+			Claim: item.Claim, MountPath: item.MountPath, SubPath: item.SubPath, ReadOnly: item.ReadOnly,
+		})
+	}
+	return volumeMounts
 }
 
 func k8sSecretProjectionFromConfig(cfg config.K8sConfig) ([]runtime.K8sSecretEnv, []runtime.K8sSecretMount) {

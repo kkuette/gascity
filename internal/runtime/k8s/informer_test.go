@@ -295,7 +295,7 @@ func TestPodInformerOptInReachesProductionConstructors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped, err := NewSeamBackedWithConfig(PodSecurityConfig{}, nil, nil, WithCityName("fixture-city"))
+	wrapped, err := NewSeamBackedWithConfig(PodSecurityConfig{}, nil, nil, nil, WithCityName("fixture-city"))
 	if err != nil {
 		t.Fatal(err)
 	}
