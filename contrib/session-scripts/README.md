@@ -137,8 +137,13 @@ creates, so Kubernetes garbage collection deletes the pods when the owner is
 deleted. Point it at an object that outlives the controller pod (a custom
 resource or a StatefulSet, not the controller pod itself), so session pods keep
 running across a controller restart. The owner must live in the same namespace
-as the session pods; Gas City does not check this against the cluster. An
-unreadable or incomplete value makes the provider refuse to start. Pods created
+as the session pods, or be cluster-scoped. Gas City does not check the owner
+against the cluster, and the API server accepts a reference to an owner that does
+not exist: the garbage collector then treats the owner as absent and deletes the
+session pods shortly after they are created. That happens with a wrong `uid`
+(mistyped, or the owner recreated under the same name), an owner in another
+namespace, or an owner that is already deleted. An unreadable or incomplete value
+makes the provider refuse to start. Pods created
 before the variable was set keep no owner, and are not given one when the
 controller adopts them. The legacy `gc-session-k8s` script does not read it.
 

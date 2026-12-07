@@ -30,8 +30,16 @@ describe those Pods as Restricted-compatible.
 then removes the Pods when the owner goes away, with no cleanup code in Gas City.
 
 - **The owner is a stable object, never the controller Pod.** Session Pods must
-  survive a controller restart. Gas City does not check that the owner exists or
-  shares the Pod's namespace; the API server decides.
+  survive a controller restart.
+- **A wrong owner deletes the session Pods.** Gas City does not check the owner
+  against the cluster, and the API server only validates the shape of the
+  reference (non-empty `apiVersion`, `kind`, `name`, `uid`); it accepts a
+  reference to an owner that does not exist. The garbage collector judges
+  afterwards: an owner that is missing, has a different `uid` (mistyped, or a
+  city recreated under the same name), or is namespaced in another namespace than
+  the Pods counts as absent, and the Pods are deleted once all their owners are
+  absent. Sessions then vanish without a Gas City error and the controller
+  recreates them. The owner must be in the Pods' namespace or cluster-scoped.
 - **A bad value fails provider construction.** Unknown fields, trailing data and
   an empty required field are errors that name the variable. There is no
   `city.toml` form: a `uid` is not something an operator writes by hand.

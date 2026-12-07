@@ -639,9 +639,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 				"gc-agent":   agentLabel,
 			},
 			Annotations: annotations,
-			// The owner is a stable object (not the controller pod), so
+			// Point the owner at a stable object, not the controller pod, so
 			// session pods outlive a controller restart and are garbage
-			// collected when the owner is deleted.
+			// collected when the owner is deleted. gc does not check it.
 			OwnerReferences: cloneOwnerReferences(p.ownerReferences),
 		},
 		Spec: corev1.PodSpec{

@@ -260,8 +260,9 @@ func parseSchedulingEnv() (schedulingFields, error) {
 // no owner. A set value must name a complete owner: the API server rejects an
 // incomplete reference at pod creation, so a bad value fails at provider
 // startup rather than on the first session.
-// Whether the owner lives in the provider's namespace is Kubernetes' rule and is
-// not checked here.
+// The owner is not checked against the cluster: a reference to a missing owner,
+// a wrong uid, or a namespaced owner in another namespace is accepted at pod
+// creation, and the garbage collector then deletes the pod as an orphan.
 func parseOwnerReferenceEnv() ([]metav1.OwnerReference, error) {
 	v := os.Getenv("GC_K8S_OWNER_REFERENCE")
 	if v == "" {
