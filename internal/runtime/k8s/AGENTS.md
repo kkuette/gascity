@@ -21,6 +21,35 @@ standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
 
+## Volume mounts
+
+`[session.k8s] volume_mounts` (or `GC_K8S_VOLUME_MOUNTS`, a JSON array that
+replaces the configured list as a whole) mounts named PersistentVolumeClaims.
+`config.ValidateK8sVolumeMounts` is the one rule set, run at configuration load
+and again by the provider for either source; it never reads the cluster. Keep
+these invariants when touching the staging or readiness path:
+
+- A volume mounted exactly at `/workspace` holds the city (`Provider.cityVolume`).
+  Such a pod is "city in place" like a `prebaked` one (`Provider.cityInPlace`):
+  no `ws` or `city` `emptyDir`, no staging init container, no `stageFiles`, no
+  `initCityInPod`, and the entrypoint waits on the store-ready marker. New code
+  that branches on `prebaked` for those reasons branches on `cityInPlace`.
+- That volume is the controller's own city, so nothing meant for one pod may be
+  written onto it: no `.gc/remote-stage.toml` record, no rig binding or
+  suspension projection (and so no projection marker), and the `.beads`
+  endpoint mirror is verified but not rewritten (`checkBeadsInPod` with
+  `mirror` false). A new in-pod write under `/workspace` needs the same guard.
+  The pod spec's remote-stage environment is not on disk and stays.
+- A pod that stages (no `prebaked`, no volume at `/workspace`) refuses a mount
+  under `/workspace`: the staging copy and `gc init --from` would overwrite the
+  volume (`validateVolumeMountsForCity`, run at provider construction and in
+  `buildPod`; configuration load cannot judge it because `prebaked` comes from
+  the environment). Only the agent container mounts claims; the init container
+  mounts none. A mount may not overlap the controller city path where `gc`
+  mounts its own `city` volume. The mount at `/workspace` may not be read-only.
+- `LINUX_USERNAME` is refused on a city volume: its `chown -R` of the pod work
+  directory would change the ownership of the controller's city.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer

@@ -65,6 +65,7 @@ type Provider struct {
 	priorityClassName  string              // GC_K8S_PRIORITY_CLASS_NAME
 	secretEnv          []runtime.K8sSecretEnv
 	secretMounts       []runtime.K8sSecretMount
+	volumeMounts       []runtime.K8sVolumeMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
 	stderr             io.Writer          // warning output (default os.Stderr)
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
@@ -106,16 +107,22 @@ type schedulingFields struct {
 // Uses rest.InClusterConfig() when running in a pod, falls back to
 // clientcmd.BuildConfigFromFlags() for local development.
 func NewProvider() (*Provider, error) {
-	return NewProviderWithConfig(PodSecurityConfig{}, nil, nil)
+	return NewProviderWithConfig(PodSecurityConfig{}, nil, nil, nil)
 }
 
 // NewProviderWithConfig creates a K8s session provider using optional pod
 // identity values from config and optional, configuration-backed Kubernetes
-// Secret projections. GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, and
-// GC_K8S_FS_GROUP override their corresponding config values when set; the
-// other GC_K8S_* environment settings retain their normal behavior.
-func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount) (*Provider, error) {
+// Secret projections and PersistentVolumeClaim mounts. GC_K8S_RUN_AS_USER,
+// GC_K8S_RUN_AS_GROUP, and GC_K8S_FS_GROUP override their corresponding config
+// values when set, and GC_K8S_VOLUME_MOUNTS replaces the configured volume
+// mounts as a whole; the other GC_K8S_* environment settings retain their
+// normal behavior.
+func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount) (*Provider, error) {
 	podSecurity, err := resolvePodSecurityConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	volumeMounts, err = resolveVolumeMounts(volumeMounts, secretMounts)
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +177,64 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		priorityClassName:  scheduling.priorityClassName,
 		secretEnv:          append([]runtime.K8sSecretEnv(nil), secretEnv...),
 		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
+		volumeMounts:       volumeMounts,
+	}
+	if err := p.validateVolumeMountsForCity("", ""); err != nil {
+		return nil, err
 	}
 	attachPodInformer(p, ops)
 	return p, nil
+}
+
+// volumeMountsEnv holds the JSON form of [session.k8s] volume_mounts. When set
+// and non-blank it replaces the configured list, as GC_K8S_RUN_AS_USER replaces
+// run_as_user: the environment belongs to whoever launches the controller.
+const volumeMountsEnv = "GC_K8S_VOLUME_MOUNTS"
+
+// resolveVolumeMounts returns the PersistentVolumeClaim mounts the provider
+// uses: GC_K8S_VOLUME_MOUNTS when set (a JSON array, an empty array clearing
+// the configured list), else the configured list. Either source is validated
+// the way configuration load validates it.
+func resolveVolumeMounts(configured []runtime.K8sVolumeMount, secretMounts []runtime.K8sSecretMount) ([]runtime.K8sVolumeMount, error) {
+	mounts := configured
+	field := "session.k8s.volume_mounts"
+	if raw := strings.TrimSpace(os.Getenv(volumeMountsEnv)); raw != "" {
+		var parsed []runtime.K8sVolumeMount
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&parsed); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", volumeMountsEnv, err)
+		}
+		if dec.More() {
+			return nil, fmt.Errorf("parsing %s: unexpected data after the JSON array", volumeMountsEnv)
+		}
+		mounts = parsed
+		field = volumeMountsEnv
+	}
+	if err := validateVolumeMounts(mounts, secretMounts, field); err != nil {
+		return nil, err
+	}
+	return append([]runtime.K8sVolumeMount(nil), mounts...), nil
+}
+
+// cityVolume reports whether a volume mount holds the city at /workspace. Such
+// a pod sees the controller's own city directory, so nothing is copied into it
+// and nothing pod-specific is written over it.
+func (p *Provider) cityVolume() bool {
+	for _, m := range p.volumeMounts {
+		if m.MountPath == podWorkspaceRoot {
+			return true
+		}
+	}
+	return false
+}
+
+// cityInPlace reports whether the city is already in the pod when it starts:
+// baked into the image, or on a volume mounted at /workspace. Neither is staged
+// by an init container or initialized in the pod; both hold the entrypoint on
+// the store-ready marker instead of the workspace-ready one.
+func (p *Provider) cityInPlace() bool {
+	return p.prebaked || p.cityVolume()
 }
 
 func resolvePodSecurityConfig(config PodSecurityConfig) (PodSecurityConfig, error) {
@@ -278,7 +340,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 	ctrlCity := controllerCityPath(cfg.Env)
 	var cityIdentity *podHostedDoltIdentity
-	if !p.prebaked && ctrlCity != "" {
+	if !p.cityInPlace() && ctrlCity != "" {
 		identity, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort)
 		if err != nil {
 			return fmt.Errorf("resolving City store identity for session %q: %w", name, err)
@@ -322,9 +384,14 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// Don't let projection/config errors mask a healthy live Pod's normal
 	// ErrSessionExists or ErrSessionInitializing result. Build before deleting
 	// any stale Pod so a bad projection never destroys it.
-	rigProjection, err := buildPodRigProjection(ctrlCity, cfg)
-	if err != nil {
-		return fmt.Errorf("preparing rig state for session %q: %w", name, err)
+	// A city volume already holds the controller's own binding and suspension
+	// files; projecting pod paths onto them would rewrite the controller's state.
+	var rigProjection *podRigProjection
+	if !p.cityVolume() {
+		rigProjection, err = buildPodRigProjection(ctrlCity, cfg)
+		if err != nil {
+			return fmt.Errorf("preparing rig state for session %q: %w", name, err)
+		}
 	}
 	if haveExisting {
 		// Clean up existing pod.
@@ -352,7 +419,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 
 	workDirStaged := false
 
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		// Stage files via init container if needed.
 		if needsStaging(cfg, ctrlCity) {
 			staged, err := stageFiles(ctx, p.ops, podName, cfg, ctrlCity, p.stderr)
@@ -370,7 +437,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("waiting for pod %q: %w", podName, err)
 	}
 
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
@@ -389,7 +456,10 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// from it (remoteStageEnv); the record is the durable copy, and the only
 	// cover for a process started with a cleared environment. Failing to write it fails the start: a pod that cannot be
 	// marked is not one this controller hands work to.
-	if ctrlCity != "" {
+	// On a city volume the record would land in the controller's own .gc and
+	// mark the controller's city a remote stage of itself, so it is not written;
+	// the pod spec's environment still marks the pod's processes.
+	if ctrlCity != "" && !p.cityVolume() {
 		if err := writeRemoteStageInPod(ctx, p.ops, podName, p.cityName, ctrlCity); err != nil {
 			cleanup("remote stage record")
 			return fmt.Errorf("recording pod %q as a remote stage of city %s (%s): %w; the pod was removed rather than run unmarked", podName, remoteStageCityName(p.cityName, ctrlCity), ctrlCity, err)
@@ -410,12 +480,12 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// The selected scope's hosted identity must be initialized and verified
 	// before the entrypoint can run pre_start or start tmux.
 	podWorkDir := projectedPodWorkDir(cfg)
-	if err := initBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort); err != nil {
+	if err := checkBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort, !p.cityVolume()); err != nil {
 		cleanup("scoped beads initialization failed")
 		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
 	}
 
-	if !p.prebaked {
+	if !p.cityInPlace() {
 		if _, err := p.ops.execInPod(ctx, podName, "agent",
 			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
 			cleanup("workspace readiness signal failed")
@@ -559,14 +629,18 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		[]string{"tmux", "has-session", "-t", tmuxSession}, nil); err != nil {
 		return fmt.Errorf("%w: session %q (pod %s has no live tmux session)", runtime.ErrSessionNotFound, name, podName)
 	}
-	if projection, projectionErr := buildPodRigProjection(controllerCityPath(cfg.Env), cfg); projectionErr != nil {
-		return fmt.Errorf("preparing rig state for session %q: %w: %w", name, runtime.ErrSessionNotFound, projectionErr)
-	} else if projection != nil {
-		if podEnvValue(pod, "GC_RIG") != projection.binding.Name || podEnvValue(pod, "GC_RIG_ROOT") != projection.binding.Path {
-			return fmt.Errorf("%w: session %q pod has stale rig environment", runtime.ErrSessionNotFound, name)
-		}
-		if err := applyPodRigProjection(ctx, p.ops, podName, projection); err != nil {
-			return fmt.Errorf("projecting rig state for session %q: %w: %w", name, runtime.ErrSessionNotFound, err)
+	// A city volume holds the controller's own rig binding and suspension
+	// files, which a pod projection must not rewrite (see Start).
+	if !p.cityVolume() {
+		if projection, projectionErr := buildPodRigProjection(controllerCityPath(cfg.Env), cfg); projectionErr != nil {
+			return fmt.Errorf("preparing rig state for session %q: %w: %w", name, runtime.ErrSessionNotFound, projectionErr)
+		} else if projection != nil {
+			if podEnvValue(pod, "GC_RIG") != projection.binding.Name || podEnvValue(pod, "GC_RIG_ROOT") != projection.binding.Path {
+				return fmt.Errorf("%w: session %q pod has stale rig environment", runtime.ErrSessionNotFound, name)
+			}
+			if err := applyPodRigProjection(ctx, p.ops, podName, projection); err != nil {
+				return fmt.Errorf("projecting rig state for session %q: %w: %w", name, runtime.ErrSessionNotFound, err)
+			}
 		}
 	}
 
@@ -575,7 +649,7 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	// created carries neither the record nor the pod-spec environment, and
 	// the respawned agent must not run unmarked. A failed write fails the
 	// relaunch rather than respawning into an unmarked pod.
-	if ctrlCity := cfg.Env["GC_CITY"]; ctrlCity != "" {
+	if ctrlCity := cfg.Env["GC_CITY"]; ctrlCity != "" && !p.cityVolume() {
 		if err := writeRemoteStageInPod(ctx, p.ops, podName, p.cityName, ctrlCity); err != nil {
 			return fmt.Errorf("k8s relaunch %q: recording pod %q as a remote stage of city %s (%s): %w; the agent was not respawned", name, podName, remoteStageCityName(p.cityName, ctrlCity), ctrlCity, err)
 		}
@@ -1694,6 +1768,14 @@ func writeRemoteStageInPod(ctx context.Context, ops k8sOps, podName, cityName, c
 // updating only the pod-local server endpoint mirror. Missing or conflicting
 // state fails closed without initializing or mutating the hosted store.
 func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string) error {
+	return checkBeadsInPod(ctx, ops, podName, cfg, workDir, managedServiceHost, managedServicePort, true)
+}
+
+// checkBeadsInPod runs initBeadsInPod's verification of the scope's hosted
+// identity. With mirror false it stops there and writes nothing, for pods whose
+// .beads is the controller's own directory on a shared volume: rewriting the
+// endpoint mirror there would change the controller's store files.
+func checkBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string, mirror bool) error {
 	identity, err := resolvePodHostedDoltIdentity(cfg.Env, "", managedServiceHost, managedServicePort)
 	if err != nil {
 		return err
@@ -1736,16 +1818,20 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`.beads/metadata.json "$DATABASE" "$PROJECT_ID" || `+
 			`{ echo 'hosted Dolt database or project identity does not match session scope' >&2; exit 1; }; `+
 			`GOT_PREFIX=$(BEADS_DIR="$WD/.beads" bd config get issue_prefix 2>/dev/null) || exit 1; `+
-			`[ "$GOT_PREFIX" = "$PREFIX" ] || { echo 'hosted Dolt beads prefix does not match session scope' >&2; exit 1; }; `+
-			`python3 -c "import json,sys; m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.argv[1]); m.update(p); `+
-			`json.dump(m,open('.beads/metadata.json','w'),indent=2)" "$PATCH" 2>/dev/null || `+
-			`printf '%%s' "$PATCH" | python3 -c "import json,sys; `+
-			`m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.stdin.read()); m.update(p); `+
-			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`,
+			`[ "$GOT_PREFIX" = "$PREFIX" ] || { echo 'hosted Dolt beads prefix does not match session scope' >&2; exit 1; }; `,
 		storeRootB64, projectIDB64, prefixB64, databaseB64, doltHostB64, doltPortB64, patchB64,
 	)
+	if mirror {
+		initCmd += `python3 -c "import json,sys; m=json.load(open('.beads/metadata.json')); ` +
+			`p=json.loads(sys.argv[1]); m.update(p); ` +
+			`json.dump(m,open('.beads/metadata.json','w'),indent=2)" "$PATCH" 2>/dev/null || ` +
+			`printf '%s' "$PATCH" | python3 -c "import json,sys; ` +
+			`m=json.load(open('.beads/metadata.json')); ` +
+			`p=json.loads(sys.stdin.read()); m.update(p); ` +
+			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`
+	} else {
+		initCmd += "true"
+	}
 	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", initCmd}, nil)
 	return err
 }

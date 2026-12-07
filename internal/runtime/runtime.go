@@ -1657,6 +1657,15 @@ type K8sSecretMount struct {
 	MountPath string
 }
 
+// K8sVolumeMount mounts a PersistentVolumeClaim into a pod filesystem path.
+// The JSON names are the wire form of GC_K8S_VOLUME_MOUNTS.
+type K8sVolumeMount struct {
+	Claim     string `json:"claim"`
+	MountPath string `json:"mount_path"`
+	SubPath   string `json:"sub_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+}
+
 // OverlayProviderNames returns the effective provider overlay slots to stage for
 // cfg, preserving first-use order while skipping empty and duplicate names.
 func OverlayProviderNames(cfg Config) []string {

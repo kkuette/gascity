@@ -238,6 +238,16 @@ func k8sSecretProjectionChanged(oldCfg, newCfg *config.City, name string) bool {
 		!slices.Equal(oldCfg.Session.K8s.SecretMounts, newCfg.Session.K8s.SecretMounts)
 }
 
+// k8sVolumeMountsChanged reports whether a reload changes the
+// PersistentVolumeClaim mounts a k8s or hybrid provider captured at
+// construction.
+func k8sVolumeMountsChanged(oldCfg, newCfg *config.City, name string) bool {
+	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
+		return false
+	}
+	return !slices.Equal(oldCfg.Session.K8s.VolumeMounts, newCfg.Session.K8s.VolumeMounts)
+}
+
 // k8sPodIdentityChanged reports whether a reload changes the pod identity
 // (run_as_user, run_as_group, fs_group) a k8s or hybrid provider captured at
 // construction.
@@ -269,6 +279,7 @@ func sessionProviderRebuildNeeded(oldCfg, newCfg *config.City, oldName, newName 
 	return oldName != newName ||
 		packRuntimeDeclarationChanged(oldCfg, newCfg, newName) ||
 		k8sSecretProjectionChanged(oldCfg, newCfg, newName) ||
+		k8sVolumeMountsChanged(oldCfg, newCfg, newName) ||
 		k8sPodIdentityChanged(oldCfg, newCfg, newName)
 }
 
@@ -284,6 +295,8 @@ func providerSwapSummaryFor(oldCfg, newCfg *config.City, oldName, newName string
 		return fmt.Sprintf("%s ACP composition changed", displayProviderName(newName))
 	case k8sSecretProjectionChanged(oldCfg, newCfg, newName):
 		return fmt.Sprintf("%s secret projection changed", displayProviderName(newName))
+	case k8sVolumeMountsChanged(oldCfg, newCfg, newName):
+		return fmt.Sprintf("%s volume mounts changed", displayProviderName(newName))
 	case k8sPodIdentityChanged(oldCfg, newCfg, newName):
 		return fmt.Sprintf("%s pod identity changed", displayProviderName(newName))
 	default:

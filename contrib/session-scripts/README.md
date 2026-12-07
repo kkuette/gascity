@@ -124,8 +124,9 @@ controller as a pod. The native provider reads cluster settings from
 session), `GC_K8S_CONTEXT`, `GC_K8S_SERVICE_ACCOUNT`, `GC_K8S_PREBAKED`, the
 resources `GC_K8S_CPU_REQUEST` (default `500m`), `GC_K8S_MEM_REQUEST` (`1Gi`),
 `GC_K8S_CPU_LIMIT` (`2`) and `GC_K8S_MEM_LIMIT` (`4Gi`), the JSON-valued
-`GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS` and `GC_K8S_AFFINITY`, and
-`GC_K8S_PRIORITY_CLASS_NAME`.
+`GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS` and `GC_K8S_AFFINITY`,
+`GC_K8S_PRIORITY_CLASS_NAME`, and the JSON-valued `GC_K8S_VOLUME_MOUNTS`
+(below).
 
 The native provider creates agent pods with Restricted-compatible security
 settings by default and leaves UID, primary GID, and `fsGroup` unset. Kubernetes
@@ -137,6 +138,55 @@ Optional `[session.k8s] run_as_user`, `run_as_group`, and `fs_group` values
 configure those Pod fields for a session; `GC_K8S_RUN_AS_USER`,
 `GC_K8S_RUN_AS_GROUP`, and `GC_K8S_FS_GROUP` environment variables override
 the TOML values. Gas City does not allocate UIDs.
+
+`[session.k8s] volume_mounts` mounts existing PersistentVolumeClaims of the
+session namespace into the agent container, for example a persistent city
+directory:
+
+```toml
+[session.k8s]
+volume_mounts = [
+  { claim = "city-data", mount_path = "/workspace", sub_path = "cities/my-city" },
+  { claim = "shared-cache", mount_path = "/cache", read_only = true },
+]
+```
+
+`claim` and `mount_path` (absolute) are required; `sub_path` (relative, no
+`..`) mounts a subdirectory of the volume; `read_only` defaults to false. Gas
+City only declares the volume and Kubernetes places the Pod, so a
+`ReadWriteOnce` claim works as long as every Pod that mounts it lands on the
+node that holds it. The mount paths may not repeat, overlap a `secret_mounts`
+path (or the default Secret mount), or sit on `/city-stage`. Configuration load
+checks these rules without reading the cluster. `GC_K8S_VOLUME_MOUNTS` carries
+the same list as a JSON array with the same field names, for a tool that starts
+the controller without writing `city.toml`; when set it replaces the configured
+list as a whole (`[]` clears it), as `GC_K8S_RUN_AS_USER` replaces `run_as_user`:
+
+```sh
+GC_K8S_VOLUME_MOUNTS='[{"claim":"city-data","mount_path":"/workspace","sub_path":"cities/my-city"}]'
+```
+
+A volume mounted exactly at `/workspace`, where session pods see the city root,
+holds the city, so such a pod behaves like a `prebaked` one: no `ws` or `city`
+`emptyDir`, no staging init container, no copy of the city directory and no
+`gc init` in the pod, and the entrypoint waits on the store-ready marker once
+the controller has verified the session's store. Because that volume is the
+controller's own city, the provider also writes nothing onto it that is meant
+for one pod: no `.gc/remote-stage.toml` record, no rig binding or suspension
+projection, and the `.beads` endpoint mirror is checked but not rewritten. The
+pod environment still marks the pod's processes as a remote stage of the
+controller's city. Overlays and `copy_files` are not copied into such a pod
+either: the files the session needs under its work directory come from the
+shared city itself, which the controller prepares. The legacy `LINUX_USERNAME`
+path is refused on a city volume, since it would `chown -R` the controller's
+city. A mount at `/workspace` may not be `read_only`. A volume that is not the
+city leaves staging as it was, but may not sit under `/workspace` unless the
+city is already in place (a volume at `/workspace`, or `prebaked`): staging
+copies the controller's files there and would overwrite the volume, so such a
+pod is refused. A mount may not overlap the controller's city path when `gc`
+mounts the city there either. When the volume is a PVC owned by another user,
+`fs_group` (or a cluster-assigned `fsGroup`) lets kubelet make it writable by
+the agent.
 
 Agent pods now set `runAsNonRoot`, and Kubernetes cannot verify a named image
 user against it. An agent image with a named `USER`, such as an older

@@ -571,6 +571,7 @@ K8sConfig holds native K8s session provider settings; identity fields run_as_use
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
 | `secret_env` | []K8sSecretEnv |  |  | SecretEnv projects Kubernetes Secret keys into named container env vars. A non-empty list replaces the default GITHUB_TOKEN projection. |
 | `secret_mounts` | []K8sSecretMount |  |  | SecretMounts mounts Kubernetes Secrets read-only into the agent container. A non-empty list replaces the default claude-credentials mount. |
+| `volume_mounts` | []K8sVolumeMount |  |  | VolumeMounts mounts existing PersistentVolumeClaims into the agent container. GC_K8S_VOLUME_MOUNTS (a JSON array of the same entries) replaces the whole list when set. A mount at /workspace holds the city itself, so those pods skip the copy of the city directory. |
 
 ## K8sSecretEnv
 
@@ -590,6 +591,17 @@ K8sSecretMount describes a Secret mounted read-only into an agent container.
 |-------|------|----------|---------|-------------|
 | `secret` | string | **yes** |  |  |
 | `mount_path` | string | **yes** |  |  |
+
+## K8sVolumeMount
+
+K8sVolumeMount describes a PersistentVolumeClaim of the session namespace mounted into an agent container.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `claim` | string | **yes** |  | Claim is the name of the PersistentVolumeClaim, in the namespace of the session pods. |
+| `mount_path` | string | **yes** |  | MountPath is the absolute path of the mount inside the container. |
+| `sub_path` | string |  |  | SubPath mounts a subdirectory of the volume instead of its root. It is relative and holds no "..". |
+| `read_only` | boolean |  |  | ReadOnly mounts the volume read-only. Default: false. |
 
 ## LocalDoctorCheck
 

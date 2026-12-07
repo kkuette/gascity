@@ -48,7 +48,7 @@ func TestK8sPodInformerControllerOptInAndCLIDirect(t *testing.T) {
 					t.Error("controller informer must have a cancellable lifetime")
 				}
 			}
-			newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, string) (runtime.Provider, error) {
+			newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, []runtime.K8sVolumeMount, string) (runtime.Provider, error) {
 				constructions++
 				return nil, stop
 			}
