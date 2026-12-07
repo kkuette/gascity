@@ -43,6 +43,10 @@ namespace = "gc"
 # cpu_limit = "2"
 # mem_limit = "4Gi"
 # prebaked = true                  # skip init container + staging (use with gc build-image)
+# volume_mounts = [                # mount existing PVCs; GC_K8S_VOLUME_MOUNTS (JSON) replaces this list
+#   { claim = "city-data", mount_path = "/workspace", sub_path = "cities/my-city" },
+#   { claim = "shared-cache", mount_path = "/cache", read_only = true },
+# ]
 # run_as_user = 23456              # optional UID; unset lets cluster admission choose
 # run_as_group = 0                  # optional primary GID
 # fs_group = 34567                  # optional volume group for staged workspace EmptyDirs
