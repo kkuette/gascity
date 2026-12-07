@@ -1120,14 +1120,8 @@ cmd/gc/order_dispatch.go	storeFirstOpenDescendantByWalk	raw-param	1
 cmd/gc/order_dispatch.go	storeHasOpenDescendants	raw-param	1
 cmd/gc/order_dispatch.go	storeListContains	raw-param	2
 cmd/gc/order_dispatch.go	storeOpenDescendantIDs	raw-param	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetention	mint	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetention	raw-param	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetention	read-marker	1
 cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetentionAcrossStores	raw-param	1
 cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetentionAcrossStoresBounded	raw-param	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetentionBounded	mint	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetentionBounded	raw-param	1
-cmd/gc/order_dispatch.go	sweepClosedOrderTrackingRetentionBounded	read-marker	1
 cmd/gc/order_dispatch.go	sweepOrphanedOrderTracking	raw-param	1
 cmd/gc/order_dispatch.go	sweepOrphanedOrderTrackingLimit	mint	1
 cmd/gc/order_dispatch.go	sweepOrphanedOrderTrackingLimit	raw-param	1
