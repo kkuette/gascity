@@ -165,62 +165,72 @@ delete_after_close = "1ns"
 	}
 }
 
-// retentionProbeStore records how the retention prune reads and deletes. Its
-// reads of a root's members (the "nothing left stranded" screen, and the
-// set-level re-check before a delete) can be slowed, to make overlap between
-// workers observable, and counted; deletes go through DeleteBatch and are
-// recorded one batch at a time. DeleteBatch is only ever called from the
-// goroutine that runs the prune, so batches needs no lock; the read counters
-// are touched by the screening workers and are atomic.
+// retentionProbeStore records how the retention prune reads and deletes. It
+// counts every call the prune makes on the store, by kind, so a test can say
+// what a pass costs; deletes go through DeleteBatch (tolerating an id that is
+// already gone, as the BatchDeleter contract has it) and are recorded one
+// batch at a time. The prune is sequential, so the batches need no lock; the
+// counters are atomic anyway.
 type retentionProbeStore struct {
 	*beads.MemStore
-	delay       time.Duration
-	rootReads   atomic.Int32
-	inFlight    atomic.Int32
-	maxInFlight atomic.Int32
-	listCalls   atomic.Int32
 	// historyReads counts the reads of the closed tracking history.
 	historyReads atomic.Int32
-	// afterRootReads runs after each members read, with the running count.
-	afterRootReads func(n int32)
-	batches        [][]string
+	// openLists counts the reads of every not-closed bead (the screen).
+	openLists atomic.Int32
+	// memberReads counts the reads filtered on a root (the per-candidate
+	// check the set screen replaces).
+	memberReads atomic.Int32
+	getCalls    atomic.Int32
+	depCalls    atomic.Int32
+	// afterHistoryRead runs once the closed history has been returned.
+	afterHistoryRead func()
+	// afterOpenList runs after each screen's read, with the running count.
+	afterOpenList func(n int32)
+	batches       [][]string
 }
 
 func (s *retentionProbeStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	s.listCalls.Add(1)
-	if q.Label == labelOrderTracking && q.Status == "closed" {
+	got, err := s.MemStore.List(q)
+	switch {
+	case q.Label == labelOrderTracking && q.Status == "closed":
 		s.historyReads.Add(1)
-	}
-	if q.Metadata[beadmeta.RootBeadIDMetadataKey] == "" {
-		return s.MemStore.List(q)
-	}
-	running := s.inFlight.Add(1)
-	for {
-		seen := s.maxInFlight.Load()
-		if running <= seen || s.maxInFlight.CompareAndSwap(seen, running) {
-			break
+		if s.afterHistoryRead != nil {
+			s.afterHistoryRead()
+		}
+	case q.Metadata[beadmeta.RootBeadIDMetadataKey] != "":
+		s.memberReads.Add(1)
+	case q.AllowScan && q.Label == "" && q.Status == "":
+		n := s.openLists.Add(1)
+		if s.afterOpenList != nil {
+			s.afterOpenList(n)
 		}
 	}
-	if s.delay > 0 {
-		time.Sleep(s.delay)
-	}
-	got, err := s.MemStore.List(q)
-	s.inFlight.Add(-1)
-	n := s.rootReads.Add(1)
-	if s.afterRootReads != nil {
-		s.afterRootReads(n)
-	}
 	return got, err
+}
+
+func (s *retentionProbeStore) Get(id string) (beads.Bead, error) {
+	s.getCalls.Add(1)
+	return s.MemStore.Get(id)
+}
+
+func (s *retentionProbeStore) DepList(id, direction string) ([]beads.Dep, error) {
+	s.depCalls.Add(1)
+	return s.MemStore.DepList(id, direction)
 }
 
 func (s *retentionProbeStore) DeleteBatch(ids []string) error {
 	s.batches = append(s.batches, slices.Clone(ids))
 	for _, id := range ids {
-		if err := s.MemStore.Delete(id); err != nil {
+		if err := s.MemStore.Delete(id); err != nil && !errors.Is(err, beads.ErrNotFound) {
 			return err
 		}
 	}
 	return nil
+}
+
+// calls is every read the prune made apart from the one of the closed history.
+func (s *retentionProbeStore) calls() int {
+	return int(s.openLists.Load() + s.memberReads.Load() + s.getCalls.Load() + s.depCalls.Load())
 }
 
 // seedRetentionBacklog builds a store holding perOrder closed tracking beads
@@ -278,11 +288,10 @@ var retentionTestPolicy = orderTrackingRetentionPolicy{
 }
 
 // TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects pins the
-// final set of a prune over a backlog bigger than one chunk, with live work
+// final set of a prune over a backlog bigger than one batch, with live work
 // under some candidates and three orders: with and without a cap it deletes
 // exactly the candidates that own nothing live, in the order the rule takes
-// them, and never one that owns an open step. The screens run in parallel, so
-// this is also the case to run under -race.
+// them, and never one that owns an open step.
 func TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	names := []string{"alpha", "beta", "gamma"}
@@ -291,9 +300,6 @@ func TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects(t *testing.T
 	for _, limit := range []int{0, 100} {
 		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
 			seed, candidates, owners := seedRetentionBacklog(now, names, perOrder, liveEverySeventh)
-			if len(candidates) <= orderTrackingRetentionChunk*2 {
-				t.Fatalf("backlog of %d candidates does not span several chunks", len(candidates))
-			}
 			store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
 
 			var want []string
@@ -316,8 +322,8 @@ func TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects(t *testing.T
 			}
 			var batched []string
 			for _, batch := range store.batches {
-				if len(batch) > orderTrackingRetentionChunk {
-					t.Fatalf("a delete batch holds %d ids, want at most one chunk of %d", len(batch), orderTrackingRetentionChunk)
+				if len(batch) > orderTrackingRetentionBatch {
+					t.Fatalf("a delete batch holds %d ids, want at most %d", len(batch), orderTrackingRetentionBatch)
 				}
 				batched = append(batched, batch...)
 			}
@@ -354,32 +360,65 @@ func TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects(t *testing.T
 	}
 }
 
-// TestPruneClosedOrderTrackingRetentionScreensInParallelWithinTheWorkerBound
-// shows the screens overlap, and never by more than the worker bound.
-func TestPruneClosedOrderTrackingRetentionScreensInParallelWithinTheWorkerBound(t *testing.T) {
+// TestPruneClosedOrderTrackingRetentionCostsRoundTripsPerBatchNotPerCandidate
+// counts the calls a pass makes on the store, over backlogs of very different
+// sizes: apart from the one read of the closed history, a pass makes two
+// reads of the open beads per batch (the screen and the re-check before the
+// delete) and no read of its own for any candidate (no member read, no Get,
+// no dependency read), so the cost per batch is the same
+// whatever the backlog holds, and the number of batches is the backlog divided
+// by the batch size.
+func TestPruneClosedOrderTrackingRetentionCostsRoundTripsPerBatchNotPerCandidate(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 40+minClosedOrderTrackingRetained, func(int) bool { return false })
-	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil), delay: 2 * time.Millisecond}
-
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
-	if err != nil || prune.deleted != len(candidates) {
-		t.Fatalf("prune = (%d, %v), want (%d, nil)", prune.deleted, err, len(candidates))
+	var perBatch []float64
+	for _, candidates := range []int{40, 3 * orderTrackingRetentionBatch, 5*orderTrackingRetentionBatch + 17} {
+		seed, ids, _ := seedRetentionBacklog(now, []string{"alpha"}, candidates+minClosedOrderTrackingRetained, func(i int) bool { return i%50 == 7 })
+		store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+		prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+		if err != nil {
+			t.Fatalf("%d candidates: prune: %v", candidates, err)
+		}
+		if prune.examined != len(ids) {
+			t.Fatalf("%d candidates: examined = %d", candidates, prune.examined)
+		}
+		batches := (len(ids) + orderTrackingRetentionBatch - 1) / orderTrackingRetentionBatch
+		if got := store.historyReads.Load(); got != 1 {
+			t.Fatalf("%d candidates: closed-history reads = %d, want 1", candidates, got)
+		}
+		if got := store.memberReads.Load(); got != 0 {
+			t.Fatalf("%d candidates: %d per-root member reads, want none", candidates, got)
+		}
+		if got := store.getCalls.Load(); got != 0 {
+			t.Fatalf("%d candidates: %d Get calls, want none (no ancestor is closed here)", candidates, got)
+		}
+		if got := store.depCalls.Load(); got != 0 {
+			t.Fatalf("%d candidates: %d dependency reads, want none", candidates, got)
+		}
+		if got := int(store.openLists.Load()); got != 2*batches {
+			t.Fatalf("%d candidates: %d reads of the open beads, want two per batch (the screen and the re-check): %d", candidates, got, 2*batches)
+		}
+		if len(store.batches) != batches {
+			t.Fatalf("%d candidates: %d delete batches, want %d", candidates, len(store.batches), batches)
+		}
+		perBatch = append(perBatch, float64(store.calls())/float64(batches))
 	}
-	if got := store.maxInFlight.Load(); got < 2 || got > orderTrackingRetentionCheckWorkers {
-		t.Fatalf("most member reads in flight = %d, want between 2 and the worker bound %d", got, orderTrackingRetentionCheckWorkers)
+	for _, got := range perBatch {
+		if got != perBatch[0] {
+			t.Fatalf("calls per batch = %v, want the same at every backlog size", perBatch)
+		}
 	}
 }
 
-// TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierChunksDeletedAtDeadline
-// is the interrupted pass: a run stopped by its deadline between chunks has
-// deleted the chunks it finished, reports why it stopped and how many
+// TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierBatchesDeletedAtDeadline
+// is the interrupted pass: a run stopped by its deadline between batches has
+// deleted the batches it finished, reports why it stopped and how many
 // candidates it never examined, and leaves exactly those in the store.
-func TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierChunksDeletedAtDeadline(t *testing.T) {
+func TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierBatchesDeletedAtDeadline(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionChunk+minClosedOrderTrackingRetained, func(int) bool { return false })
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionBatch+minClosedOrderTrackingRetained, func(int) bool { return false })
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
 
-	// The clock reads "past the deadline" once the first chunk is deleted.
+	// The clock reads "past the deadline" once the first batch is deleted.
 	deadline := now.Add(time.Hour)
 	budget := orderTrackingRetentionBudget{
 		deadline: deadline,
@@ -397,10 +436,10 @@ func TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierChunksDeletedAtDeadlin
 	if prune.stop != orderTrackingRetentionStopDeadline {
 		t.Fatalf("stop = %q, want %q", prune.stop, orderTrackingRetentionStopDeadline)
 	}
-	if prune.deleted != orderTrackingRetentionChunk || len(store.batches) != 1 {
-		t.Fatalf("deleted = %d in %d batch(es), want one chunk of %d", prune.deleted, len(store.batches), orderTrackingRetentionChunk)
+	if prune.deleted != orderTrackingRetentionBatch || len(store.batches) != 1 {
+		t.Fatalf("deleted = %d in %d batch(es), want one batch of %d", prune.deleted, len(store.batches), orderTrackingRetentionBatch)
 	}
-	if want := len(candidates) - orderTrackingRetentionChunk; prune.unexamined != want {
+	if want := len(candidates) - orderTrackingRetentionBatch; prune.unexamined != want {
 		t.Fatalf("unexamined = %d, want %d", prune.unexamined, want)
 	}
 	if left := remainingBeads(t, store, candidates); len(left) != prune.unexamined {
@@ -408,26 +447,20 @@ func TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierChunksDeletedAtDeadlin
 	}
 	for _, id := range store.batches[0] {
 		if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
-			t.Fatalf("Get(%s) = %v, want it deleted with the first chunk", id, err)
+			t.Fatalf("Get(%s) = %v, want it deleted with the first batch", id, err)
 		}
 	}
 }
 
-// TestPruneClosedOrderTrackingRetentionDeadlineInsideAChunkDeletesTheScreened
-// stops the budget while a chunk is being screened. Every candidate is then
-// either deleted (it was screened and cleared) or reported unexamined (it was
-// not), none is lost between the two, and the deletes did happen.
-func TestPruneClosedOrderTrackingRetentionDeadlineInsideAChunkDeletesTheScreened(t *testing.T) {
+// TestPruneClosedOrderTrackingRetentionDeadlineInsideAScreenStillDeletesTheBatch
+// stops the budget while a batch is being screened: the batch is a screen, a
+// re-check and a delete, all finish, and nothing after it is started.
+func TestPruneClosedOrderTrackingRetentionDeadlineInsideAScreenStillDeletesTheBatch(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionChunk+minClosedOrderTrackingRetained, func(int) bool { return false })
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionBatch+minClosedOrderTrackingRetained, func(int) bool { return false })
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-	const screenedBeforeDeadline = orderTrackingRetentionChunk / 2
 	var expired atomic.Bool
-	store.afterRootReads = func(n int32) {
-		if n >= screenedBeforeDeadline {
-			expired.Store(true)
-		}
-	}
+	store.afterOpenList = func(int32) { expired.Store(true) }
 	deadline := now.Add(time.Hour)
 	budget := orderTrackingRetentionBudget{
 		deadline: deadline,
@@ -445,8 +478,8 @@ func TestPruneClosedOrderTrackingRetentionDeadlineInsideAChunkDeletesTheScreened
 	if prune.stop != orderTrackingRetentionStopDeadline {
 		t.Fatalf("stop = %q, want %q", prune.stop, orderTrackingRetentionStopDeadline)
 	}
-	if prune.deleted < screenedBeforeDeadline || prune.deleted >= orderTrackingRetentionChunk {
-		t.Fatalf("deleted = %d, want the screened part of one chunk (at least %d, under %d)", prune.deleted, screenedBeforeDeadline, orderTrackingRetentionChunk)
+	if prune.deleted != orderTrackingRetentionBatch || store.openLists.Load() != 2 {
+		t.Fatalf("deleted = %d after %d read(s) of the open beads, want the one batch that was being screened, screen and re-check included", prune.deleted, store.openLists.Load())
 	}
 	if prune.deleted+prune.unexamined != len(candidates) {
 		t.Fatalf("deleted %d + unexamined %d != %d candidates", prune.deleted, prune.unexamined, len(candidates))
@@ -468,6 +501,177 @@ func TestPruneClosedOrderTrackingRetentionExpiredDeadlineExaminesNothing(t *test
 	}
 	if prune.deleted != 0 || prune.unexamined != len(candidates) || prune.stop != orderTrackingRetentionStopDeadline || len(store.batches) != 0 {
 		t.Fatalf("prune = %+v with %d batch(es), want nothing deleted and all %d unexamined", prune, len(store.batches), len(candidates))
+	}
+}
+
+// TestPruneClosedOrderTrackingRetentionACandidateGoneBetweenListAndDeleteDoesNotBlock:
+// another sweeper deletes some candidates after the closed history was read.
+// They are not in the store when the batch is screened or deleted; the pass
+// still finishes, deletes the others, reports no error and terminates.
+func TestPruneClosedOrderTrackingRetentionACandidateGoneBetweenListAndDeleteDoesNotBlock(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 2*orderTrackingRetentionBatch+minClosedOrderTrackingRetained, func(int) bool { return false })
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	gone := []string{candidates[0], candidates[orderTrackingRetentionBatch+3], candidates[len(candidates)-1]}
+	store.afterHistoryRead = func() {
+		for _, id := range gone {
+			if err := store.MemStore.Delete(id); err != nil {
+				t.Errorf("Delete(%s): %v", id, err)
+			}
+		}
+	}
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+	if err != nil {
+		t.Fatalf("prune: %v, want nil when candidates vanished", err)
+	}
+	if prune.stop != orderTrackingRetentionStopNone || prune.examined != len(candidates) {
+		t.Fatalf("prune = %+v, want every candidate examined and no early stop", prune)
+	}
+	if left := remainingBeads(t, store, candidates); len(left) != 0 {
+		t.Fatalf("%d candidates left, want them all deleted or already gone", len(left))
+	}
+}
+
+// TestPruneClosedOrderTrackingRetentionExamineBoundCountsKeptCandidates: the
+// bound of the controller's cycle counts the candidates looked at, not the
+// ones deleted. A backlog whose candidates all own live work deletes nothing,
+// so no delete cap ever stops it; the examine bound does, after exactly that
+// many candidates.
+func TestPruneClosedOrderTrackingRetentionExamineBoundCountsKeptCandidates(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	seed, candidates, owners := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionBatch+minClosedOrderTrackingRetained, func(int) bool { return true })
+	if len(owners) != len(candidates) {
+		t.Fatalf("fixture: %d owners for %d candidates", len(owners), len(candidates))
+	}
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	const examine = orderTrackingRetentionBatch + 44
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: 100, examine: examine})
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if prune.deleted != 0 || prune.examined != examine || prune.stop != orderTrackingRetentionStopExamined {
+		t.Fatalf("prune = %+v, want nothing deleted, %d examined, stop %q", prune, examine, orderTrackingRetentionStopExamined)
+	}
+	if want := len(candidates) - examine; prune.unexamined != want {
+		t.Fatalf("unexamined = %d, want %d", prune.unexamined, want)
+	}
+}
+
+// TestSweepClosedOrderTrackingRetentionExamineBoundIsSharedAcrossStores: the
+// examine bound is one budget for the cycle, not one per store.
+func TestSweepClosedOrderTrackingRetentionExamineBoundIsSharedAcrossStores(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	var stores []beads.Store
+	for range 3 {
+		seed, _, _ := seedRetentionBacklog(now, []string{"alpha"}, 2*orderTrackingRetentionBatch+minClosedOrderTrackingRetained, func(int) bool { return true })
+		stores = append(stores, &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)})
+	}
+	const examine = 3*orderTrackingRetentionBatch + 10
+	result, err := sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores, nil, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: 100, examine: examine})
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if result.examined != examine || result.stop != orderTrackingRetentionStopExamined || result.deleted != 0 {
+		t.Fatalf("result = %+v, want %d examined in all, stop %q, nothing deleted", result, examine, orderTrackingRetentionStopExamined)
+	}
+}
+
+// openListFailsStore cannot read the open beads, as a store whose server went
+// away between the closed history and the screen cannot.
+type openListFailsStore struct {
+	*retentionProbeStore
+}
+
+func (s *openListFailsStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.AllowScan && q.Label == "" && q.Status == "" {
+		return nil, errors.New("store unreachable")
+	}
+	return s.retentionProbeStore.List(q)
+}
+
+// TestPruneClosedOrderTrackingRetentionFailsClosedWhenTheScreenCannotRead: a
+// screen that cannot read the open beads cannot prove a batch safe, so nothing
+// is deleted and the error is returned.
+func TestPruneClosedOrderTrackingRetentionFailsClosedWhenTheScreenCannotRead(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 5+minClosedOrderTrackingRetained, func(int) bool { return false })
+	probe := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	prune, err := pruneClosedOrderTrackingRetention(&openListFailsStore{probe}, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+	if err == nil || !strings.Contains(err.Error(), "store unreachable") {
+		t.Fatalf("err = %v, want the read error", err)
+	}
+	if prune.deleted != 0 || len(probe.batches) != 0 {
+		t.Fatalf("deleted %d in %d batch(es), want nothing", prune.deleted, len(probe.batches))
+	}
+	if left := remainingBeads(t, probe, candidates); len(left) != len(candidates) {
+		t.Fatalf("%d of %d candidates left, want all", len(left), len(candidates))
+	}
+}
+
+// TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps
+// compares the set screen with the per-root check it replaces
+// (assertWorkflowDeleteLeavesNothingStranded) over every shape of live work
+// the check knows: a member stamped with the root, a step linked by ParentID
+// only, a grandchild under a closed step, a transient message, work under a
+// transient bead, closed members only, and nothing at all. The screen keeps
+// every root the check keeps (and here exactly those), and never reports a
+// bead outside the ids it was asked about.
+func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *testing.T) {
+	root := func(id string) beads.Bead {
+		return beads.Bead{ID: id, Title: "order:x", Status: "closed", Type: "task", Labels: []string{labelOrderTracking}}
+	}
+	stamped := func(id, rootID, status string) beads.Bead {
+		return beads.Bead{ID: id, Title: "step", Status: status, Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID}}
+	}
+	seed := []beads.Bead{
+		root("r-stamped"), stamped("s1", "r-stamped", "open"),
+		root("r-parent"), {ID: "s2", Title: "step", Status: "in_progress", Type: "task", ParentID: "r-parent"},
+		root("r-grand"), {ID: "g-mid", Title: "mid", Status: "closed", Type: "task", ParentID: "r-grand"}, {ID: "g-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "g-mid"},
+		root("r-mail"), {ID: "m1", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-mail"}},
+		root("r-closed"), stamped("c1", "r-closed", "closed"),
+		root("r-none"),
+		root("r-stamped-chain"), {ID: "sc-mid", Title: "mid", Status: "closed", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-stamped-chain"}},
+		{ID: "sc-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "sc-mid"},
+		root("r-other"), {ID: "other-step", Title: "step", Status: "open", Type: "task", ParentID: "unrelated-open-parent"},
+		{ID: "unrelated-open-parent", Title: "p", Status: "open", Type: "task"},
+	}
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	ids := []string{"r-stamped", "r-parent", "r-grand", "r-mail", "r-closed", "r-none", "r-stamped-chain", "r-other"}
+
+	live, err := orderTrackingRetentionLiveRoots(store, ids)
+	if err != nil {
+		t.Fatalf("orderTrackingRetentionLiveRoots: %v", err)
+	}
+	for _, id := range ids {
+		perRoot := assertWorkflowDeleteLeavesNothingStranded(store, id, nil)
+		if perRoot != nil && !errors.Is(perRoot, errWorkflowDeleteLiveDescendants) {
+			t.Fatalf("per-root check of %s: %v", id, perRoot)
+		}
+		_, kept := live[id]
+		perRootKeeps := perRoot != nil
+		switch {
+		case perRootKeeps && !kept:
+			t.Errorf("%s: the per-root check keeps it and the set screen does not", id)
+		case !perRootKeeps && kept && id != "r-stamped-chain":
+			t.Errorf("%s: the set screen keeps it and the per-root check does not", id)
+		}
+	}
+	// The one root the screen keeps and the check lets go: an open step under
+	// a closed member of the root, linked to it by ParentID only. The check
+	// reaches the member only through the membership index (closed, so no
+	// hit) and the walk (the member is not a ParentID child of the root); the
+	// screen reads the member's own root stamp and keeps the root. It is a
+	// root kept one sweep longer, never a stranded step.
+	if _, kept := live["r-stamped-chain"]; !kept {
+		t.Errorf("r-stamped-chain: the screen lets go of a root with an open step below a stamped member")
+	}
+	for id := range live {
+		if !slices.Contains(ids, id) {
+			t.Errorf("screen reported %s, which it was not asked about", id)
+		}
+	}
+	if got := store.getCalls.Load(); got < 1 {
+		t.Fatalf("Get calls = %d, want the closed ancestors read (g-mid, sc-mid)", got)
 	}
 }
 

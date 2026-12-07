@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -109,6 +108,15 @@ const (
 	// orderTrackingRetentionWatchdogDeleteBudget bounds the number of
 	// closed order-tracking beads deleted per watchdog invocation.
 	orderTrackingRetentionWatchdogDeleteBudget = 100
+	// orderTrackingRetentionWatchdogExamineBudget bounds the number of closed
+	// order-tracking candidates one watchdog invocation looks at, kept or
+	// deleted. The delete budget alone does not bound a cycle: candidates that
+	// are all kept, or all already gone, are never deleted.
+	orderTrackingRetentionWatchdogExamineBudget = 1000
+	// orderTrackingRetentionWatchdogTimeBudget bounds how long one watchdog
+	// invocation starts new batches for, as the controller's cycle waits for
+	// it. A batch under way finishes.
+	orderTrackingRetentionWatchdogTimeBudget = 20 * time.Second
 )
 
 // defaultOrderTrackingDeleteAfterClose is derived from the canonical config
@@ -3475,7 +3483,9 @@ type orderTrackingSweepResult struct {
 }
 
 type orderTrackingRetentionSweepResult struct {
-	deleted     int
+	deleted int
+	// examined counts the candidates the sweep looked at across the stores.
+	examined    int
 	storesSwept int
 	// stop is why the sweep ended before examining every eligible bead, or
 	// empty when it did not stop early.
@@ -3795,6 +3805,14 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores []beads.Store, p
 				continue
 			}
 		}
+		if budget.examine > 0 {
+			storeBudget.examine = budget.examine - result.examined
+			if storeBudget.examine <= 0 {
+				result.stop = orderTrackingRetentionStopExamined
+				result.storesSkipped++
+				continue
+			}
+		}
 		if budget.expired() {
 			result.stop = orderTrackingRetentionStopDeadline
 			result.storesSkipped++
@@ -3808,6 +3826,7 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores []beads.Store, p
 			prune, err = pruneClosedOrderTrackingRetention(store, now, policy, onlyOrders, storeBudget)
 		}
 		result.deleted += prune.deleted
+		result.examined += prune.examined
 		result.unexamined += prune.unexamined
 		if prune.stop != orderTrackingRetentionStopNone {
 			result.stop = prune.stop
@@ -3821,34 +3840,22 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores []beads.Store, p
 	return result, errors.Join(errs...)
 }
 
-// sweepClosedOrderTrackingRetentionAcrossStoresBounded is the watchdog variant
-// of sweepClosedOrderTrackingRetentionAcrossStores. It stops once the total
-// deletion count across all stores reaches limit, returning the partial deleted
-// count with a nil error on budget exhaustion. Store errors are returned as
-// normal; deletion errors within budget are propagated.
+// sweepClosedOrderTrackingRetentionAcrossStoresBounded is the controller-cycle
+// variant of sweepClosedOrderTrackingRetentionAcrossStores: the same engine as
+// the command, under a budget that bounds the cycle by what it examines and by
+// the time it takes as well as by what it deletes. It returns the number
+// deleted; reaching a bound is not an error, the next cycle resumes from what
+// is left. Store errors are returned as normal.
 func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) { //nolint:unparam // onlyOrders is nil at all current call sites; preserved for API parity with the unbounded variant
 	if limit <= 0 {
 		return 0, nil
 	}
-	deleted := 0
-	var errs []error
-	for i, store := range stores {
-		if store == nil {
-			continue
-		}
-		remaining := limit - deleted
-		if remaining <= 0 {
-			break
-		}
-		// Enforce the global budget by passing the remaining allowance to the
-		// per-store bounded sweep, which stops deleting once it is spent.
-		n, err := sweepClosedOrderTrackingRetentionBounded(store, now, policy, onlyOrders, remaining)
-		deleted += n
-		if err != nil {
-			errs = append(errs, fmt.Errorf("pruning closed order-tracking %s: %w", orderTrackingSweepStoreLabel(store, i), err))
-		}
-	}
-	return deleted, errors.Join(errs...)
+	result, err := sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores, nil, now, policy, onlyOrders, orderTrackingRetentionBudget{
+		limit:    limit,
+		examine:  orderTrackingRetentionWatchdogExamineBudget,
+		deadline: time.Now().Add(orderTrackingRetentionWatchdogTimeBudget),
+	})
+	return result.deleted, err
 }
 
 // sweepClosedOrderTrackingRetention prunes every expired closed order-tracking
@@ -3883,22 +3890,17 @@ func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, 
 }
 
 const (
-	// orderTrackingRetentionCheckWorkers bounds how many "nothing is left
-	// stranded" reads of one store run at once. Each is a read-only query (a
-	// bd subprocess on one connection of its own, or a pooled SQL query), and
-	// the native Dolt pool caps a scope at 5 connections (doltpool.maxOpenConns),
-	// so 4 leaves one for the rest of the controller.
-	orderTrackingRetentionCheckWorkers = 4
-	// orderTrackingRetentionChunk is how many candidates are screened before
-	// the cleared ones are deleted as one batch. Deleting per chunk, rather
-	// than once at the end, is what lets a run cut short at its deadline keep
-	// the work it has done. It also bounds what is left to do once the
-	// deadline has passed: the screens in flight (at most one candidate's
-	// three reads per worker), the set-level re-check of the chunk's cleared
-	// members (at most chunk/workers reads per worker, 4 here) and one batch
-	// delete, about 8 store round trips in all. The chunk stays well under a
-	// store's own delete chunk (256 ids per bd delete).
-	orderTrackingRetentionChunk = 16
+	// orderTrackingRetentionBatch is how many candidates one step of a prune
+	// screens and deletes together. The screen of a batch is a handful of
+	// reads whatever the batch holds (see orderTrackingRetentionLiveRoots),
+	// so a pass costs a number of store round trips that grows with the number
+	// of batches, not with the number of candidates. 256 is the size of the
+	// store's own delete chunk (bdDeleteBatchChunk), so a batch is one
+	// `bd delete`. Deleting per batch, rather than once at the end, is what
+	// lets a run cut short at its deadline keep the work it has done; it also
+	// bounds what is left to do once the deadline has passed: the screen of
+	// the batch under way and one batch delete.
+	orderTrackingRetentionBatch = 256
 )
 
 // orderTrackingRetentionBudget bounds one retention prune of a store. The zero
@@ -3906,6 +3908,13 @@ const (
 type orderTrackingRetentionBudget struct {
 	// limit caps the deletions of the prune; <= 0 means no cap.
 	limit int
+	// examine caps the candidates the prune looks at, whether it then deletes
+	// them, keeps them or finds them gone; <= 0 means no cap. limit alone
+	// bounds only what is deleted: a backlog whose candidates are all kept (or
+	// all gone) deletes nothing and would never reach it, so a caller that
+	// cannot afford to read the whole backlog (the controller's own cycle)
+	// bounds the examination.
+	examine int
 	// deadline is when the prune stops taking new candidates; zero means none.
 	// Work already screened is still deleted, so a prune ends a screening
 	// round trip or a delete past the deadline, never a whole run.
@@ -3932,6 +3941,7 @@ type orderTrackingRetentionStop string
 const (
 	orderTrackingRetentionStopNone     orderTrackingRetentionStop = ""
 	orderTrackingRetentionStopLimit    orderTrackingRetentionStop = "limit"
+	orderTrackingRetentionStopExamined orderTrackingRetentionStop = "examined"
 	orderTrackingRetentionStopDeadline orderTrackingRetentionStop = "deadline"
 )
 
@@ -3940,6 +3950,8 @@ type orderTrackingRetentionPrune struct {
 	// deleted counts the beads deleted, the ones a store reported already gone
 	// included.
 	deleted int
+	// examined counts the candidates the prune looked at.
+	examined int
 	// stop is why the prune ended early, or empty when it examined every
 	// eligible candidate.
 	stop orderTrackingRetentionStop
@@ -3949,63 +3961,17 @@ type orderTrackingRetentionPrune struct {
 	unexamined int
 }
 
-// retentionVerdict is the outcome of screening one prune candidate.
-type retentionVerdict int
-
-const (
-	retentionUnscreened retentionVerdict = iota // the budget ran out first
-	retentionCleared                            // nothing live below it: delete
-	retentionRetained                           // it still owns open steps: keep
-	retentionGone                               // already gone: nothing to prune
-	retentionScreenFailed
-)
-
-// runParallel calls do(i) for i in [0, n) on at most workers goroutines and
-// waits for them. Indexes are handed out in order; once do returns false no
-// further index is handed out, so a caller that stops on the first failure
-// does not keep the store busy behind it. Calls already running finish.
-func runParallel(n, workers int, do func(i int) bool) {
-	if workers > n {
-		workers = n
-	}
-	if workers <= 1 {
-		for i := 0; i < n; i++ {
-			if !do(i) {
-				return
-			}
-		}
-		return
-	}
-	var next atomic.Int64
-	var stopped atomic.Bool
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for !stopped.Load() {
-				i := int(next.Add(1)) - 1
-				if i >= n {
-					return
-				}
-				if !do(i) {
-					stopped.Store(true)
-				}
-			}
-		}()
-	}
-	wg.Wait()
-}
-
 // pruneClosedOrderTrackingRetention is the retention prune of one store, shared
 // by the capped and the uncapped sweeps. The eligible candidates are the ones
 // the retention rule has always selected (past the recent-history floor of
 // their order, closed longer than the cutoff ago), taken order by order, newest
-// first. They are processed in chunks: each chunk is screened for live
-// descendants in parallel, then its cleared members are deleted as one batch
-// before the next chunk starts. A prune that is stopped (by the cap, by the
-// deadline, by a delete failure) has therefore deleted everything it had
-// cleared up to that point, instead of nothing.
+// first. They are processed in batches: each batch is screened for live
+// descendants as a set (orderTrackingRetentionLiveRoots), then its cleared
+// members are deleted as one batch delete before the next batch starts. A
+// prune that is stopped (by the cap, by the deadline, by a failure) has
+// therefore deleted everything it had cleared up to that point, instead of
+// nothing, and what it costs in store round trips grows with the number of
+// batches, not with the number of candidates.
 func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, budget orderTrackingRetentionBudget) (orderTrackingRetentionPrune, error) {
 	if store == nil {
 		return orderTrackingRetentionPrune{}, fmt.Errorf("bead store unavailable")
@@ -4075,83 +4041,197 @@ func pruneClosedOrderTrackingRetentionFrom(store beads.Store, now time.Time, pol
 	candidates := orderTrackingRetentionCandidates(runs, onlyOrders, policy, now.Add(-policy.deleteAfterClose))
 
 	var retained []string
-	var deleteErr error
 	defer func() { logRetainedForLiveDescendants(retained) }()
 	for start := 0; start < len(candidates); {
 		if budget.limit > 0 && prune.deleted >= budget.limit {
 			prune.stop = orderTrackingRetentionStopLimit
 			prune.unexamined = len(candidates) - start
-			return prune, deleteErr
+			return prune, nil
+		}
+		if budget.examine > 0 && prune.examined >= budget.examine {
+			prune.stop = orderTrackingRetentionStopExamined
+			prune.unexamined = len(candidates) - start
+			return prune, nil
 		}
 		if budget.expired() {
 			prune.stop = orderTrackingRetentionStopDeadline
 			prune.unexamined = len(candidates) - start
-			return prune, deleteErr
+			return prune, nil
 		}
-		size := orderTrackingRetentionChunk
+		size := orderTrackingRetentionBatch
 		if budget.limit > 0 {
-			// Never clear more than the cap still allows: the chunk's
+			// Never clear more than the cap still allows: the batch's
 			// members are the next candidates in order, so the beads deleted
 			// are the first ones the cap lets through.
 			size = min(size, budget.limit-prune.deleted)
 		}
+		if budget.examine > 0 {
+			size = min(size, budget.examine-prune.examined)
+		}
 		end := min(start+size, len(candidates))
-		chunk := candidates[start:end]
+		batch := make([]string, 0, end-start)
+		for _, run := range candidates[start:end] {
+			batch = append(batch, run.ID)
+		}
 		start = end
 
-		verdicts := make([]retentionVerdict, len(chunk))
-		failures := make([]error, len(chunk))
-		runParallel(len(chunk), orderTrackingRetentionCheckWorkers, func(i int) bool {
-			if budget.expired() {
-				return false
+		// A screen that cannot be read cannot prove the batch safe: the prune
+		// stops, keeping what the earlier batches deleted.
+		live, err := orderTrackingRetentionLiveRoots(store, batch)
+		if err != nil {
+			return prune, fmt.Errorf("screening %d closed order-tracking beads: %w", len(batch), err)
+		}
+		prune.examined += len(batch)
+		cleared := make([]string, 0, len(batch))
+		for _, id := range batch {
+			if _, kept := live[id]; kept {
+				retained = append(retained, id)
+				continue
 			}
-			err := assertWorkflowDeleteLeavesNothingStranded(store, chunk[i].ID, nil)
+			cleared = append(cleared, id)
+		}
+		if len(cleared) == 0 {
+			continue
+		}
+		// Re-check the cleared set immediately before the delete: work that
+		// appeared under a root since the screen refuses the delete, as the
+		// set-level strand check of deleteWorkflowBeadsBatch does, but in
+		// one more screen of the batch instead of one read per id.
+		again, err := orderTrackingRetentionLiveRoots(store, cleared)
+		if err != nil {
+			return prune, fmt.Errorf("re-checking %d closed order-tracking beads before deleting them: %w", len(cleared), err)
+		}
+		for _, id := range cleared {
+			if step, stranded := again[id]; stranded {
+				return prune, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), workflowDeleteRefusal(id, []string{step}))
+			}
+		}
+		if err := deleteWorkflowBeadsBatchGuarded(store, cleared); err != nil {
+			return prune, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err)
+		}
+		prune.deleted += len(cleared)
+	}
+	return prune, nil
+}
+
+// orderTrackingRetentionLiveRoots says which of ids still own live work, and
+// under which open bead, as a set, in a number of store reads that does not depend on how many ids there
+// are: it reads every not-closed bead of the store once (both tiers), then the
+// closed ancestors of those, a level at a time. The per-id check it replaces
+// (storeOpenDescendantIDs: a metadata-filtered read of the whole ledger per id,
+// then a tree walk) costs reads that grow with the candidates, and the
+// metadata filter is not indexed.
+//
+// A root is reported when an open bead
+//   - carries it as gc.root_bead_id (the membership index), or
+//   - has it among its ancestors through ParentID, or has an ancestor that
+//     carries it as gc.root_bead_id.
+//
+// That is at least what storeOpenDescendantIDs reports. Its membership read
+// is the first line; its tree walk reaches an open bead by ParentID children
+// and by dependents that carry the root as gc.root_bead_id, and in both cases
+// the bead's own gc.root_bead_id, or the chain of its ParentID ancestors back
+// to the step the walk came through, leads to the root. The answer can only
+// keep a root the walk would have let go, never the reverse. A transient
+// notification bead (mail, nudge) is not live work, as in the per-id check,
+// but its own open children still are.
+//
+// It fails closed: a read that errors is an error, and an ancestor the batch
+// read does not return is confirmed with a Get before it is taken as gone (a
+// bd batch read sees only the permanent tier).
+func orderTrackingRetentionLiveRoots(store beads.Store, ids []string) (map[string]string, error) {
+	live := make(map[string]string)
+	if len(ids) == 0 {
+		return live, nil
+	}
+	candidate := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		candidate[id] = struct{}{}
+	}
+	reader := beads.HandlesFor(store).Live
+	open, err := reader.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err != nil {
+		return nil, fmt.Errorf("listing the open beads: %w", err)
+	}
+	known := make(map[string]beads.Bead, len(open))
+	for _, b := range open {
+		known[b.ID] = b
+	}
+
+	// Resolve the ParentID ancestors that are not themselves open, one
+	// level of the tree per round.
+	absent := make(map[string]struct{})
+	for {
+		var missing []string
+		queued := make(map[string]struct{})
+		for _, b := range known {
+			parent := b.ParentID
+			if parent == "" {
+				continue
+			}
+			if _, ok := known[parent]; ok {
+				continue
+			}
+			if _, ok := absent[parent]; ok {
+				continue
+			}
+			if _, ok := queued[parent]; ok {
+				continue
+			}
+			queued[parent] = struct{}{}
+			missing = append(missing, parent)
+		}
+		if len(missing) == 0 {
+			break
+		}
+		sort.Strings(missing)
+		found, err := beads.GetMany(store, missing)
+		if err != nil {
+			return nil, fmt.Errorf("reading the ancestors of the open beads: %w", err)
+		}
+		for _, id := range missing {
+			if b, ok := found[id]; ok {
+				known[id] = b
+				continue
+			}
+			b, err := reader.Get(id)
 			switch {
 			case err == nil:
-				verdicts[i] = retentionCleared
-			case errors.Is(err, errWorkflowDeleteLiveDescendants):
-				verdicts[i] = retentionRetained
+				known[id] = b
 			case errors.Is(err, beads.ErrNotFound):
-				// Already gone (an orphaned row, or another sweeper got
-				// there first): nothing is left to prune.
-				verdicts[i] = retentionGone
+				absent[id] = struct{}{}
 			default:
-				verdicts[i] = retentionScreenFailed
-				failures[i] = fmt.Errorf("deleting closed order-tracking bead %q: %w", chunk[i].ID, err)
+				return nil, fmt.Errorf("reading ancestor %s of an open bead: %w", id, err)
 			}
-			return true
-		})
-
-		var cleared []string
-		unscreened := 0
-		for i, verdict := range verdicts {
-			switch verdict {
-			case retentionCleared:
-				cleared = append(cleared, chunk[i].ID)
-			case retentionRetained:
-				retained = append(retained, chunk[i].ID)
-			case retentionScreenFailed:
-				deleteErr = errors.Join(deleteErr, failures[i])
-			case retentionUnscreened:
-				unscreened++
-			}
-		}
-		if len(cleared) > 0 {
-			if err := assertWorkflowDeleteSetLeavesNothingStrandedWorkers(store, cleared, cleared, orderTrackingRetentionCheckWorkers); err != nil {
-				return prune, errors.Join(deleteErr, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err))
-			}
-			if err := deleteWorkflowBeadsBatchGuarded(store, cleared); err != nil {
-				return prune, errors.Join(deleteErr, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err))
-			}
-			prune.deleted += len(cleared)
-		}
-		if unscreened > 0 {
-			prune.stop = orderTrackingRetentionStopDeadline
-			prune.unexamined = unscreened + len(candidates) - start
-			return prune, deleteErr
 		}
 	}
-	return prune, deleteErr
+
+	for _, b := range open {
+		if b.Status == "closed" || isTransientNotificationBead(b) {
+			continue
+		}
+		seen := map[string]struct{}{}
+		for cur, first := b, true; ; first = false {
+			if _, dup := seen[cur.ID]; dup {
+				break
+			}
+			seen[cur.ID] = struct{}{}
+			if _, ok := candidate[cur.ID]; ok && !first {
+				live[cur.ID] = b.ID
+			}
+			if root := cur.Metadata[beadmeta.RootBeadIDMetadataKey]; root != "" && root != b.ID {
+				if _, ok := candidate[root]; ok {
+					live[root] = b.ID
+				}
+			}
+			next, ok := known[cur.ParentID]
+			if cur.ParentID == "" || !ok {
+				break
+			}
+			cur = next
+		}
+	}
+	return live, nil
 }
 
 // orderTrackingRetentionCandidates selects the runs a retention prune may
