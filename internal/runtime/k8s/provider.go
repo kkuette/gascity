@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -67,6 +68,7 @@ type Provider struct {
 	secretMounts       []runtime.K8sSecretMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
 	stderr             io.Writer          // warning output (default os.Stderr)
+	secretWarned       sync.Map           // env names already warned about as literal secrets
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
