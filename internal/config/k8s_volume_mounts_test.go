@@ -70,7 +70,6 @@ func TestValidateK8sVolumeMountsRejectsMalformedEntries(t *testing.T) {
 		{"dot-dot sub path", K8sConfig{VolumeMounts: []K8sVolumeMount{{Claim: "c", MountPath: "/data", SubPath: "a/../b"}}}, ".."},
 		{"leading dot-dot sub path", K8sConfig{VolumeMounts: []K8sVolumeMount{{Claim: "c", MountPath: "/data", SubPath: ".."}}}, ".."},
 		{"read-only city", K8sConfig{VolumeMounts: []K8sVolumeMount{{Claim: "c", MountPath: "/workspace", ReadOnly: true}}}, "read_only"},
-		{"read-only inside city", K8sConfig{VolumeMounts: []K8sVolumeMount{{Claim: "c", MountPath: "/workspace/rigs/x", ReadOnly: true}}}, "read_only"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -87,14 +86,14 @@ func TestValidateK8sVolumeMountsRejectsMalformedEntries(t *testing.T) {
 
 func TestValidateK8sVolumeMountsAcceptsNeighborPaths(t *testing.T) {
 	// Siblings that share a name prefix with a reserved or configured path do
-	// not overlap it, and a path outside /workspace may be read-only.
+	// not overlap it, and any path but /workspace itself may be read-only.
 	cfg := &City{Session: SessionConfig{K8s: K8sConfig{
 		SecretMounts: []K8sSecretMount{{Secret: "s", MountPath: "/run/service"}},
 		VolumeMounts: []K8sVolumeMount{
 			{Claim: "a", MountPath: "/run/service-data"},
 			{Claim: "b", MountPath: "/city-stage-old"},
 			{Claim: "c", MountPath: "/workspace-cache", ReadOnly: true},
-			{Claim: "d", MountPath: "/workspace/rigs/x", SubPath: "rigs/x"},
+			{Claim: "d", MountPath: "/workspace/rigs/x", SubPath: "rigs/x", ReadOnly: true},
 		},
 	}}}
 	if err := ValidateK8sVolumeMountsConfig(cfg, "city.toml"); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -83,7 +84,7 @@ func TestBuildPodMountsVolumeClaims(t *testing.T) {
 	p := newProviderWithOps(newFakeK8sOps())
 	p.volumeMounts = []runtime.K8sVolumeMount{
 		{Claim: "shared-cache", MountPath: "/cache", ReadOnly: true},
-		{Claim: "data-example-city-0", MountPath: "/workspace/rigs/gascity", SubPath: "rigs/gascity"},
+		{Claim: "scratch", MountPath: "/scratch", SubPath: "agents/one"},
 	}
 	pod, err := buildPod("test-session", stagedConfig(), p)
 	if err != nil {
@@ -98,26 +99,23 @@ func TestBuildPodMountsVolumeClaims(t *testing.T) {
 	if claim := claimOf(t, pod, cache.Name); claim.ClaimName != "shared-cache" || !claim.ReadOnly {
 		t.Errorf("/cache volume = %#v, want shared-cache read-only", claim)
 	}
-
-	rig := mountByPath(agent.VolumeMounts, "/workspace/rigs/gascity")
-	if rig == nil || rig.ReadOnly || rig.SubPath != "rigs/gascity" {
-		t.Fatalf("rig mount = %#v, want a writable mount of rigs/gascity", rig)
+	scratch := mountByPath(agent.VolumeMounts, "/scratch")
+	if scratch == nil || scratch.ReadOnly || scratch.SubPath != "agents/one" {
+		t.Fatalf("/scratch mount = %#v, want a writable mount of agents/one", scratch)
 	}
-	if claim := claimOf(t, pod, rig.Name); claim.ClaimName != "data-example-city-0" || claim.ReadOnly {
-		t.Errorf("rig volume = %#v, want data-example-city-0 writable", claim)
+	if claim := claimOf(t, pod, scratch.Name); claim.ClaimName != "scratch" || claim.ReadOnly {
+		t.Errorf("/scratch volume = %#v, want scratch writable", claim)
 	}
 
-	// The staging copy writes under /workspace, so the init container sees the
-	// claim mounted there; it never writes /cache, so it does not mount it.
+	// The staging init container writes only the workspace and the city stage,
+	// so it mounts none of the claims.
 	if len(pod.Spec.InitContainers) != 1 {
 		t.Fatalf("init containers = %d, want the staging container", len(pod.Spec.InitContainers))
 	}
-	stage := pod.Spec.InitContainers[0].VolumeMounts
-	if m := mountByPath(stage, "/workspace/rigs/gascity"); m == nil || m.Name != rig.Name || m.SubPath != "rigs/gascity" {
-		t.Errorf("init container mount under /workspace = %#v, want the rig claim", m)
-	}
-	if m := mountByPath(stage, "/cache"); m != nil {
-		t.Errorf("init container mounts /cache: %#v", m)
+	for _, m := range pod.Spec.InitContainers[0].VolumeMounts {
+		if strings.HasPrefix(m.Name, "gc-volume-") {
+			t.Errorf("init container mounts claim volume %q at %s", m.Name, m.MountPath)
+		}
 	}
 	// The ws volume is still the workspace root of a staged pod.
 	if m := mountByPath(agent.VolumeMounts, "/workspace"); m == nil || m.Name != "ws" {
@@ -130,6 +128,91 @@ func TestBuildPodMountsVolumeClaims(t *testing.T) {
 			t.Errorf("volume name %q is duplicated", v.Name)
 		}
 		seen[v.Name] = true
+	}
+}
+
+func TestBuildPodMountsClaimUnderWorkspaceOnlyWhenTheCityIsInPlace(t *testing.T) {
+	nested := runtime.K8sVolumeMount{Claim: "rig-data", MountPath: "/workspace/rigs/gascity", SubPath: "rigs/gascity"}
+	cityVolume := runtime.K8sVolumeMount{Claim: "city-data", MountPath: "/workspace"}
+
+	// Staging would copy the controller's files over a claim mounted under
+	// /workspace, so a pod that stages refuses it.
+	staged := newProviderWithOps(newFakeK8sOps())
+	staged.volumeMounts = []runtime.K8sVolumeMount{nested}
+	_, err := buildPod("test-session", stagedConfig(), staged)
+	if err == nil || !strings.Contains(err.Error(), "staging would copy") || !strings.Contains(err.Error(), "/workspace/rigs/gascity") {
+		t.Fatalf("staged pod with a claim under /workspace: error = %v, want the staging refusal", err)
+	}
+	if err := staged.validateVolumeMountsForCity("", ""); err == nil {
+		t.Error("the construction-time check accepts a claim under /workspace on a staging provider")
+	}
+
+	for name, configure := range map[string]func(p *Provider){
+		"prebaked":    func(p *Provider) { p.prebaked = true; p.volumeMounts = []runtime.K8sVolumeMount{nested} },
+		"city volume": func(p *Provider) { p.volumeMounts = []runtime.K8sVolumeMount{cityVolume, nested} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newProviderWithOps(newFakeK8sOps())
+			configure(p)
+			pod, err := buildPod("test-session", stagedConfig(), p)
+			if err != nil {
+				t.Fatalf("buildPod: %v", err)
+			}
+			if len(pod.Spec.InitContainers) != 0 {
+				t.Errorf("init containers = %d, want none: the city is in place", len(pod.Spec.InitContainers))
+			}
+			m := mountByPath(pod.Spec.Containers[0].VolumeMounts, "/workspace/rigs/gascity")
+			if m == nil || m.SubPath != "rigs/gascity" {
+				t.Fatalf("nested mount = %#v, want the rig claim with its sub_path", m)
+			}
+			if claim := claimOf(t, pod, m.Name); claim.ClaimName != "rig-data" {
+				t.Errorf("nested volume claim = %q, want rig-data", claim.ClaimName)
+			}
+		})
+	}
+}
+
+func TestBuildPodRefusesClaimOverlappingTheControllerCityVolume(t *testing.T) {
+	cfg := stagedConfig() // work_dir /city/rig under GC_CITY /city: gc mounts a city volume at /city
+	for _, mountPath := range []string{"/city", "/city/rigs"} {
+		p := newProviderWithOps(newFakeK8sOps())
+		p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "c", MountPath: mountPath}}
+		_, err := buildPod("test-session", cfg, p)
+		if err == nil || !strings.Contains(err.Error(), "controller city path") {
+			t.Errorf("mount at %s: error = %v, want the city volume overlap refusal", mountPath, err)
+		}
+	}
+	// A sibling that only shares a name prefix does not overlap.
+	p := newProviderWithOps(newFakeK8sOps())
+	p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/city-cache"}}
+	if _, err := buildPod("test-session", cfg, p); err != nil {
+		t.Errorf("mount at /city-cache: %v", err)
+	}
+	// With the work directory at the city root gc mounts no city volume, so the
+	// controller city path is free.
+	cfg.WorkDir = "/city"
+	p = newProviderWithOps(newFakeK8sOps())
+	p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/city"}}
+	if _, err := buildPod("test-session", cfg, p); err != nil {
+		t.Errorf("mount at /city with no city volume: %v", err)
+	}
+}
+
+func TestBuildPodRefusesLinuxUsernameOnACityVolume(t *testing.T) {
+	cfg := stagedConfig()
+	cfg.Env["LINUX_USERNAME"] = "agent"
+	p := newProviderWithOps(newFakeK8sOps())
+	p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "city-data", MountPath: "/workspace"}}
+	_, err := buildPod("test-session", cfg, p)
+	if err == nil || !strings.Contains(err.Error(), "LINUX_USERNAME") || !strings.Contains(err.Error(), "ownership") {
+		t.Fatalf("error = %v, want the LINUX_USERNAME refusal", err)
+	}
+
+	// A claim elsewhere leaves the legacy path alone.
+	p = newProviderWithOps(newFakeK8sOps())
+	p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "shared-cache", MountPath: "/cache"}}
+	if _, err := buildPod("test-session", cfg, p); err != nil {
+		t.Fatalf("LINUX_USERNAME with a /cache volume: %v", err)
 	}
 }
 
@@ -203,6 +286,7 @@ func TestBuildPodRejectsMalformedVolumeMounts(t *testing.T) {
 		{"absolute sub path", nil, []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/data", SubPath: "/x"}}, "relative"},
 		{"dot-dot sub path", nil, []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/data", SubPath: "../x"}}, ".."},
 		{"read-only city", nil, []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/workspace", ReadOnly: true}}, "read_only"},
+		{"under workspace without a city volume", nil, []runtime.K8sVolumeMount{{Claim: "c", MountPath: "/workspace/rigs/x"}}, "staging would copy"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -274,6 +358,14 @@ func TestResolveVolumeMountsEnvironment(t *testing.T) {
 			return pod
 		}
 		a, b := build(viaEnv), build(viaConfig)
+		// The container environment is built from a map, so its order varies
+		// from run to run; compare it by name.
+		for _, pod := range []*corev1.Pod{a, b} {
+			for i := range pod.Spec.Containers {
+				env := pod.Spec.Containers[i].Env
+				sort.Slice(env, func(x, y int) bool { return env[x].Name < env[y].Name })
+			}
+		}
 		// The store-ready marker carries a per-pod nonce.
 		nonce := regexp.MustCompile(`gc-store-ready-[0-9a-f]+`)
 		aJSON, _ := json.MarshalIndent(a.Spec, "", " ")

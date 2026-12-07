@@ -40,8 +40,15 @@ these invariants when touching the staging or readiness path:
   endpoint mirror is verified but not rewritten (`checkBeadsInPod` with
   `mirror` false). A new in-pod write under `/workspace` needs the same guard.
   The pod spec's remote-stage environment is not on disk and stays.
-- A mount under `/workspace` is also mounted in the staging init container, so
-  staged files land on the volume the agent sees, and it may not be read-only.
+- A pod that stages (no `prebaked`, no volume at `/workspace`) refuses a mount
+  under `/workspace`: the staging copy and `gc init --from` would overwrite the
+  volume (`validateVolumeMountsForCity`, run at provider construction and in
+  `buildPod`; configuration load cannot judge it because `prebaked` comes from
+  the environment). Only the agent container mounts claims; the init container
+  mounts none. A mount may not overlap the controller city path where `gc`
+  mounts its own `city` volume. The mount at `/workspace` may not be read-only.
+- `LINUX_USERNAME` is refused on a city volume: its `chown -R` of the pod work
+  directory would change the ownership of the controller's city.
 
 ## Pod informer (controller only)
 

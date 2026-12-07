@@ -179,6 +179,9 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
 		volumeMounts:       volumeMounts,
 	}
+	if err := p.validateVolumeMountsForCity("", ""); err != nil {
+		return nil, err
+	}
 	attachPodInformer(p, ops)
 	return p, nil
 }

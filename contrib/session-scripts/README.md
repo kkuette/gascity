@@ -175,12 +175,18 @@ controller's own city, the provider also writes nothing onto it that is meant
 for one pod: no `.gc/remote-stage.toml` record, no rig binding or suspension
 projection, and the `.beads` endpoint mirror is checked but not rewritten. The
 pod environment still marks the pod's processes as a remote stage of the
-controller's city. Volumes mounted elsewhere leave staging as it was; a volume
-mounted under `/workspace` is also mounted in the staging init container, so
-what is staged there lands on the volume. A mount at or under `/workspace` may
-not be `read_only`, because the pod is prepared by writing there. When the
-volume is a PVC owned by another user, `fs_group` (or a cluster-assigned
-`fsGroup`) lets kubelet make it writable by the agent.
+controller's city. Overlays and `copy_files` are not copied into such a pod
+either: the files the session needs under its work directory come from the
+shared city itself, which the controller prepares. The legacy `LINUX_USERNAME`
+path is refused on a city volume, since it would `chown -R` the controller's
+city. A mount at `/workspace` may not be `read_only`. A volume that is not the
+city leaves staging as it was, but may not sit under `/workspace` unless the
+city is already in place (a volume at `/workspace`, or `prebaked`): staging
+copies the controller's files there and would overwrite the volume, so such a
+pod is refused. A mount may not overlap the controller's city path when `gc`
+mounts the city there either. When the volume is a PVC owned by another user,
+`fs_group` (or a cluster-assigned `fsGroup`) lets kubelet make it writable by
+the agent.
 
 Agent pods now set `runAsNonRoot`, and Kubernetes cannot verify a named image
 user against it. An agent image with a named `USER`, such as an older

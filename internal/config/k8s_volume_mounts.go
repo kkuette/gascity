@@ -38,9 +38,8 @@ func K8sPathUnderWorkspace(p string) bool {
 // as "[session.k8s].volume_mounts" or "GC_K8S_VOLUME_MOUNTS". secretMountPaths
 // are the paths Secrets are mounted at, which a volume may not overlap.
 //
-// A mount at /workspace holds the city and a mount below it holds part of the
-// city, and Gas City writes there while it prepares the pod, so none of them
-// may be read-only.
+// A mount at /workspace holds the city, where the pod's entrypoint creates the
+// work directory and the agent works, so it may not be read-only.
 func ValidateK8sVolumeMounts(mounts []K8sVolumeMount, secretMountPaths []string, field string) error {
 	seen := make(map[string]struct{}, len(mounts))
 	for i, item := range mounts {
@@ -82,8 +81,8 @@ func ValidateK8sVolumeMounts(mounts []K8sVolumeMount, secretMountPaths []string,
 				}
 			}
 		}
-		if item.ReadOnly && K8sPathUnderWorkspace(item.MountPath) {
-			return fmt.Errorf("%s.mount_path %q is the city or inside it, where Gas City writes while it prepares the pod; read_only is not supported there", at, item.MountPath)
+		if item.ReadOnly && item.MountPath == K8sWorkspaceMountPath {
+			return fmt.Errorf("%s.mount_path %q holds the city, where the pod's entrypoint and agent write; read_only is not supported there", at, item.MountPath)
 		}
 	}
 	return nil
