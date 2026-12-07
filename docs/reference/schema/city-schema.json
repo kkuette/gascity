@@ -2096,6 +2096,13 @@
           },
           "type": "array",
           "description": "SecretMounts mounts Kubernetes Secrets read-only into the agent container.\nA non-empty list replaces the default claude-credentials mount."
+        },
+        "volume_mounts": {
+          "items": {
+            "$ref": "#/$defs/K8sVolumeMount"
+          },
+          "type": "array",
+          "description": "VolumeMounts mounts existing PersistentVolumeClaims into the agent\ncontainer. GC_K8S_VOLUME_MOUNTS (a JSON array of the same entries)\nreplaces the whole list when set. A mount at /workspace holds the city\nitself, so those pods skip the copy of the city directory."
         }
       },
       "additionalProperties": false,
@@ -2139,6 +2146,33 @@
         "mount_path"
       ],
       "description": "K8sSecretMount describes a Secret mounted read-only into an agent container."
+    },
+    "K8sVolumeMount": {
+      "properties": {
+        "claim": {
+          "type": "string",
+          "description": "Claim is the name of the PersistentVolumeClaim, in the namespace of the\nsession pods."
+        },
+        "mount_path": {
+          "type": "string",
+          "description": "MountPath is the absolute path of the mount inside the container."
+        },
+        "sub_path": {
+          "type": "string",
+          "description": "SubPath mounts a subdirectory of the volume instead of its root. It is\nrelative and holds no \"..\"."
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "ReadOnly mounts the volume read-only. Default: false."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "claim",
+        "mount_path"
+      ],
+      "description": "K8sVolumeMount describes a PersistentVolumeClaim of the session namespace mounted into an agent container."
     },
     "LocalDoctorCheck": {
       "properties": {

@@ -2208,6 +2208,11 @@ type K8sConfig struct {
 	// SecretMounts mounts Kubernetes Secrets read-only into the agent container.
 	// A non-empty list replaces the default claude-credentials mount.
 	SecretMounts []K8sSecretMount `toml:"secret_mounts,omitempty"`
+	// VolumeMounts mounts existing PersistentVolumeClaims into the agent
+	// container. GC_K8S_VOLUME_MOUNTS (a JSON array of the same entries)
+	// replaces the whole list when set. A mount at /workspace holds the city
+	// itself, so those pods skip the copy of the city directory.
+	VolumeMounts []K8sVolumeMount `toml:"volume_mounts,omitempty"`
 }
 
 // K8sSecretEnv describes a Secret key projected into a container environment variable.
@@ -2221,6 +2226,23 @@ type K8sSecretEnv struct {
 type K8sSecretMount struct {
 	Secret    string `toml:"secret" jsonschema:"required"`
 	MountPath string `toml:"mount_path" jsonschema:"required"`
+}
+
+// K8sVolumeMount describes a PersistentVolumeClaim of the session namespace
+// mounted into an agent container. Gas City only declares the volume;
+// Kubernetes decides where the Pod runs, so a ReadWriteOnce claim works while
+// every Pod lands on the node that holds it.
+type K8sVolumeMount struct {
+	// Claim is the name of the PersistentVolumeClaim, in the namespace of the
+	// session pods.
+	Claim string `toml:"claim" jsonschema:"required"`
+	// MountPath is the absolute path of the mount inside the container.
+	MountPath string `toml:"mount_path" jsonschema:"required"`
+	// SubPath mounts a subdirectory of the volume instead of its root. It is
+	// relative and holds no "..".
+	SubPath string `toml:"sub_path,omitempty"`
+	// ReadOnly mounts the volume read-only. Default: false.
+	ReadOnly bool `toml:"read_only,omitempty"`
 }
 
 // MailConfig holds mail provider settings.
