@@ -4537,6 +4537,47 @@ func TestPackagedOrderTrackingSweepPassesConfirm(t *testing.T) {
 	}
 }
 
+// TestPackagedOrderTrackingSweepStopsBeforeItsTimeout pins the packaged sweep
+// to a --time-budget under the exec timeout it runs with (300s unless the
+// order sets one): a run the order would kill at its timeout stops on its own
+// first and keeps what it deleted.
+func TestPackagedOrderTrackingSweepStopsBeforeItsTimeout(t *testing.T) {
+	chdirToRealPackageDir(t)
+	const packOrderPath = "../../internal/bootstrap/packs/core/orders/order-tracking-sweep.toml"
+	var packed struct {
+		Order struct {
+			Exec    string `toml:"exec"`
+			Timeout string `toml:"timeout"`
+		} `toml:"order"`
+	}
+	if _, err := toml.DecodeFile(packOrderPath, &packed); err != nil {
+		t.Fatalf("decode %s: %v", packOrderPath, err)
+	}
+	timeout := 300 * time.Second
+	if packed.Order.Timeout != "" {
+		var err error
+		if timeout, err = time.ParseDuration(packed.Order.Timeout); err != nil {
+			t.Fatalf("timeout %q: %v", packed.Order.Timeout, err)
+		}
+	}
+	fields := strings.Fields(packed.Order.Exec)
+	budget := time.Duration(0)
+	for i, field := range fields {
+		if field == "--time-budget" && i+1 < len(fields) {
+			var err error
+			if budget, err = time.ParseDuration(fields[i+1]); err != nil {
+				t.Fatalf("--time-budget %q: %v", fields[i+1], err)
+			}
+		}
+	}
+	if budget <= 0 || budget >= timeout {
+		t.Fatalf("exec = %q: want a --time-budget under the %s timeout", packed.Order.Exec, timeout)
+	}
+	if flag := newOrderSweepTrackingCmd(io.Discard, io.Discard).Flags().Lookup("time-budget"); flag == nil {
+		t.Fatal("gc order sweep-tracking has no --time-budget flag, but the packaged order passes one")
+	}
+}
+
 // TestOrderSweepTrackingConfirmAboveThresholdSweepsAndPrunes verifies the
 // confirmed path above the threshold: exit 0, retention deletions happen, and
 // stale-close still runs. Stale-close is sequenced before the gate precisely so
