@@ -247,7 +247,10 @@ func TestBuildPodSecretEnvDoltPasswordCarriesNoLiteralValue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildPod: %v", err)
 	}
-	raw, _ := json.Marshal(pod)
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatalf("marshal pod: %v", err)
+	}
 	if bytes.Contains(raw, []byte(fakeSecretValue)) {
 		t.Fatal("serialized pod definition carries the referenced Dolt password")
 	}
@@ -307,12 +310,12 @@ func TestBuildPodNoWarningWhenSecretReferenced(t *testing.T) {
 }
 
 func TestIsSecretEnvName(t *testing.T) {
-	for _, name := range []string{"MODELX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD", "DB_PASSWORD"} {
+	for _, name := range []string{"MODELX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_BEARER_TOKEN_BEDROCK", "AWS_SESSION_TOKEN", "GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD", "DB_PASSWORD"} {
 		if !isSecretEnvName(name) {
 			t.Errorf("isSecretEnvName(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"PLAIN_SETTING", "OPENAI_BASE_URL", "AWS_REGION", "GC_INSTANCE_TOKEN", "GC_CONTROLLER_TOKEN", "BEADS_DOLT_SERVER_USER", "GC_DOLT_USER"} {
+	for _, name := range []string{"PLAIN_SETTING", "OPENAI_BASE_URL", "AWS_REGION", "AWS_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "GC_INSTANCE_TOKEN", "GC_CONTROLLER_TOKEN", "BEADS_DOLT_SERVER_USER", "GC_DOLT_USER"} {
 		if isSecretEnvName(name) {
 			t.Errorf("isSecretEnvName(%q) = true, want false", name)
 		}

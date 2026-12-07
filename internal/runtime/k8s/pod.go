@@ -906,11 +906,15 @@ var secretEnvNameSuffixes = []string{
 }
 
 // secretEnvNames are credential names the suffix rule does not cover, or that
-// sit in the GC_ and BEADS_ namespaces it skips: the Dolt passwords.
+// sit in the GC_ and BEADS_ namespaces it skips: the Dolt passwords, and the
+// AWS credentials that internal/processenv forwards to sessions under names
+// that end in neither a secret suffix nor a token word.
 var secretEnvNames = map[string]struct{}{
 	"GC_DOLT_PASSWORD":           {},
 	"BEADS_DOLT_PASSWORD":        {},
 	"BEADS_DOLT_SERVER_PASSWORD": {},
+	"AWS_ACCESS_KEY_ID":          {},
+	"AWS_BEARER_TOKEN_BEDROCK":   {},
 }
 
 // isSecretEnvName reports whether gc knows name to carry a credential. GC_ and
