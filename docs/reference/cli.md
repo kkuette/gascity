@@ -3355,7 +3355,13 @@ The manual command runs to completion; controller startup and watchdog sweeps
 use bounded cleanup to avoid spending an unbounded tick on stale work.
 --max-delete caps how many closed tracking beads one run deletes; the run then
 exits 0 and the next run continues with what is left. The cap counts
-deletions only; it does not bound how long a run takes.
+deletions only; it does not bound how long a run takes. --time-budget does:
+once that long has passed since the command started, the prune takes no new
+candidates, deletes the ones it has already checked, reports how many eligible
+beads it did not examine and exits 0. Set it below the timeout of the order
+that runs the command, so a run that cannot finish still keeps its work.
+Closed beads are deleted in batches as they are checked, so even a run that
+is killed has deleted what earlier batches covered.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -3379,6 +3385,7 @@ gc order sweep-tracking [order ...] [flags]
 | `--max-delete` | int |  | delete at most this many closed order-tracking beads in this run (0 = no limit) |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
+| `--time-budget` | duration | `0s` | stop pruning closed order-tracking beads this long after the command starts, keeping what was deleted (0 = no limit) |
 
 ## gc pack
 

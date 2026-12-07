@@ -292,6 +292,7 @@ func newOrderSweepTrackingCmd(stdout, stderr io.Writer) *cobra.Command {
 	quiet := false
 	confirm := false
 	maxDelete := 0
+	var timeBudget time.Duration
 	cmd := &cobra.Command{
 		Use:   "sweep-tracking [order ...]",
 		Short: "Close stale and prune closed order-tracking beads",
@@ -306,7 +307,13 @@ The manual command runs to completion; controller startup and watchdog sweeps
 use bounded cleanup to avoid spending an unbounded tick on stale work.
 --max-delete caps how many closed tracking beads one run deletes; the run then
 exits 0 and the next run continues with what is left. The cap counts
-deletions only; it does not bound how long a run takes.
+deletions only; it does not bound how long a run takes. --time-budget does:
+once that long has passed since the command started, the prune takes no new
+candidates, deletes the ones it has already checked, reports how many eligible
+beads it did not examine and exits 0. Set it below the timeout of the order
+that runs the command, so a run that cannot finish still keeps its work.
+Closed beads are deleted in batches as they are checked, so even a run that
+is killed has deleted what earlier batches covered.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -323,7 +330,11 @@ operator acknowledgement.`,
 				fmt.Fprintln(stderr, "gc order sweep-tracking: --max-delete must not be negative") //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if cmdOrderSweepTrackingWithOptions(staleAfter, includeWisps, dryRun, quiet, confirm, maxDelete, args, stdout, stderr) != 0 {
+			if timeBudget < 0 {
+				fmt.Fprintln(stderr, "gc order sweep-tracking: --time-budget must not be negative") //nolint:errcheck // best-effort stderr
+				return errExit
+			}
+			if cmdOrderSweepTrackingWithBudget(staleAfter, includeWisps, dryRun, quiet, confirm, maxDelete, timeBudget, args, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
@@ -340,6 +351,7 @@ operator acknowledgement.`,
 	// differently depending on the generator's environment.
 	cmd.Flags().BoolVar(&confirm, "confirm", false, fmt.Sprintf("confirm bulk deletion when eligible count > GC_BULK_DELETE_CONFIRM_THRESHOLD (default %d)", defaultBulkDeleteConfirmThreshold))
 	cmd.Flags().IntVar(&maxDelete, "max-delete", 0, "delete at most this many closed order-tracking beads in this run (0 = no limit)")
+	cmd.Flags().DurationVar(&timeBudget, "time-budget", 0, "stop pruning closed order-tracking beads this long after the command starts, keeping what was deleted (0 = no limit)")
 	return cmd
 }
 
@@ -1969,9 +1981,21 @@ func bulkDeleteConfirmThreshold() int {
 	return defaultBulkDeleteConfirmThreshold
 }
 
-// cmdOrderSweepTrackingWithOptions runs gc order sweep-tracking. maxDelete
-// caps the closed-history deletions of one run; <= 0 means no cap.
+// cmdOrderSweepTrackingWithOptions runs gc order sweep-tracking with no time
+// budget. maxDelete caps the closed-history deletions of one run; <= 0 means no
+// cap.
 func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dryRun, quiet, confirm bool, maxDelete int, orderNames []string, stdout, stderr io.Writer) int {
+	return cmdOrderSweepTrackingWithBudget(staleAfter, includeWisps, dryRun, quiet, confirm, maxDelete, 0, orderNames, stdout, stderr)
+}
+
+// cmdOrderSweepTrackingWithBudget runs gc order sweep-tracking. maxDelete caps
+// the closed-history deletions of one run; <= 0 means no cap. timeBudget, when
+// positive, is how long after the command starts the closed-history prune stops
+// taking new candidates; it then deletes what it has screened, reports what is
+// left and exits 0, so a run the caller would kill at its own deadline keeps
+// its work. <= 0 means no budget.
+func cmdOrderSweepTrackingWithBudget(staleAfter time.Duration, includeWisps, dryRun, quiet, confirm bool, maxDelete int, timeBudget time.Duration, orderNames []string, stdout, stderr io.Writer) int {
+	started := time.Now()
 	if staleAfter <= 0 {
 		fmt.Fprintln(stderr, "gc order sweep-tracking: --stale-after must be positive") //nolint:errcheck // best-effort stderr
 		return 1
@@ -2017,9 +2041,11 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 	// point stale-close has already run, so normal reporting still happens and
 	// the non-zero exit is deferred to the end of the function.
 	confirmGateBlocked := false
-	// Set when --max-delete stopped the retention sweep with eligible beads
-	// still left; the next run continues from them.
-	retentionCapped := false
+	// Set when --max-delete or --time-budget stopped the retention sweep with
+	// eligible beads still unexamined; the next run continues from them.
+	retentionStop := orderTrackingRetentionStopNone
+	retentionUnexamined := 0
+	retentionStoresSkipped := 0
 	if dryRun {
 		result, sweepErr = sweepStaleOrderTrackingAcrossStoresDryRun(stores, wispStore, now, staleAfter, onlyOrders, includeWisps)
 	} else {
@@ -2034,8 +2060,17 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 		// unguarded — a degraded store is exactly when accidental mass deletion
 		// is most dangerous.
 		retentionPolicy := orderTrackingRetentionPolicyForConfig(cfg)
-		eligible, countErr := countClosedOrderTrackingRetentionEligible(stores, now, retentionPolicy, onlyOrders)
 		threshold := bulkDeleteConfirmThreshold()
+		// With --confirm the gate cannot fire, so the count that feeds it is
+		// skipped: it re-reads every closed tracking bead of every store, which
+		// the sweep below reads again. A store that cannot be read fails that
+		// sweep the same way. Without --confirm the count stops as soon as the
+		// total passes the threshold.
+		var eligible int
+		var countErr error
+		if !confirm {
+			eligible, countErr = countClosedOrderTrackingRetentionEligibleUpTo(stores, now, retentionPolicy, onlyOrders, threshold)
+		}
 		switch {
 		case countErr != nil:
 			fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
@@ -2044,15 +2079,19 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 			confirmGateBlocked = true
 		case eligible > threshold && !confirm:
 			fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
-				"gc order sweep-tracking: %d beads would be deleted — rerun with --confirm to proceed (GC_BULK_DELETE_CONFIRM_THRESHOLD=%d)\n",
+				"gc order sweep-tracking: at least %d beads would be deleted — rerun with --confirm to proceed (GC_BULK_DELETE_CONFIRM_THRESHOLD=%d)\n",
 				eligible, threshold)
 			confirmGateBlocked = true
 		default:
-			retentionResult, retentionErr = sweepClosedOrderTrackingRetentionAcrossStores(stores, now, retentionPolicy, onlyOrders, maxDelete)
-			result.trackingDeleted = retentionResult.deleted
-			if maxDelete > 0 && retentionResult.deleted >= maxDelete && eligible > retentionResult.deleted {
-				retentionCapped = true
+			budget := orderTrackingRetentionBudget{limit: maxDelete}
+			if timeBudget > 0 {
+				budget.deadline = started.Add(timeBudget)
 			}
+			retentionResult, retentionErr = sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores, now, retentionPolicy, onlyOrders, budget)
+			result.trackingDeleted = retentionResult.deleted
+			retentionStop = retentionResult.stop
+			retentionUnexamined = retentionResult.unexamined
+			retentionStoresSkipped = retentionResult.storesSkipped
 		}
 	}
 	if err := errors.Join(openErr, sweepErr, retentionErr); err != nil {
@@ -2068,8 +2107,11 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 	if !quiet {
 		verb := "closed"
 		deletedClause := fmt.Sprintf(", deleted %d closed order-tracking bead(s)", result.trackingDeleted)
-		if retentionCapped {
+		switch retentionStop {
+		case orderTrackingRetentionStopLimit:
 			deletedClause += fmt.Sprintf(" (stopped at --max-delete %d; the rest is left for the next run)", maxDelete)
+		case orderTrackingRetentionStopDeadline:
+			deletedClause += fmt.Sprintf(" (stopped at --time-budget %s: %d eligible bead(s) not examined, %d store(s) not reached; the rest is left for the next run)", timeBudget, retentionUnexamined, retentionStoresSkipped)
 		}
 		if dryRun {
 			verb = "would close"

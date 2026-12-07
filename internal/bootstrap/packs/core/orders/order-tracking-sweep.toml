@@ -2,8 +2,13 @@
 # exec dispatches, and prunes expired closed tracking history according to
 # [beads.policies.order_tracking].delete_after_close. Fresh tracking beads are
 # left alone so in-flight orders keep their normal single-flight protection.
+#
+# --time-budget stops the prune before the order's own 300s exec timeout (the
+# default, as this order sets none), so a run facing a large backlog deletes
+# what it has checked and exits 0 instead of being killed with nothing deleted.
+# --max-delete caps one run's deletions; the budget bounds its time.
 [order]
 description = "Close stale order-tracking beads and prune expired tracking history"
 trigger = "cooldown"
 interval = "1m"
-exec = "gc order sweep-tracking --stale-after 10m --max-delete 100 --quiet --confirm"
+exec = "gc order sweep-tracking --stale-after 10m --max-delete 100 --time-budget 240s --quiet --confirm"

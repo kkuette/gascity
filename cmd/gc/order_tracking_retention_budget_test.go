@@ -490,3 +490,106 @@ func TestCountClosedOrderTrackingRetentionEligibleUpToStopsReadingPastTheThresho
 		t.Fatalf("full count = (%d, %v), want (60, nil)", full, err)
 	}
 }
+
+// retentionBudgetCityFixture builds a file-backed city holding total closed
+// tracking beads of one order, all expired, and returns a function that counts
+// the ones still present.
+func retentionBudgetCityFixture(t *testing.T, total int) (remaining func() int) {
+	t.Helper()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	cityDir := t.TempDir()
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	t.Setenv("GC_CITY_ROOT", cityDir)
+	t.Setenv("GC_RIG", "")
+	t.Setenv("GC_RIG_ROOT", "")
+	t.Chdir(cityDir)
+	writeFile(t, filepath.Join(cityDir, "city.toml"), `[workspace]
+name = "test-city"
+prefix = "ct"
+
+[beads.policies.order_tracking]
+delete_after_close = "1ns"
+`)
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("openStoreAtForCity(city): %v", err)
+	}
+	ids := make([]string, 0, total)
+	for i := range total {
+		tracking, err := store.Create(beads.Bead{
+			Title:     "order:cleanup",
+			Labels:    []string{"order-run:cleanup", labelOrderTracking},
+			Ephemeral: true,
+		})
+		if err != nil {
+			t.Fatalf("Create(tracking-%d): %v", i, err)
+		}
+		if err := store.Close(tracking.ID); err != nil {
+			t.Fatalf("Close(tracking-%d): %v", i, err)
+		}
+		ids = append(ids, tracking.ID)
+	}
+	return func() int {
+		t.Helper()
+		reopened, err := openStoreAtForCity(cityDir, cityDir)
+		if err != nil {
+			t.Fatalf("openStoreAtForCity(city reopen): %v", err)
+		}
+		return len(remainingBeads(t, reopened, ids))
+	}
+}
+
+func runSweepTrackingCommand(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd := newOrderSweepTrackingCmd(&stdout, &stderr)
+	cmd.SetOut(&stderr)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return stdout.String() + stderr.String(), err
+}
+
+// TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues:
+// a spent --time-budget deletes nothing, exits 0 and says what is left; a
+// roomy one finishes the work. The budget is measured from the command's start.
+func TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues(t *testing.T) {
+	total := minClosedOrderTrackingRetained + 5
+	remaining := retentionBudgetCityFixture(t, total)
+
+	out, err := runSweepTrackingCommand(t, "--time-budget", "1ns", "--confirm")
+	if err != nil {
+		t.Fatalf("sweep-tracking --time-budget 1ns: %v (want exit 0); output: %s", err, out)
+	}
+	if got := remaining(); got != total {
+		t.Fatalf("remaining after the spent budget = %d, want %d", got, total)
+	}
+	if !strings.Contains(out, "deleted 0 closed order-tracking bead") || !strings.Contains(out, "stopped at --time-budget 1ns: 0 eligible bead(s) not examined, 1 store(s) not reached") {
+		t.Fatalf("output = %q, want the budget stop naming the store not reached", out)
+	}
+
+	out, err = runSweepTrackingCommand(t, "--time-budget", "1h", "--confirm")
+	if err != nil {
+		t.Fatalf("sweep-tracking --time-budget 1h: %v; output: %s", err, out)
+	}
+	if got := remaining(); got != minClosedOrderTrackingRetained {
+		t.Fatalf("remaining after the roomy budget = %d, want the retain floor %d", got, minClosedOrderTrackingRetained)
+	}
+	if !strings.Contains(out, "deleted 5 closed order-tracking bead") || strings.Contains(out, "stopped at") {
+		t.Fatalf("output = %q, want the 5 beads deleted with no stop", out)
+	}
+}
+
+func TestSweepOrderTrackingCommandRejectsNegativeTimeBudget(t *testing.T) {
+	if _, err := runSweepTrackingCommand(t, "--time-budget", "-1s"); err == nil {
+		t.Fatal("sweep-tracking --time-budget -1s succeeded, want it refused")
+	}
+}
