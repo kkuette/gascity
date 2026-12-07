@@ -2941,6 +2941,16 @@ func assertWorkflowDeleteSetLeavesNothingStranded(store beads.Store, ids []strin
 // delete of ids that asks only about check, a subset of ids the caller could
 // not already rule out as owners of gc.root_bead_id members.
 func assertWorkflowDeleteSetLeavesNothingStrandedFor(store beads.Store, ids, check []string) error {
+	return assertWorkflowDeleteSetLeavesNothingStrandedWorkers(store, ids, check, 1)
+}
+
+// assertWorkflowDeleteSetLeavesNothingStrandedWorkers is
+// assertWorkflowDeleteSetLeavesNothingStrandedFor with the per-id membership
+// reads spread over at most workers goroutines. Each read is independent and
+// read-only, so a set of n ids costs about n/workers round trips to the store
+// instead of n. The verdict is the same as the serial one: the first refusal or
+// read error in check order.
+func assertWorkflowDeleteSetLeavesNothingStrandedWorkers(store beads.Store, ids, check []string, workers int) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -2950,24 +2960,39 @@ func assertWorkflowDeleteSetLeavesNothingStrandedFor(store beads.Store, ids, che
 	}
 	skip := workflowDeleteSkip(deleting)
 	reader := beads.HandlesFor(store).Live
-	for _, id := range check {
-		members, err := reader.List(beads.ListQuery{
-			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: id},
-			TierMode: beads.TierBoth,
-		})
+	errs := make([]error, len(check))
+	runParallel(len(check), workers, func(i int) bool {
+		errs[i] = assertWorkflowSetMemberHasNoOpenMembers(reader, check[i], skip)
+		return true
+	})
+	for _, err := range errs {
 		if err != nil {
-			return fmt.Errorf("checking live descendants of %s: %w", id, err)
+			return err
 		}
-		var open []string
-		for _, b := range members {
-			if b.ID == id || b.Status == "closed" || skip(b) {
-				continue
-			}
-			open = append(open, b.ID)
+	}
+	return nil
+}
+
+// assertWorkflowSetMemberHasNoOpenMembers is the per-id half of the set-level
+// guard: it refuses id when a gc.root_bead_id member of it is still open and
+// not part of the delete.
+func assertWorkflowSetMemberHasNoOpenMembers(reader beads.LiveReader, id string, skip func(beads.Bead) bool) error {
+	members, err := reader.List(beads.ListQuery{
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: id},
+		TierMode: beads.TierBoth,
+	})
+	if err != nil {
+		return fmt.Errorf("checking live descendants of %s: %w", id, err)
+	}
+	var open []string
+	for _, b := range members {
+		if b.ID == id || b.Status == "closed" || skip(b) {
+			continue
 		}
-		if len(open) > 0 {
-			return workflowDeleteRefusal(id, open)
-		}
+		open = append(open, b.ID)
+	}
+	if len(open) > 0 {
+		return workflowDeleteRefusal(id, open)
 	}
 	return nil
 }
