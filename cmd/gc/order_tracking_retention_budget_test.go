@@ -179,6 +179,8 @@ type retentionProbeStore struct {
 	inFlight    atomic.Int32
 	maxInFlight atomic.Int32
 	listCalls   atomic.Int32
+	// historyReads counts the reads of the closed tracking history.
+	historyReads atomic.Int32
 	// afterRootReads runs after each members read, with the running count.
 	afterRootReads func(n int32)
 	batches        [][]string
@@ -186,6 +188,9 @@ type retentionProbeStore struct {
 
 func (s *retentionProbeStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls.Add(1)
+	if q.Label == labelOrderTracking && q.Status == "closed" {
+		s.historyReads.Add(1)
+	}
 	if q.Metadata[beadmeta.RootBeadIDMetadataKey] == "" {
 		return s.MemStore.List(q)
 	}
@@ -416,7 +421,7 @@ func TestPruneClosedOrderTrackingRetentionDeadlineInsideAChunkDeletesTheScreened
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 3*orderTrackingRetentionChunk+minClosedOrderTrackingRetained, func(int) bool { return false })
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-	const screenedBeforeDeadline = 20
+	const screenedBeforeDeadline = orderTrackingRetentionChunk / 2
 	var expired atomic.Bool
 	store.afterRootReads = func(n int32) {
 		if n >= screenedBeforeDeadline {
@@ -466,28 +471,82 @@ func TestPruneClosedOrderTrackingRetentionExpiredDeadlineExaminesNothing(t *test
 	}
 }
 
-// TestCountClosedOrderTrackingRetentionEligibleUpToStopsReadingPastTheThreshold:
-// once the total passes the threshold the stores that remain are not read.
-func TestCountClosedOrderTrackingRetentionEligibleUpToStopsReadingPastTheThreshold(t *testing.T) {
+// listFailsStore cannot read the closed tracking history, as a store whose
+// backing server is down cannot.
+type listFailsStore struct {
+	*beads.MemStore
+}
+
+func (s *listFailsStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Label == labelOrderTracking {
+		return nil, errors.New("store unreachable")
+	}
+	return s.MemStore.List(q)
+}
+
+// TestRetentionGateFailsClosedOnAnUnreadableStoreWithOrWithoutConfirm: one
+// store whose history cannot be read blocks the retention deletions of every
+// store, readable ones included, whether or not --confirm is given: --confirm
+// acknowledges the size of a delete, not a store the sweep cannot see.
+func TestRetentionGateFailsClosedOnAnUnreadableStoreWithOrWithoutConfirm(t *testing.T) {
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
-	newStore := func(name string) *retentionProbeStore {
-		seed, _, _ := seedRetentionBacklog(now, []string{name}, 30+minClosedOrderTrackingRetained, func(int) bool { return false })
-		return &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	for _, confirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirm=%t", confirm), func(t *testing.T) {
+			seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 5+minClosedOrderTrackingRetained, func(int) bool { return false })
+			readable := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+			unreadable := &listFailsStore{MemStore: beads.NewMemStore()}
+			var stderr bytes.Buffer
+
+			gate := runClosedOrderTrackingRetentionGate([]beads.Store{readable, unreadable}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
+			if !gate.blocked || gate.sweep.deleted != 0 || len(readable.batches) != 0 {
+				t.Fatalf("gate = %+v with %d batch(es), want it blocked with nothing deleted", gate, len(readable.batches))
+			}
+			if got := stderr.String(); !strings.Contains(got, "cannot count eligible beads for confirm gate") || !strings.Contains(got, "store unreachable") {
+				t.Fatalf("stderr = %q, want the fail-closed message naming the read error", got)
+			}
+			if left := remainingBeads(t, readable, candidates); len(left) != len(candidates) {
+				t.Fatalf("%d of %d candidates left in the readable store, want all of them", len(left), len(candidates))
+			}
+		})
 	}
-	first, second := newStore("alpha"), newStore("beta")
-	count, err := countClosedOrderTrackingRetentionEligibleUpTo([]beads.Store{first, second}, now, retentionTestPolicy, nil, 20)
-	if err != nil {
-		t.Fatalf("count: %v", err)
+}
+
+// TestRetentionGateReadsEachStoresHistoryOnce: the gate's count and the prune
+// work from the same read of each store's closed history, with or without
+// --confirm, instead of reading it for the count and again for the sweep.
+func TestRetentionGateReadsEachStoresHistoryOnce(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, confirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirm=%t", confirm), func(t *testing.T) {
+			t.Setenv("GC_BULK_DELETE_CONFIRM_THRESHOLD", "1000")
+			seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 30+minClosedOrderTrackingRetained, func(int) bool { return false })
+			store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+			var stderr bytes.Buffer
+			gate := runClosedOrderTrackingRetentionGate([]beads.Store{store}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
+			if gate.blocked || gate.err != nil || gate.sweep.deleted != len(candidates) {
+				t.Fatalf("gate = %+v (stderr %q), want %d deleted", gate, stderr.String(), len(candidates))
+			}
+			if got := store.historyReads.Load(); got != 1 {
+				t.Fatalf("closed-history reads = %d, want 1 shared by the count and the prune", got)
+			}
+		})
 	}
-	if count != 30 {
-		t.Fatalf("count = %d, want 30 (the first store's, past the threshold of 20)", count)
+}
+
+// TestRetentionGateStillBlocksAboveTheThresholdWithoutConfirm keeps the gate
+// itself: more eligible beads than the threshold, no --confirm, nothing deleted.
+func TestRetentionGateStillBlocksAboveTheThresholdWithoutConfirm(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	t.Setenv("GC_BULK_DELETE_CONFIRM_THRESHOLD", "5")
+	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 6+minClosedOrderTrackingRetained, func(int) bool { return false })
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	var stderr bytes.Buffer
+	gate := runClosedOrderTrackingRetentionGate([]beads.Store{store}, now, retentionTestPolicy, nil, false, orderTrackingRetentionBudget{}, &stderr)
+	if !gate.blocked || !strings.Contains(stderr.String(), "6 beads would be deleted") {
+		t.Fatalf("gate = %+v, stderr %q, want it blocked on 6 eligible beads", gate, stderr.String())
 	}
-	if first.listCalls.Load() == 0 || second.listCalls.Load() != 0 {
-		t.Fatalf("list calls = %d on the first store and %d on the second, want the second never read", first.listCalls.Load(), second.listCalls.Load())
-	}
-	full, err := countClosedOrderTrackingRetentionEligible([]beads.Store{newStore("alpha"), newStore("beta")}, now, retentionTestPolicy, nil)
-	if err != nil || full != 60 {
-		t.Fatalf("full count = (%d, %v), want (60, nil)", full, err)
+	if left := remainingBeads(t, store, candidates); len(left) != len(candidates) {
+		t.Fatalf("%d of %d candidates left, want all", len(left), len(candidates))
 	}
 }
 
@@ -572,7 +631,7 @@ func TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues(t
 	if got := remaining(); got != total {
 		t.Fatalf("remaining after the spent budget = %d, want %d", got, total)
 	}
-	if !strings.Contains(out, "deleted 0 closed order-tracking bead") || !strings.Contains(out, "stopped at --time-budget 1ns: 0 eligible bead(s) not examined, 1 store(s) not reached") {
+	if !strings.Contains(out, "deleted 0 closed order-tracking bead") || !strings.Contains(out, "stopped at --time-budget 1ns: 1 store(s) not reached; the rest is left for the next run") {
 		t.Fatalf("output = %q, want the budget stop naming the store not reached", out)
 	}
 
@@ -591,5 +650,30 @@ func TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues(t
 func TestSweepOrderTrackingCommandRejectsNegativeTimeBudget(t *testing.T) {
 	if _, err := runSweepTrackingCommand(t, "--time-budget", "-1s"); err == nil {
 		t.Fatal("sweep-tracking --time-budget -1s succeeded, want it refused")
+	}
+}
+
+// TestSweepOrderTrackingCommandQuietStillSaysTheBudgetStopped: the packaged
+// order runs with --quiet, and a run its time budget cut short must still say
+// so (on stderr), or a backlog that is not draining looks like a clean run.
+func TestSweepOrderTrackingCommandQuietStillSaysTheBudgetStopped(t *testing.T) {
+	total := minClosedOrderTrackingRetained + 5
+	remaining := retentionBudgetCityFixture(t, total)
+	var stdout, stderr bytes.Buffer
+	cmd := newOrderSweepTrackingCmd(&stdout, &stderr)
+	cmd.SetOut(&stderr)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--quiet", "--time-budget", "1ns", "--confirm"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("sweep-tracking --quiet --time-budget 1ns: %v (want exit 0); stderr: %s", err, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want nothing under --quiet", stdout.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "stopped at --time-budget 1ns") || !strings.Contains(got, "the rest is left for the next run") {
+		t.Fatalf("stderr = %q, want the budget stop reported under --quiet", got)
+	}
+	if got := remaining(); got != total {
+		t.Fatalf("remaining = %d, want %d: a spent budget deletes nothing", got, total)
 	}
 }

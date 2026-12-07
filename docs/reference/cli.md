@@ -3357,9 +3357,11 @@ use bounded cleanup to avoid spending an unbounded tick on stale work.
 exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes. --time-budget does:
 once that long has passed since the command started, the prune takes no new
-candidates, deletes the ones it has already checked, reports how many eligible
-beads it did not examine and exits 0. Set it below the timeout of the order
-that runs the command, so a run that cannot finish still keeps its work.
+candidates, deletes the ones it has already checked, reports on stderr (even
+with --quiet) how many eligible beads it did not examine and exits 0. Set it
+below the timeout of the order that runs the command, with room for the few
+store round trips a run still makes after the budget, so a run that cannot
+finish still keeps its work.
 Closed beads are deleted in batches as they are checked, so even a run that
 is killed has deleted what earlier batches covered.
 
