@@ -5041,10 +5041,10 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresTracksSuccessfulStores(t *
 		failID:   "failed-00",
 	}
 
-	result, err := sweepClosedOrderTrackingRetentionAcrossStores([]beads.Store{store}, now, orderTrackingRetentionPolicy{
+	result, err := retentionSweepAcross([]beads.Store{store}, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil, 0)
+	}, nil, orderTrackingRetentionBudget{})
 	if err == nil {
 		t.Fatal("sweepClosedOrderTrackingRetentionAcrossStores err = nil, want delete failure")
 	}
@@ -11250,7 +11250,7 @@ func TestCountClosedOrderTrackingRetentionEligible(t *testing.T) {
 		store := beads.NewMemStoreFrom(100, seed, nil)
 		policy := orderTrackingRetentionPolicyForConfig(nil)
 
-		count, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, nil)
+		count, _, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -11270,7 +11270,7 @@ func TestCountClosedOrderTrackingRetentionEligible(t *testing.T) {
 	t.Run("returns 0 when nothing is eligible", func(t *testing.T) {
 		store := beads.NewMemStore()
 		policy := orderTrackingRetentionPolicyForConfig(nil)
-		count, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, nil)
+		count, _, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

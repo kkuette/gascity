@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 // goneOnDeleteStore reports one bead as already missing when the retention
@@ -50,10 +52,10 @@ func TestSweepClosedOrderTrackingRetentionTreatsMissingBeadAsDeleted(t *testing.
 		goneID:   "orphan-00",
 	}
 
-	result, err := sweepClosedOrderTrackingRetentionAcrossStores([]beads.Store{store}, now, orderTrackingRetentionPolicy{
+	result, err := retentionSweepAcross([]beads.Store{store}, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
-	}, nil, 0)
+	}, nil, orderTrackingRetentionBudget{})
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStores err = %v, want nil when a bead is already gone", err)
 	}
@@ -231,6 +233,66 @@ func (s *retentionProbeStore) DeleteBatch(ids []string) error {
 // calls is every read the prune made apart from the one of the closed history.
 func (s *retentionProbeStore) calls() int {
 	return int(s.openLists.Load() + s.memberReads.Load() + s.getCalls.Load() + s.depCalls.Load())
+}
+
+// The retention engine has no per-store entry point in production any more
+// (count reads every store's history once, the sweep prunes from that read), so
+// the tests that exercise one store, or drive the gate over stores, go through
+// these. They compose the production functions exactly as the command and the
+// controller's pass do.
+
+// pruneClosedOrderTrackingRetention reads store's closed history and prunes it.
+func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, budget orderTrackingRetentionBudget) (orderTrackingRetentionPrune, error) {
+	if store == nil {
+		return orderTrackingRetentionPrune{}, fmt.Errorf("bead store unavailable")
+	}
+	if policy.deleteAfterClose <= 0 {
+		return orderTrackingRetentionPrune{}, nil
+	}
+	_, runs, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, onlyOrders)
+	if err != nil {
+		return orderTrackingRetentionPrune{}, fmt.Errorf("listing closed order-tracking beads: %w", err)
+	}
+	del := func(ids []string) error { return deleteWorkflowBeadsBatchGuarded(store, ids) }
+	return pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, onlyOrders, runs[0], budget)
+}
+
+// sweepClosedOrderTrackingRetention prunes every expired closed order-tracking
+// bead of store, with no cap and no time budget.
+func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (int, error) {
+	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, onlyOrders, orderTrackingRetentionBudget{})
+	return prune.deleted, err
+}
+
+// sweepClosedOrderTrackingRetentionBounded is sweepClosedOrderTrackingRetention
+// stopping once limit deletions have occurred, with a nil error.
+func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, onlyOrders, orderTrackingRetentionBudget{limit: limit})
+	return prune.deleted, err
+}
+
+// retentionSweepAcross reads every store's history and prunes the stores from
+// it under budget; an unreadable store is reported and the others still pruned,
+// as the controller's pass does.
+func retentionSweepAcross(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, budget orderTrackingRetentionBudget) (orderTrackingRetentionSweepResult, error) {
+	_, runs, readErr := countClosedOrderTrackingRetentionEligible(stores, now, policy, onlyOrders)
+	result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, runs, now, policy, onlyOrders, budget)
+	return result, errors.Join(readErr, err)
+}
+
+// retentionGateOver runs the confirm gate the way the command wires it.
+func retentionGateOver(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, confirm bool, budget orderTrackingRetentionBudget, stderr io.Writer) orderTrackingRetentionGateResult {
+	return runClosedOrderTrackingRetentionGate(
+		func() (int, [][]orders.OrderRun, error) {
+			return countClosedOrderTrackingRetentionEligible(stores, now, policy, onlyOrders)
+		},
+		func(runs [][]orders.OrderRun) (orderTrackingRetentionSweepResult, error) {
+			return sweepClosedOrderTrackingRetentionAcrossStores(stores, runs, now, policy, onlyOrders, budget)
+		},
+		confirm, stderr)
 }
 
 // seedRetentionBacklog builds a store holding perOrder closed tracking beads
@@ -567,7 +629,7 @@ func TestSweepClosedOrderTrackingRetentionExamineBoundIsSharedAcrossStores(t *te
 		stores = append(stores, &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)})
 	}
 	const examine = 3*orderTrackingRetentionBatch + 10
-	result, err := sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores, nil, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: 100, examine: examine})
+	result, err := retentionSweepAcross(stores, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: 100, examine: examine})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -640,9 +702,9 @@ func TestPruneClosedOrderTrackingRetentionFailsClosedWhenTheScreenCannotRead(t *
 // (assertWorkflowDeleteLeavesNothingStranded) over every shape of live work
 // the check knows: a member stamped with the root, a step linked by ParentID
 // only, a grandchild under a closed step, a transient message, work under a
-// transient bead, closed members only, and nothing at all. The screen keeps
-// every root the check keeps (and here exactly those), and never reports a
-// bead outside the ids it was asked about.
+// transient bead, a graph.v2 dependent, closed members only, and nothing at
+// all. The screen keeps every root the check keeps, plus the two shapes pinned
+// below, and never reports a bead outside the ids it was asked about.
 func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *testing.T) {
 	root := func(id string) beads.Bead {
 		return beads.Bead{ID: id, Title: "order:x", Status: "closed", Type: "task", Labels: []string{labelOrderTracking}}
@@ -661,9 +723,21 @@ func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *
 		{ID: "sc-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "sc-mid"},
 		root("r-other"), {ID: "other-step", Title: "step", Status: "open", Type: "task", ParentID: "unrelated-open-parent"},
 		{ID: "unrelated-open-parent", Title: "p", Status: "open", Type: "task"},
+		// Work under a transient bead: the mail is not live work, its open child is.
+		root("r-undermail"), {ID: "m2", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-undermail"}},
+		{ID: "e2", Title: "step", Status: "open", Type: "task", ParentID: "m2"},
+		// A graph.v2 shape: a stamped dependent of the root (a blocks edge), closed,
+		// with an open step linked to it by ParentID and carrying no stamp itself.
+		{ID: "r-graph", Title: "order:x", Status: "closed", Type: "task", Labels: []string{labelOrderTracking}, Metadata: map[string]string{beadmeta.StepRefMetadataKey: "root"}},
+		stamped("d1", "r-graph", "closed"), {ID: "e1", Title: "step", Status: "open", Type: "task", ParentID: "d1"},
 	}
-	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-	ids := []string{"r-stamped", "r-parent", "r-grand", "r-mail", "r-closed", "r-none", "r-stamped-chain", "r-other"}
+	deps := []beads.Dep{{IssueID: "d1", DependsOnID: "r-graph", Type: "blocks"}}
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, deps)}
+	ids := []string{"r-stamped", "r-parent", "r-grand", "r-mail", "r-closed", "r-none", "r-stamped-chain", "r-other", "r-undermail", "r-graph"}
+	// Roots the screen keeps and the per-root check lets go: an open step below
+	// a member (or a transient bead) that carries the root's stamp, linked to it
+	// by ParentID only.
+	keptMore := []string{"r-stamped-chain", "r-undermail"}
 
 	live, err := orderTrackingRetentionLiveRoots(store, ids)
 	if err != nil {
@@ -679,18 +753,19 @@ func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *
 		switch {
 		case perRootKeeps && !kept:
 			t.Errorf("%s: the per-root check keeps it and the set screen does not", id)
-		case !perRootKeeps && kept && id != "r-stamped-chain":
+		case !perRootKeeps && kept && !slices.Contains(keptMore, id):
 			t.Errorf("%s: the set screen keeps it and the per-root check does not", id)
 		}
 	}
-	// The one root the screen keeps and the check lets go: an open step under
-	// a closed member of the root, linked to it by ParentID only. The check
-	// reaches the member only through the membership index (closed, so no
-	// hit) and the walk (the member is not a ParentID child of the root); the
-	// screen reads the member's own root stamp and keeps the root. It is a
+	// The roots the screen keeps and the check lets go: the check reaches a
+	// stamped member only through the membership index (closed, or transient,
+	// so no hit) and the walk (the member is not a ParentID child of the root);
+	// the screen reads the member's own root stamp and keeps the root. It is a
 	// root kept one sweep longer, never a stranded step.
-	if _, kept := live["r-stamped-chain"]; !kept {
-		t.Errorf("r-stamped-chain: the screen lets go of a root with an open step below a stamped member")
+	for _, id := range keptMore {
+		if _, kept := live[id]; !kept {
+			t.Errorf("%s: the screen lets go of a root with an open step below a stamped member", id)
+		}
 	}
 	for id := range live {
 		if !slices.Contains(ids, id) {
@@ -699,6 +774,35 @@ func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *
 	}
 	if got := store.getCalls.Load(); got < 1 {
 		t.Fatalf("Get calls = %d, want the closed ancestors read (g-mid, sc-mid)", got)
+	}
+}
+
+// TestOrderTrackingRetentionLiveRootsReadsNoAncestorOfATransientBead: an open
+// notification bead hanging from a parent the store does not hold (deleted, as
+// retention leaves them) is not live work, so its missing ancestor costs no
+// read; an open step in the same position does.
+func TestOrderTrackingRetentionLiveRootsReadsNoAncestorOfATransientBead(t *testing.T) {
+	seed := []beads.Bead{
+		{ID: "r-1", Title: "order:x", Status: "closed", Type: "task", Labels: []string{labelOrderTracking}},
+		{ID: "mail-1", Title: "mail", Status: "open", Type: "message", ParentID: "gone-parent"},
+		{ID: "nudge-1", Title: "nudge", Status: "open", Type: "message", ParentID: "gone-parent-2"},
+	}
+	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
+	live, err := orderTrackingRetentionLiveRoots(store, []string{"r-1"})
+	if err != nil || len(live) != 0 {
+		t.Fatalf("live = %v, %v, want nothing live", live, err)
+	}
+	if got := store.getCalls.Load(); got != 0 {
+		t.Fatalf("Get calls = %d, want none for the ancestors of notification beads", got)
+	}
+	if _, err := store.MemStore.Create(beads.Bead{ID: "step-1", Title: "step", Status: "open", Type: "task", ParentID: "gone-parent-3"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := orderTrackingRetentionLiveRoots(store, []string{"r-1"}); err != nil {
+		t.Fatalf("orderTrackingRetentionLiveRoots: %v", err)
+	}
+	if got := store.getCalls.Load(); got == 0 {
+		t.Fatalf("Get calls = 0, want the missing ancestor of an open step confirmed")
 	}
 }
 
@@ -728,7 +832,7 @@ func TestRetentionGateFailsClosedOnAnUnreadableStoreWithOrWithoutConfirm(t *test
 			unreadable := &listFailsStore{MemStore: beads.NewMemStore()}
 			var stderr bytes.Buffer
 
-			gate := runClosedOrderTrackingRetentionGate([]beads.Store{readable, unreadable}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
+			gate := retentionGateOver([]beads.Store{readable, unreadable}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
 			if !gate.blocked || gate.sweep.deleted != 0 || len(readable.batches) != 0 {
 				t.Fatalf("gate = %+v with %d batch(es), want it blocked with nothing deleted", gate, len(readable.batches))
 			}
@@ -753,7 +857,7 @@ func TestRetentionGateReadsEachStoresHistoryOnce(t *testing.T) {
 			seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 30+minClosedOrderTrackingRetained, func(int) bool { return false })
 			store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
 			var stderr bytes.Buffer
-			gate := runClosedOrderTrackingRetentionGate([]beads.Store{store}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
+			gate := retentionGateOver([]beads.Store{store}, now, retentionTestPolicy, nil, confirm, orderTrackingRetentionBudget{}, &stderr)
 			if gate.blocked || gate.err != nil || gate.sweep.deleted != len(candidates) {
 				t.Fatalf("gate = %+v (stderr %q), want %d deleted", gate, stderr.String(), len(candidates))
 			}
@@ -772,7 +876,7 @@ func TestRetentionGateStillBlocksAboveTheThresholdWithoutConfirm(t *testing.T) {
 	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 6+minClosedOrderTrackingRetained, func(int) bool { return false })
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
 	var stderr bytes.Buffer
-	gate := runClosedOrderTrackingRetentionGate([]beads.Store{store}, now, retentionTestPolicy, nil, false, orderTrackingRetentionBudget{}, &stderr)
+	gate := retentionGateOver([]beads.Store{store}, now, retentionTestPolicy, nil, false, orderTrackingRetentionBudget{}, &stderr)
 	if !gate.blocked || !strings.Contains(stderr.String(), "6 beads would be deleted") {
 		t.Fatalf("gate = %+v, stderr %q, want it blocked on 6 eligible beads", gate, stderr.String())
 	}

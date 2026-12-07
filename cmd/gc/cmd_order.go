@@ -2057,7 +2057,15 @@ func cmdOrderSweepTrackingWithBudget(staleAfter time.Duration, includeWisps, dry
 		if timeBudget > 0 {
 			budget.deadline = started.Add(timeBudget)
 		}
-		gate := runClosedOrderTrackingRetentionGate(stores, now, orderTrackingRetentionPolicyForConfig(cfg), onlyOrders, confirm, budget, stderr)
+		policy := orderTrackingRetentionPolicyForConfig(cfg)
+		gate := runClosedOrderTrackingRetentionGate(
+			func() (int, [][]orders.OrderRun, error) {
+				return countClosedOrderTrackingRetentionEligible(stores, now, policy, onlyOrders)
+			},
+			func(runs [][]orders.OrderRun) (orderTrackingRetentionSweepResult, error) {
+				return sweepClosedOrderTrackingRetentionAcrossStores(stores, runs, now, policy, onlyOrders, budget)
+			},
+			confirm, stderr)
 		retentionResult, retentionErr = gate.sweep, gate.err
 		confirmGateBlocked = gate.blocked
 		result.trackingDeleted = retentionResult.deleted
@@ -2111,30 +2119,31 @@ type orderTrackingRetentionGateResult struct {
 	blocked bool
 }
 
-// runClosedOrderTrackingRetentionGate reads the closed tracking history of
-// every store once, applies the bulk-delete confirm gate to what it holds, and
-// prunes from those same reads when the gate lets the run through.
+// runClosedOrderTrackingRetentionGate counts what the retention prune would
+// delete (count also reads the closed tracking history of every store, once),
+// applies the bulk-delete confirm gate to that count, and prunes from those same
+// reads when the gate lets the run through. The two steps are passed in, so the
+// gate holds no store of its own.
 //
 // Fail-closed: a store read error blocks deletion in every store, with or
 // without --confirm, rather than proceeding unguarded — a degraded store is
 // exactly when accidental mass deletion is most dangerous. Only the count that
 // feeds the threshold depends on --confirm.
-func runClosedOrderTrackingRetentionGate(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, confirm bool, budget orderTrackingRetentionBudget, stderr io.Writer) orderTrackingRetentionGateResult {
-	runs, readErr := readClosedOrderTrackingRunsAcrossStores(stores)
+func runClosedOrderTrackingRetentionGate(count func() (int, [][]orders.OrderRun, error), prune func(runs [][]orders.OrderRun) (orderTrackingRetentionSweepResult, error), confirm bool, stderr io.Writer) orderTrackingRetentionGateResult {
+	eligible, runs, readErr := count()
 	if readErr != nil {
 		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
 			"gc order sweep-tracking: cannot count eligible beads for confirm gate: %v — aborting to avoid unguarded bulk delete\n",
 			readErr)
 		return orderTrackingRetentionGateResult{blocked: true}
 	}
-	eligible := countClosedOrderTrackingRetentionEligibleIn(runs, now, policy, onlyOrders)
 	if threshold := bulkDeleteConfirmThreshold(); eligible > threshold && !confirm {
 		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
 			"gc order sweep-tracking: %d beads would be deleted — rerun with --confirm to proceed (GC_BULK_DELETE_CONFIRM_THRESHOLD=%d)\n",
 			eligible, threshold)
 		return orderTrackingRetentionGateResult{blocked: true}
 	}
-	sweep, err := sweepClosedOrderTrackingRetentionAcrossStoresBudget(stores, runs, now, policy, onlyOrders, budget)
+	sweep, err := prune(runs)
 	return orderTrackingRetentionGateResult{sweep: sweep, err: err}
 }
 
