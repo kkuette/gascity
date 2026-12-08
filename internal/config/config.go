@@ -2191,6 +2191,13 @@ type K8sConfig struct {
 	// FSGroup is an optional supplemental filesystem GID. It lets kubelet make
 	// mounted workspace volumes writable by the pod's non-root identity.
 	FSGroup *int64 `toml:"fs_group,omitempty"`
+	// FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated
+	// agent pods and applies only when fs_group is set. "OnRootMismatch" makes
+	// kubelet skip the recursive ownership and mode change when the volume root
+	// already matches fs_group; "Always" keeps the Kubernetes default of
+	// changing every file at every pod start. When unset, the pod does not set
+	// the field.
+	FSGroupChangePolicy string `toml:"fs_group_change_policy,omitempty" jsonschema:"enum=Always,enum=OnRootMismatch"`
 	// CPURequest is the pod CPU request. Default: "500m".
 	CPURequest string `toml:"cpu_request,omitempty" jsonschema:"default=500m"`
 	// MemRequest is the pod memory request. Default: "1Gi".

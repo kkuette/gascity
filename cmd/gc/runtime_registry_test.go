@@ -588,6 +588,33 @@ func TestK8sPodIdentityChanged(t *testing.T) {
 	}
 }
 
+func TestK8sPodIdentityChangedOnFSGroupChangePolicy(t *testing.T) {
+	city := func(policy string) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{FSGroupChangePolicy: policy}}}
+	}
+	for _, tc := range []struct {
+		name      string
+		oldPolicy string
+		newPolicy string
+		provider  string
+		want      bool
+	}{
+		{name: "unchanged", oldPolicy: "OnRootMismatch", newPolicy: "OnRootMismatch", provider: "k8s", want: false},
+		{name: "unset to set", oldPolicy: "", newPolicy: "OnRootMismatch", provider: "k8s", want: true},
+		{name: "value changed under hybrid", oldPolicy: "Always", newPolicy: "OnRootMismatch", provider: "hybrid", want: true},
+		{name: "changed under tmux", oldPolicy: "", newPolicy: "Always", provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sPodIdentityChanged(city(tc.oldPolicy), city(tc.newPolicy), tc.provider); got != tc.want {
+				t.Errorf("k8sPodIdentityChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := k8sPodSecurityFromConfig(config.K8sConfig{FSGroupChangePolicy: "Always"}).FSGroupChangePolicy; got != "Always" {
+		t.Errorf("k8sPodSecurityFromConfig policy = %q, want Always", got)
+	}
+}
+
 func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	oldConstructor := newSeamBackedK8sProvider
 	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })

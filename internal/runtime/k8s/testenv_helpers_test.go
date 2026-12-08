@@ -37,6 +37,7 @@ func clearDoltAndCityEnv(t *testing.T) {
 		"GC_K8S_RUN_AS_USER",
 		"GC_K8S_RUN_AS_GROUP",
 		"GC_K8S_FS_GROUP",
+		"GC_K8S_FS_GROUP_CHANGE_POLICY",
 		"GC_CITY_PATH",
 		"GC_BIN",
 		"GC_STORE_ROOT",
