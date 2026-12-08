@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -357,5 +358,66 @@ func TestEnsureRepoInCacheNeverFetchesSupersededGascityGitPin(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(got, "internal", "bootstrap", "packs", "core", "pack.toml")); err != nil {
 			t.Fatalf("synthetic cache for %q missing core pack.toml: %v", spelling, err)
 		}
+	}
+}
+
+// A present bundled cache that fails validation is rebuilt, and the line on
+// stderr says which directory and why; an absent cache is the normal first
+// use and says nothing.
+func TestEnsureBundledCacheSaysWhyAPresentCacheIsRebuilt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission bits are not comparable on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	source := builtinpacks.MustSource("gastown")
+	commit := canonicalBundledCommit(source)
+
+	prevGit := runGit
+	runGit = func(_ string, args ...string) (string, error) {
+		return "", fmt.Errorf("unexpected git call for bundled pack: %v", args)
+	}
+	t.Cleanup(func() { runGit = prevGit })
+
+	var out strings.Builder
+	t.Cleanup(builtinpacks.SetRebuildNoticeOutput(&out))
+
+	cachePath, err := EnsureRepoInCache("", source, commit)
+	if err != nil {
+		t.Fatalf("EnsureRepoInCache (absent cache): %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("absent cache produced output %q, want none", out.String())
+	}
+
+	// A group-writable file is what a volume with fsGroup leaves behind.
+	rel := filepath.Join("examples", "gastown", "packs", "gastown", "pack.toml")
+	if err := os.Chmod(filepath.Join(cachePath, rel), 0o664); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+
+	if _, err := EnsureRepoInCache("", source, commit); err != nil {
+		t.Fatalf("EnsureRepoInCache (altered cache): %v", err)
+	}
+	line := out.String()
+	for _, want := range []string{cachePath, `"gastown" file pack.toml`, "-rw-rw-r--", "-rw-r--r--"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("notice %q does not contain %q", line, want)
+		}
+	}
+	if strings.Count(line, "\n") != 1 {
+		t.Errorf("notice %q is not exactly one line", line)
+	}
+	if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
+		t.Fatalf("cache is still invalid after the rebuild: %v", err)
+	}
+
+	out.Reset()
+	if _, err := EnsureRepoInCache("", source, commit); err != nil {
+		t.Fatalf("EnsureRepoInCache (valid cache): %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("valid cache produced output %q, want none", out.String())
 	}
 }

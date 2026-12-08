@@ -472,6 +472,62 @@ func TestResolveBundledSourceWithoutLockHitsFastPathOnPreMaterializedCache(t *te
 	}
 }
 
+// TestResolveBundledSourceWithoutLockSaysWhyAPresentCacheIsRebuilt pins the
+// stderr line for a cache directory that exists but fails validation, and the
+// silence for an absent one.
+func TestResolveBundledSourceWithoutLockSaysWhyAPresentCacheIsRebuilt(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+
+	source := builtinpacks.MustSource("core")
+	commit := strings.TrimPrefix(BundledSourcePinnedVersion(source), "sha:")
+	cacheRoot, err := GlobalRepoCacheRoot()
+	if err != nil {
+		t.Fatalf("GlobalRepoCacheRoot: %v", err)
+	}
+	cacheDir := filepath.Join(cacheRoot, RepoCacheKey(source, commit))
+
+	var out strings.Builder
+	t.Cleanup(builtinpacks.SetRebuildNoticeOutput(&out))
+
+	if _, _, err := resolveBundledSourceWithoutLock(source, "", false); err != nil {
+		t.Fatalf("resolveBundledSourceWithoutLock (absent cache): %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("absent cache produced output %q, want none", out.String())
+	}
+
+	// A present directory without the cache marker is rejected and rebuilt.
+	if err := os.RemoveAll(cacheDir); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, _, err := resolveBundledSourceWithoutLock(source, "", false); err != nil {
+		t.Fatalf("resolveBundledSourceWithoutLock (invalid cache): %v", err)
+	}
+	line := out.String()
+	for _, want := range []string{cacheDir, "missing bundled pack cache marker"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("notice %q does not contain %q", line, want)
+		}
+	}
+	if err := builtinpacks.ValidateSyntheticRepo(cacheDir, builtinpacks.Repository, commit); err != nil {
+		t.Fatalf("cache is still invalid after the rebuild: %v", err)
+	}
+
+	out.Reset()
+	if _, _, err := resolveBundledSourceWithoutLock(source, "", false); err != nil {
+		t.Fatalf("resolveBundledSourceWithoutLock (valid cache): %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("valid cache produced output %q, want none", out.String())
+	}
+}
+
 // TestValidateInstalledRemoteCacheAcceptsBundledCanonicalPinFast demonstrates
 // that validateInstalledRemoteCache routes bundled sources at the canonical pin
 // through the fast (marker-only) validator.
