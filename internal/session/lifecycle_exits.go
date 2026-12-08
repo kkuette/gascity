@@ -208,6 +208,25 @@ func ChurnAccrualPatch(priorCycles, maxCycles int, until time.Time) ExitAccrual 
 	return exitAccrual("churn_count", priorCycles+1, maxCycles, string(SleepReasonContextChurn), until)
 }
 
+// ChurnKeepsConversation reports whether a churn death of info, the cycle
+// after priorCycles earlier ones, leaves the conversation bound to its
+// session_key. A churn death classifies only by its lifetime (past the
+// stability window, short of the productivity threshold), so a runtime lost
+// from outside (a deleted pod, a lost node) reads the same as a context
+// exhaustion. The conversation is kept where runtime loss keeps it
+// (PreserveConversationOnRuntimeLoss: a named always session, a committed
+// manual conversation), and a start whose keyed transcript is gone still
+// begins fresh (the pre-wake stale-key clear). A committed manual
+// conversation is always kept, as before. A named always one is reset by the
+// cycle that quarantines it (maxCycles), so repeated deaths of one
+// conversation still end in a fresh one and the quarantine is unchanged.
+func ChurnKeepsConversation(info Info, priorCycles, maxCycles int) bool {
+	if HasStartedManualConversation(info) {
+		return true
+	}
+	return PreserveConversationOnRuntimeLoss(info) && priorCycles+1 < maxCycles
+}
+
 func exitAccrual(counterKey string, next, threshold int, sleepReason string, until time.Time) ExitAccrual {
 	count := strconv.Itoa(next)
 	if next >= threshold {

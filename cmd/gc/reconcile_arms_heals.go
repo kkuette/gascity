@@ -356,10 +356,10 @@ func deadRuntimePatch(r *rowFacts, heal bool) (patch session.MetadataPatch, clas
 		}
 		accrual = session.WakeFailureAccrualPatch(attempts, defaultMaxWakeAttempts, until)
 	case session.ExitChurn:
-		if folded := foldInfo(info, patch); strings.TrimSpace(folded.SessionKey) != "" && !session.HasStartedManualConversation(folded) {
+		cycles, _ := strconv.Atoi(info.ChurnCount)
+		if folded := foldInfo(info, patch); strings.TrimSpace(folded.SessionKey) != "" && !session.ChurnKeepsConversation(folded, cycles, defaultMaxChurnCycles) {
 			maps.Copy(patch, session.ConversationResetPatch(false, r.w.Now))
 		}
-		cycles, _ := strconv.Atoi(info.ChurnCount)
 		accrual = session.ChurnAccrualPatch(cycles, defaultMaxChurnCycles, until)
 	case session.ExitProductiveDeath:
 		if info.ChurnCount != "" && info.ChurnCount != "0" {
