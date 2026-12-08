@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "filemode_unix.go",
         "filemode_windows.go",
+        "rebuild_notice.go",
         "registry.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/builtinpacks",
@@ -32,6 +33,7 @@ go_test(
         "embedded_overlay_test.go",
         "filemode_unix_test.go",
         "filemode_windows_test.go",
+        "rebuild_notice_test.go",
         "registry_content_memo_test.go",
         "registry_scoped_test.go",
         "registry_swap_test.go",

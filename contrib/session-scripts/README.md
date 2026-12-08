@@ -159,6 +159,13 @@ configure those Pod fields for a session; `GC_K8S_RUN_AS_USER`,
 `GC_K8S_RUN_AS_GROUP`, and `GC_K8S_FS_GROUP` environment variables override
 the TOML values. Gas City does not allocate UIDs.
 
+When `fs_group` is set, `[session.k8s] fs_group_change_policy` (or
+`GC_K8S_FS_GROUP_CHANGE_POLICY`) sets the Pod's `fsGroupChangePolicy`. Without
+it kubelet may recursively change the ownership and mode of every file on a
+mounted volume at each Pod start; `OnRootMismatch` skips that when the volume
+root already has the expected owner and mode. Valid values are `Always` and
+`OnRootMismatch`; unset leaves the field out of the Pod.
+
 `[session.k8s] volume_mounts` mounts existing PersistentVolumeClaims of the
 session namespace into the agent container, for example a persistent city
 directory:

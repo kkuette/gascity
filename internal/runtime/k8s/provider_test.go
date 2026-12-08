@@ -146,6 +146,51 @@ func TestResolvePodSecurityConfigDefaultsAndEnvironmentOverrides(t *testing.T) {
 	}
 }
 
+func TestResolvePodSecurityConfigFSGroupChangePolicy(t *testing.T) {
+	clearSchedulingEnv(t)
+	resolved, err := resolvePodSecurityConfig(PodSecurityConfig{})
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig: %v", err)
+	}
+	if resolved.FSGroupChangePolicy != "" {
+		t.Fatalf("unset policy resolved to %q, want empty", resolved.FSGroupChangePolicy)
+	}
+
+	configured := PodSecurityConfig{FSGroupChangePolicy: "Always"}
+	resolved, err = resolvePodSecurityConfig(configured)
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig with TOML value: %v", err)
+	}
+	if resolved.FSGroupChangePolicy != "Always" {
+		t.Fatalf("configured policy resolved to %q, want Always", resolved.FSGroupChangePolicy)
+	}
+
+	t.Setenv("GC_K8S_FS_GROUP_CHANGE_POLICY", "OnRootMismatch")
+	resolved, err = resolvePodSecurityConfig(configured)
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig with environment override: %v", err)
+	}
+	if resolved.FSGroupChangePolicy != "OnRootMismatch" {
+		t.Fatalf("environment-overridden policy = %q, want OnRootMismatch", resolved.FSGroupChangePolicy)
+	}
+}
+
+func TestResolvePodSecurityConfigRejectsInvalidFSGroupChangePolicy(t *testing.T) {
+	clearSchedulingEnv(t)
+	t.Setenv("GC_K8S_FS_GROUP_CHANGE_POLICY", "Sometimes")
+	if _, err := resolvePodSecurityConfig(PodSecurityConfig{}); err == nil ||
+		!strings.Contains(err.Error(), "GC_K8S_FS_GROUP_CHANGE_POLICY") ||
+		!strings.Contains(err.Error(), "Sometimes") {
+		t.Fatalf("environment error = %v, want one naming GC_K8S_FS_GROUP_CHANGE_POLICY and the value", err)
+	}
+
+	t.Setenv("GC_K8S_FS_GROUP_CHANGE_POLICY", "")
+	if _, err := resolvePodSecurityConfig(PodSecurityConfig{FSGroupChangePolicy: "never"}); err == nil ||
+		!strings.Contains(err.Error(), "session.k8s.fs_group_change_policy") {
+		t.Fatalf("config error = %v, want one naming session.k8s.fs_group_change_policy", err)
+	}
+}
+
 func TestResolvePodSecurityConfigRejectsInvalidIDs(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -340,6 +385,7 @@ func clearSchedulingEnv(t *testing.T) {
 		"GC_K8S_RUN_AS_USER",
 		"GC_K8S_RUN_AS_GROUP",
 		"GC_K8S_FS_GROUP",
+		"GC_K8S_FS_GROUP_CHANGE_POLICY",
 	} {
 		t.Setenv(key, "")
 	}

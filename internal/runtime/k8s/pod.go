@@ -808,6 +808,10 @@ func agentPodSecurityContext(config PodSecurityConfig, restricted bool) *corev1.
 			Type: corev1.SeccompProfileTypeRuntimeDefault,
 		},
 	}
+	if config.FSGroup != nil && config.FSGroupChangePolicy != "" {
+		policy := corev1.PodFSGroupChangePolicy(config.FSGroupChangePolicy)
+		security.FSGroupChangePolicy = &policy
+	}
 	if restricted {
 		security.RunAsNonRoot = boolPtr(true)
 		// The image's HOME and prebaked workspace are group-writable by GID 0.

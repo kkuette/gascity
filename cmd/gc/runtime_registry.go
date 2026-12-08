@@ -249,7 +249,7 @@ func k8sVolumeMountsChanged(oldCfg, newCfg *config.City, name string) bool {
 }
 
 // k8sPodIdentityChanged reports whether a reload changes the pod identity
-// (run_as_user, run_as_group, fs_group) a k8s or hybrid provider captured at
+// (run_as_user, run_as_group, fs_group, fs_group_change_policy) a k8s or hybrid provider captured at
 // construction.
 func k8sPodIdentityChanged(oldCfg, newCfg *config.City, name string) bool {
 	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
@@ -258,7 +258,8 @@ func k8sPodIdentityChanged(oldCfg, newCfg *config.City, name string) bool {
 	oldK8s, newK8s := oldCfg.Session.K8s, newCfg.Session.K8s
 	return !int64PtrEqual(oldK8s.RunAsUser, newK8s.RunAsUser) ||
 		!int64PtrEqual(oldK8s.RunAsGroup, newK8s.RunAsGroup) ||
-		!int64PtrEqual(oldK8s.FSGroup, newK8s.FSGroup)
+		!int64PtrEqual(oldK8s.FSGroup, newK8s.FSGroup) ||
+		oldK8s.FSGroupChangePolicy != newK8s.FSGroupChangePolicy
 }
 
 // int64PtrEqual reports whether two optional values are both unset or both

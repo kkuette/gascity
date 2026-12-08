@@ -564,6 +564,7 @@ K8sConfig holds native K8s session provider settings; identity fields run_as_use
 | `run_as_user` | integer |  |  | RunAsUser is an optional numeric UID for generated agent pods. When unset, Kubernetes admission may assign a UID; otherwise the image's numeric non-root fallback is used. Gas City does not allocate UIDs. |
 | `run_as_group` | integer |  |  | RunAsGroup is an optional primary GID for generated agent pods. When unset, the image or cluster policy supplies the group identity. For a nonzero value, generated pods also join supplementary group 0 so image-layer HOME and prebaked workspace paths remain writable without changing the primary GID. |
 | `fs_group` | integer |  |  | FSGroup is an optional supplemental filesystem GID. It lets kubelet make mounted workspace volumes writable by the pod's non-root identity. |
+| `fs_group_change_policy` | string |  |  | FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated agent pods and applies only when fs_group is set. "OnRootMismatch" makes kubelet skip the recursive ownership and mode change when the volume root already matches fs_group; "Always" keeps the Kubernetes default of changing every file at every pod start. When unset, the pod does not set the field. Enum: `Always`, `OnRootMismatch` |
 | `cpu_request` | string |  | `500m` | CPURequest is the pod CPU request. Default: "500m". |
 | `mem_request` | string |  | `1Gi` | MemRequest is the pod memory request. Default: "1Gi". |
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |

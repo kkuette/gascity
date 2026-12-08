@@ -1063,7 +1063,7 @@
         },
         "delete_after_close": {
           "type": "string",
-          "description": "DeleteAfterClose deletes matching GC-owned beads after they have been\nclosed for this duration. Accepts Go duration syntax plus whole-day \"d\"\nunits, e.g. \"7d\" or \"1d12h\". ApplyBeadPolicyDefaults fills in a\nnon-empty default for recognized policy types (order_tracking: \"7d\"),\nso this field is populated after config load even when the city.toml\nomits it."
+          "description": "DeleteAfterClose deletes matching GC-owned beads after they have been\nclosed for this duration. Accepts Go duration syntax plus whole-day \"d\"\nunits, e.g. \"7d\" or \"1d12h\". ApplyBeadPolicyDefaults fills in a\nnon-empty default for recognized policy types (order_tracking: \"24h\"),\nso this field is populated after config load even when the city.toml\nomits it."
         }
       },
       "additionalProperties": false,
@@ -2059,6 +2059,14 @@
         "fs_group": {
           "type": "integer",
           "description": "FSGroup is an optional supplemental filesystem GID. It lets kubelet make\nmounted workspace volumes writable by the pod's non-root identity."
+        },
+        "fs_group_change_policy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "OnRootMismatch"
+          ],
+          "description": "FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated\nagent pods and applies only when fs_group is set. \"OnRootMismatch\" makes\nkubelet skip the recursive ownership and mode change when the volume root\nalready matches fs_group; \"Always\" keeps the Kubernetes default of\nchanging every file at every pod start. When unset, the pod does not set\nthe field."
         },
         "cpu_request": {
           "type": "string",

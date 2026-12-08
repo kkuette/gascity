@@ -1396,9 +1396,10 @@ func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig,
 // k8sPodSecurityFromConfig returns the pod identity settings for generated pods.
 func k8sPodSecurityFromConfig(cfg config.K8sConfig) sessionk8s.PodSecurityConfig {
 	return sessionk8s.PodSecurityConfig{
-		RunAsUser:  cfg.RunAsUser,
-		RunAsGroup: cfg.RunAsGroup,
-		FSGroup:    cfg.FSGroup,
+		RunAsUser:           cfg.RunAsUser,
+		RunAsGroup:          cfg.RunAsGroup,
+		FSGroup:             cfg.FSGroup,
+		FSGroupChangePolicy: cfg.FSGroupChangePolicy,
 	}
 }
 

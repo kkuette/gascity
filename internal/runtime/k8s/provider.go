@@ -84,6 +84,9 @@ type PodSecurityConfig struct {
 	RunAsUser  *int64
 	RunAsGroup *int64
 	FSGroup    *int64
+	// FSGroupChangePolicy is "Always", "OnRootMismatch", or empty. It is
+	// written to the pod only when FSGroup is set.
+	FSGroupChangePolicy string
 }
 
 type schedulingFields struct {
@@ -102,6 +105,7 @@ type schedulingFields struct {
 //   - GC_K8S_CPU_REQUEST, GC_K8S_MEM_REQUEST — resource requests
 //   - GC_K8S_CPU_LIMIT, GC_K8S_MEM_LIMIT — resource limits
 //   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
+//   - GC_K8S_FS_GROUP_CHANGE_POLICY — optional fsGroupChangePolicy ("Always" or "OnRootMismatch"), used with an fsGroup
 //   - GC_K8S_OWNER_REFERENCE — optional JSON owner reference set on every session pod
 //
 // The in-cluster Dolt service alias defaults to the provider defaults
@@ -118,10 +122,10 @@ func NewProvider() (*Provider, error) {
 // NewProviderWithConfig creates a K8s session provider using optional pod
 // identity values from config and optional, configuration-backed Kubernetes
 // Secret projections and PersistentVolumeClaim mounts. GC_K8S_RUN_AS_USER,
-// GC_K8S_RUN_AS_GROUP, and GC_K8S_FS_GROUP override their corresponding config
-// values when set, and GC_K8S_VOLUME_MOUNTS replaces the configured volume
-// mounts as a whole; the other GC_K8S_* environment settings retain their
-// normal behavior.
+// GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP, and GC_K8S_FS_GROUP_CHANGE_POLICY
+// override their corresponding config values when set, and
+// GC_K8S_VOLUME_MOUNTS replaces the configured volume mounts as a whole; the
+// other GC_K8S_* environment settings retain their normal behavior.
 func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount) (*Provider, error) {
 	podSecurity, err := resolvePodSecurityConfig(config)
 	if err != nil {
@@ -248,29 +252,38 @@ func (p *Provider) cityInPlace() bool {
 	return p.prebaked || p.cityVolume()
 }
 
-func resolvePodSecurityConfig(config PodSecurityConfig) (PodSecurityConfig, error) {
+func resolvePodSecurityConfig(configured PodSecurityConfig) (PodSecurityConfig, error) {
 	runAsUser, err := resolvePodID(
-		"GC_K8S_RUN_AS_USER", "session.k8s.run_as_user", config.RunAsUser,
+		"GC_K8S_RUN_AS_USER", "session.k8s.run_as_user", configured.RunAsUser,
 		os.Getenv("GC_K8S_RUN_AS_USER"), 1,
 	)
 	if err != nil {
 		return PodSecurityConfig{}, err
 	}
 	runAsGroup, err := resolvePodID(
-		"GC_K8S_RUN_AS_GROUP", "session.k8s.run_as_group", config.RunAsGroup,
+		"GC_K8S_RUN_AS_GROUP", "session.k8s.run_as_group", configured.RunAsGroup,
 		os.Getenv("GC_K8S_RUN_AS_GROUP"), 0,
 	)
 	if err != nil {
 		return PodSecurityConfig{}, err
 	}
 	fsGroup, err := resolvePodID(
-		"GC_K8S_FS_GROUP", "session.k8s.fs_group", config.FSGroup,
+		"GC_K8S_FS_GROUP", "session.k8s.fs_group", configured.FSGroup,
 		os.Getenv("GC_K8S_FS_GROUP"), 0,
 	)
 	if err != nil {
 		return PodSecurityConfig{}, err
 	}
-	return PodSecurityConfig{RunAsUser: runAsUser, RunAsGroup: runAsGroup, FSGroup: fsGroup}, nil
+	policy := configured.FSGroupChangePolicy
+	source := "session.k8s.fs_group_change_policy"
+	if raw := strings.TrimSpace(os.Getenv("GC_K8S_FS_GROUP_CHANGE_POLICY")); raw != "" {
+		policy = raw
+		source = "GC_K8S_FS_GROUP_CHANGE_POLICY"
+	}
+	if err := config.ValidateK8sFSGroupChangePolicy(policy, source); err != nil {
+		return PodSecurityConfig{}, err
+	}
+	return PodSecurityConfig{RunAsUser: runAsUser, RunAsGroup: runAsGroup, FSGroup: fsGroup, FSGroupChangePolicy: policy}, nil
 }
 
 func resolvePodID(envName, configName string, configured *int64, envValue string, minimum int64) (*int64, error) {

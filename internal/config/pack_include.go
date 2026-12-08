@@ -365,9 +365,11 @@ func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking
 		return cacheDir, true, nil
 	}
 	if _, err := withRepoCacheWriteLock(cacheRoot, nonBlocking, func() (string, error) {
-		if builtinpacks.ValidateSyntheticRepo(cacheDir, repository, commit) == nil {
+		validationErr := builtinpacks.ValidateSyntheticRepo(cacheDir, repository, commit)
+		if validationErr == nil {
 			return cacheDir, nil
 		}
+		builtinpacks.ReportInvalidCacheRebuild(cacheDir, validationErr)
 		return cacheDir, builtinpacks.MaterializeSyntheticRepo(cacheDir, repository, commit)
 	}); err != nil {
 		if errors.Is(err, ErrRepoCacheBusy) {

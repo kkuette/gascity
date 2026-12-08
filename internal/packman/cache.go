@@ -151,6 +151,7 @@ func ensureBundledRepoInCacheLocked(source, commit, cachePath string) (string, e
 	} else if gitErr != nil && !gitutil.MissingCheckoutMarker(gitInfo, gitErr) {
 		return "", fmt.Errorf("checking bundled repo cache %q: %w", cachePath, gitErr)
 	}
+	builtinpacks.ReportInvalidCacheRebuild(cachePath, validationErr)
 	if err := materializeBundledRepoInCacheLocked(source, commit, cachePath); err != nil {
 		return "", fmt.Errorf("materializing bundled repo cache %q after %w: %w", cachePath, recoveryCause, err)
 	}

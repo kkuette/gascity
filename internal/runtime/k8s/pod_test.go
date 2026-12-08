@@ -551,6 +551,56 @@ func TestBuildPod_AppliesOptionalPodIdentityConfiguration(t *testing.T) {
 	}
 }
 
+func TestBuildPod_FSGroupChangePolicy(t *testing.T) {
+	fsGroup := int64(1001)
+	for _, tc := range []struct {
+		name   string
+		config PodSecurityConfig
+		want   *corev1.PodFSGroupChangePolicy
+	}{
+		{name: "unset writes nothing", config: PodSecurityConfig{FSGroup: &fsGroup}},
+		{name: "OnRootMismatch", config: PodSecurityConfig{FSGroup: &fsGroup, FSGroupChangePolicy: "OnRootMismatch"}, want: fsGroupChangePolicyPtr(corev1.FSGroupChangeOnRootMismatch)},
+		{name: "Always", config: PodSecurityConfig{FSGroup: &fsGroup, FSGroupChangePolicy: "Always"}, want: fsGroupChangePolicyPtr(corev1.FSGroupChangeAlways)},
+		{name: "no fsGroup writes nothing", config: PodSecurityConfig{FSGroupChangePolicy: "OnRootMismatch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProviderWithOps(newFakeK8sOps())
+			p.podSecurity = tc.config
+			pod, err := buildPod("test-session", perBeadWorkDirConfig(), p)
+			if err != nil {
+				t.Fatalf("buildPod: %v", err)
+			}
+			security := pod.Spec.SecurityContext
+			if security == nil {
+				t.Fatal("pod securityContext is nil")
+			}
+			switch {
+			case tc.want == nil && security.FSGroupChangePolicy != nil:
+				t.Errorf("pod FSGroupChangePolicy = %q, want unset", *security.FSGroupChangePolicy)
+			case tc.want != nil && (security.FSGroupChangePolicy == nil || *security.FSGroupChangePolicy != *tc.want):
+				t.Errorf("pod FSGroupChangePolicy = %v, want %q", security.FSGroupChangePolicy, *tc.want)
+			}
+			if tc.config.FSGroup == nil && security.FSGroup != nil {
+				t.Errorf("pod FSGroup = %v, want unset", security.FSGroup)
+			}
+		})
+	}
+}
+
+func fsGroupChangePolicyPtr(policy corev1.PodFSGroupChangePolicy) *corev1.PodFSGroupChangePolicy {
+	return &policy
+}
+
+func TestBuildPod_LinuxUsernameAllowsFSGroupChangePolicyAlone(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	p.podSecurity = PodSecurityConfig{FSGroupChangePolicy: "OnRootMismatch"}
+	cfg := perBeadWorkDirConfig()
+	cfg.Env["LINUX_USERNAME"] = "developer"
+	if _, err := buildPod("test-session", cfg, p); err != nil {
+		t.Fatalf("buildPod with a policy but no identity: %v", err)
+	}
+}
+
 func TestBuildPod_LinuxUsernameRejectsConfiguredPodIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

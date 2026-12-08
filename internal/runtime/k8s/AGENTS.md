@@ -12,8 +12,11 @@ paths use group 0 with group permissions matching the owner permissions. When
 GID, preserve that GID and add supplementary GID 0 so HOME and prebaked
 workspace remain writable. Preserve any configured `fsGroup`; staged `emptyDir`
 workspaces need it or a cluster-assigned `fsGroup` so kubelet applies writable
-volume ownership. Do not make directories world-writable or add runtime chown to
-the normal non-legacy path.
+volume ownership. `[session.k8s] fs_group_change_policy` or
+`GC_K8S_FS_GROUP_CHANGE_POLICY` (`Always` or `OnRootMismatch`) sets the Pod's
+`fsGroupChangePolicy`, and only when an `fsGroup` is set; unset writes nothing.
+Do not make directories world-writable or add runtime chown to the normal
+non-legacy path.
 
 `LINUX_USERNAME` is a compatibility exception: its existing startup path needs
 UID 0 for account creation, sudoers setup, ownership changes, and `su`. Keep
