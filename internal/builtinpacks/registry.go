@@ -4,6 +4,7 @@ package builtinpacks
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -397,11 +398,11 @@ func MaterializeSyntheticRepo(dst, repository, commit string) error {
 
 	stage := syntheticSiblingPath(dst, syntheticStagePrefix)
 	if err := os.Mkdir(stage, 0o755); err != nil {
-		return fmt.Errorf("creating bundled pack cache staging directory %q: %w", stage, err)
+		return fmt.Errorf("creating bundled pack cache staging directory beside %q: %w", dst, osErrCause(err))
 	}
 	if err := writeSyntheticTree(stage, repository, data); err != nil {
 		_ = removeAll(stage)
-		return err
+		return fmt.Errorf("staging bundled pack cache beside %q: %w", dst, err)
 	}
 
 	var aside string
@@ -409,18 +410,21 @@ func MaterializeSyntheticRepo(dst, repository, commit string) error {
 		aside = syntheticSiblingPath(dst, syntheticAsidePrefix)
 		if err := os.Rename(dst, aside); err != nil {
 			_ = removeAll(stage)
-			return fmt.Errorf("moving stale bundled pack cache %q aside: %w", dst, err)
+			return fmt.Errorf("moving stale bundled pack cache %q aside: %w", dst, osErrCause(err))
 		}
 	} else if !os.IsNotExist(err) {
 		_ = removeAll(stage)
 		return fmt.Errorf("checking bundled pack cache %q: %w", dst, err)
 	}
 	if err := os.Rename(stage, dst); err != nil {
+		err = fmt.Errorf("installing bundled pack cache %q: %w", dst, osErrCause(err))
 		if aside != "" {
-			_ = os.Rename(aside, dst)
+			if restoreErr := os.Rename(aside, dst); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restoring the previous bundled pack cache %q: %w", dst, osErrCause(restoreErr)))
+			}
 		}
 		_ = removeAll(stage)
-		return fmt.Errorf("installing bundled pack cache %q: %w", dst, err)
+		return err
 	}
 	if aside != "" {
 		_ = removeAll(aside)
@@ -473,13 +477,35 @@ func writeSyntheticTree(dir, repository string, marker []byte) error {
 	for _, layout := range layoutsForRepository(repository) {
 		target := filepath.Join(dir, filepath.FromSlash(layout.Subpath))
 		if err := materializeFS(layout.Pack.FS, target); err != nil {
-			return fmt.Errorf("materializing bundled pack %q at %s: %w", layout.Pack.Name, layout.Subpath, err)
+			return fmt.Errorf("materializing bundled pack %q at %s: %w", layout.Pack.Name, layout.Subpath, osErrCause(err))
 		}
 	}
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, filepath.Join(dir, syntheticMarkerFile), marker, 0o644); err != nil {
-		return fmt.Errorf("writing bundled pack cache marker: %w", err)
+		return fmt.Errorf("writing bundled pack cache marker: %w", osErrCause(err))
 	}
 	return nil
+}
+
+// osErrCause returns the system error beneath the *os.PathError or
+// *os.LinkError in err's chain, without the path. The staging and renamed-aside
+// directories carry the process id and a counter in their names, and their paths
+// would otherwise reach the message: two runs over the same unrepairable cache
+// would report different errors, and a message that changes on every attempt
+// cannot be compared, grouped or searched. The cache directory the error is
+// about is named by the caller instead.
+func osErrCause(err error) error {
+	for {
+		var pathErr *os.PathError
+		var linkErr *os.LinkError
+		switch {
+		case errors.As(err, &pathErr):
+			err = pathErr.Err
+		case errors.As(err, &linkErr):
+			err = linkErr.Err
+		default:
+			return err
+		}
+	}
 }
 
 // ValidateSyntheticRepoFast verifies that dir is a synthetic bundled-pack cache

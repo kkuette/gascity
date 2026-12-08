@@ -1,7 +1,9 @@
 package builtinpacks
 
 import (
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,31 @@ import (
 // cache in place, so one running script left the cache without its marker for
 // as long as it ran. These tests pin that the cache is replaced by a rename of
 // a finished tree instead, and that a removal that fails changes nothing.
+
+// nfsRemoveAll wraps remove the way a network filesystem behaves for a file
+// that is still open: every entry of the tree is removed except the hidden
+// .nfsXXXX ones, and the call then fails with EBUSY because those keep their
+// directories alive. It applies to any path, so a removal of the live cache in
+// place would empty it of everything but the stray, marker included.
+func nfsRemoveAll(remove func(string) error) func(string) error {
+	return func(path string) error {
+		var busy bool
+		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".nfs") {
+					busy = true
+				} else if rmErr := os.Remove(p); rmErr != nil {
+					busy = true
+				}
+			}
+			return nil
+		})
+		if busy {
+			return &os.PathError{Op: "unlinkat", Path: path, Err: syscall.EBUSY}
+		}
+		return remove(path)
+	}
+}
 
 // listSiblings returns the names in dst's parent directory other than dst.
 func listSiblings(t *testing.T, dst string) []string {
@@ -55,12 +82,7 @@ func TestMaterializeSyntheticRepoSurvivesUndeletableLeftover(t *testing.T) {
 	}
 
 	prev := removeAll
-	removeAll = func(path string) error {
-		if strings.HasPrefix(filepath.Base(path), syntheticAsidePrefix) {
-			return &os.PathError{Op: "unlinkat", Path: path, Err: syscall.EBUSY}
-		}
-		return prev(path)
-	}
+	removeAll = nfsRemoveAll(prev)
 	t.Cleanup(func() { removeAll = prev })
 
 	if err := MaterializeSyntheticRepo(dst, Repository, "deadbeef"); err != nil {
@@ -88,7 +110,9 @@ func TestMaterializeSyntheticRepoSurvivesUndeletableLeftover(t *testing.T) {
 
 // TestMaterializeSyntheticRepoKeepsOpenFilesOfReplacedTreeReadable pins what a
 // running script needs: the file it holds open is not deleted or truncated by
-// the replacement, so it keeps reading its own content.
+// the replacement, so it keeps reading its own content. On a local disk an
+// in-place removal keeps the inode alive too, so this guards the guarantee
+// rather than the NFS defect; the test above is the one that tells them apart.
 func TestMaterializeSyntheticRepoKeepsOpenFilesOfReplacedTreeReadable(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "cache")
 	if err := MaterializeSyntheticRepo(dst, Repository, "deadbeef"); err != nil {
@@ -154,5 +178,41 @@ func TestMaterializeSyntheticRepoRefusalLeavesExistingCache(t *testing.T) {
 	}
 	if left := listSiblings(t, dst); len(left) != 0 {
 		t.Fatalf("siblings = %v, want none", left)
+	}
+}
+
+// TestMaterializeSyntheticRepoErrorDoesNotNameStagingDirectories pins that the
+// failure to prepare a replacement reads the same on every attempt: the staging
+// directory is named after the process and a counter, and its name must not
+// reach the message.
+func TestMaterializeSyntheticRepoErrorDoesNotNameStagingDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only parent this case depends on")
+	}
+	parent := t.TempDir()
+	dst := filepath.Join(parent, "cache")
+	if err := os.Chmod(parent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	first := MaterializeSyntheticRepo(dst, Repository, "deadbeef")
+	second := MaterializeSyntheticRepo(dst, Repository, "deadbeef")
+	if first == nil || second == nil {
+		t.Fatalf("MaterializeSyntheticRepo in a read-only directory = %v, %v; want errors", first, second)
+	}
+	if first.Error() != second.Error() {
+		t.Fatalf("the error changes between attempts:\n %q\n %q", first, second)
+	}
+	for _, marker := range []string{syntheticStagePrefix, syntheticAsidePrefix} {
+		if strings.Contains(first.Error(), marker) {
+			t.Fatalf("the error names a temporary directory (%s): %q", marker, first)
+		}
+	}
+	if !strings.Contains(first.Error(), dst) {
+		t.Fatalf("the error does not name the cache %q: %q", dst, first)
+	}
+	if !errors.Is(first, fs.ErrPermission) {
+		t.Fatalf("the error lost its cause: %v", first)
 	}
 }
