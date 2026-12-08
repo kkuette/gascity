@@ -1,6 +1,11 @@
 package k8s
 
-import "strings"
+import (
+	"path"
+	"strings"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
 
 // hostContextKeys names the controller's own process context. The controller
 // inherits these from the host that runs it, so their values are host paths and
@@ -70,4 +75,33 @@ func claudeConfigDir(linuxUsername string) string {
 		return "/home/" + linuxUsername + "/.claude"
 	}
 	return "/home/gcagent/.claude"
+}
+
+// podClaudeConfigDir is the Claude configuration directory the pod pins and
+// seeds: the operator-declared CLAUDE_CONFIG_DIR when it sits on a volume the
+// pod mounts, so the conversation transcript outlives the pod, else the
+// pod-local claudeConfigDir.
+//
+// The declared value is taken from operatorEnv alone: the controller's own
+// CLAUDE_CONFIG_DIR is a host path and never reaches the pod. It must be
+// absolute and strictly below the mount_path of a writable volume_mounts entry;
+// anything else (unset, relative, outside every volume, on a read-only volume)
+// keeps the pod-local default. A dynamic LINUX_USERNAME keeps the default too:
+// its agent starts under su -, which clears the container environment, so the
+// pin would not reach Claude and the credentials and transcript would part ways.
+func podClaudeConfigDir(operatorEnv map[string]string, linuxUsername string, mounts []runtime.K8sVolumeMount) string {
+	if linuxUsername == "" {
+		if dir := strings.TrimSpace(operatorEnv["CLAUDE_CONFIG_DIR"]); path.IsAbs(dir) {
+			dir = path.Clean(dir)
+			for _, mount := range mounts {
+				if mount.ReadOnly {
+					continue
+				}
+				if root := path.Clean(mount.MountPath); dir != root && (root == "/" || strings.HasPrefix(dir, root+"/")) {
+					return dir
+				}
+			}
+		}
+	}
+	return claudeConfigDir(linuxUsername)
 }
