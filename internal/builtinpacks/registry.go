@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 	gascitypacks "github.com/gastownhall/gascity-packs"
@@ -352,7 +353,17 @@ func IsSource(source string) bool {
 // the current binary content. The cache is repo-shaped so relative
 // imports between bundled pack subpaths resolve like a real checkout. Callers
 // must hold any repo-cache write lock for dst and pass only a disposable cache
-// directory; existing contents are removed unconditionally before writing.
+// directory; whatever it holds is replaced.
+//
+// The tree is written to a sibling staging directory, marker last, and then
+// renamed into place, so dst is never observed half-written and is never
+// emptied in place. A previous dst is renamed aside rather than deleted: on a
+// network filesystem, deleting a file some process still has open (a script
+// running from the cache) renames it to a hidden .nfsXXXX entry in the same
+// directory and the directory then cannot be removed until that process
+// exits, which used to leave the cache without its marker for as long as the
+// script ran. Removing the renamed-aside tree is best effort; whatever
+// survives is swept by the next materialization.
 func MaterializeSyntheticRepo(dst, repository, commit string) error {
 	if strings.TrimSpace(commit) == "" {
 		return fmt.Errorf("commit is required")
@@ -362,15 +373,6 @@ func MaterializeSyntheticRepo(dst, repository, commit string) error {
 	}
 	if err := validateSyntheticDestination(dst); err != nil {
 		return err
-	}
-	if err := os.RemoveAll(dst); err != nil {
-		return fmt.Errorf("removing stale bundled pack cache %q: %w", dst, err)
-	}
-	for _, layout := range layoutsForRepository(repository) {
-		target := filepath.Join(dst, filepath.FromSlash(layout.Subpath))
-		if err := materializeFS(layout.Pack.FS, target); err != nil {
-			return fmt.Errorf("materializing bundled pack %q at %s: %w", layout.Pack.Name, layout.Subpath, err)
-		}
 	}
 	hash, err := SyntheticContentHash()
 	if err != nil {
@@ -386,7 +388,95 @@ func MaterializeSyntheticRepo(dst, repository, commit string) error {
 	if err != nil {
 		return fmt.Errorf("marshaling bundled pack cache marker: %w", err)
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, filepath.Join(dst, syntheticMarkerFile), data, 0o644); err != nil {
+
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return fmt.Errorf("creating bundled pack cache parent %q: %w", parent, err)
+	}
+	sweepSyntheticLeftovers(dst)
+
+	stage := syntheticSiblingPath(dst, syntheticStagePrefix)
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		return fmt.Errorf("creating bundled pack cache staging directory %q: %w", stage, err)
+	}
+	if err := writeSyntheticTree(stage, repository, data); err != nil {
+		_ = removeAll(stage)
+		return err
+	}
+
+	var aside string
+	if _, err := os.Lstat(dst); err == nil {
+		aside = syntheticSiblingPath(dst, syntheticAsidePrefix)
+		if err := os.Rename(dst, aside); err != nil {
+			_ = removeAll(stage)
+			return fmt.Errorf("moving stale bundled pack cache %q aside: %w", dst, err)
+		}
+	} else if !os.IsNotExist(err) {
+		_ = removeAll(stage)
+		return fmt.Errorf("checking bundled pack cache %q: %w", dst, err)
+	}
+	if err := os.Rename(stage, dst); err != nil {
+		if aside != "" {
+			_ = os.Rename(aside, dst)
+		}
+		_ = removeAll(stage)
+		return fmt.Errorf("installing bundled pack cache %q: %w", dst, err)
+	}
+	if aside != "" {
+		_ = removeAll(aside)
+	}
+	return nil
+}
+
+const (
+	syntheticStagePrefix = ".stage-"
+	syntheticAsidePrefix = ".aside-"
+)
+
+// removeAll is os.RemoveAll behind a seam so tests can make removal fail the
+// way a network filesystem does for a file that is still open.
+var removeAll = os.RemoveAll
+
+var syntheticSiblingNonce atomic.Uint64
+
+// syntheticSiblingPath names a sibling of dst in the same directory, so a
+// rename between the two never crosses a filesystem. The base name is part of
+// it, which is what lets sweepSyntheticLeftovers find only dst's own debris.
+func syntheticSiblingPath(dst, prefix string) string {
+	return filepath.Join(filepath.Dir(dst), fmt.Sprintf("%s%s-%d-%d", prefix, filepath.Base(dst), os.Getpid(), syntheticSiblingNonce.Add(1)))
+}
+
+// sweepSyntheticLeftovers removes the staging and renamed-aside siblings of dst
+// that earlier materializations left behind (a crash between the renames, or a
+// removal that failed because a process still had a file open). Callers hold
+// the repo-cache write lock, so none of them is in use by a writer. Failures
+// are ignored: a sibling that cannot be removed yet is retried next time.
+func sweepSyntheticLeftovers(dst string) {
+	entries, err := os.ReadDir(filepath.Dir(dst))
+	if err != nil {
+		return
+	}
+	base := filepath.Base(dst)
+	for _, entry := range entries {
+		name := entry.Name()
+		for _, prefix := range []string{syntheticStagePrefix, syntheticAsidePrefix} {
+			if strings.HasPrefix(name, prefix+base+"-") {
+				_ = removeAll(filepath.Join(filepath.Dir(dst), name))
+			}
+		}
+	}
+}
+
+// writeSyntheticTree writes repository's pack layouts under dir, then the
+// marker, so a tree without a marker is never mistaken for a finished one.
+func writeSyntheticTree(dir, repository string, marker []byte) error {
+	for _, layout := range layoutsForRepository(repository) {
+		target := filepath.Join(dir, filepath.FromSlash(layout.Subpath))
+		if err := materializeFS(layout.Pack.FS, target); err != nil {
+			return fmt.Errorf("materializing bundled pack %q at %s: %w", layout.Pack.Name, layout.Subpath, err)
+		}
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, filepath.Join(dir, syntheticMarkerFile), marker, 0o644); err != nil {
 		return fmt.Errorf("writing bundled pack cache marker: %w", err)
 	}
 	return nil
