@@ -245,6 +245,90 @@ func TestParseSchedulingEnvEmptyAndNullAffinitySemantics(t *testing.T) {
 	})
 }
 
+func TestParseOwnerReferenceEnvHappyPath(t *testing.T) {
+	clearSchedulingEnv(t)
+	t.Setenv("GC_K8S_OWNER_REFERENCE", `{"apiVersion":"example.test/v1","kind":"Widget","name":"w1","uid":"0b6f2c1e-1111-2222-3333-444455556666","controller":true,"blockOwnerDeletion":true}`)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("len(refs) = %d, want 1", len(refs))
+	}
+	ref := refs[0]
+	if ref.APIVersion != "example.test/v1" || ref.Kind != "Widget" || ref.Name != "w1" ||
+		string(ref.UID) != "0b6f2c1e-1111-2222-3333-444455556666" {
+		t.Fatalf("ref = %+v", ref)
+	}
+	if ref.Controller == nil || !*ref.Controller {
+		t.Fatalf("Controller = %v, want true", ref.Controller)
+	}
+	if ref.BlockOwnerDeletion == nil || !*ref.BlockOwnerDeletion {
+		t.Fatalf("BlockOwnerDeletion = %v, want true", ref.BlockOwnerDeletion)
+	}
+}
+
+func TestParseOwnerReferenceEnvOptionalFieldsDefaultUnset(t *testing.T) {
+	clearSchedulingEnv(t)
+	t.Setenv("GC_K8S_OWNER_REFERENCE", `{"apiVersion":"example.test/v1","kind":"Widget","name":"w1","uid":"u-1"}`)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("len(refs) = %d, want 1", len(refs))
+	}
+	if refs[0].Controller != nil || refs[0].BlockOwnerDeletion != nil {
+		t.Fatalf("optional fields = %v / %v, want both unset", refs[0].Controller, refs[0].BlockOwnerDeletion)
+	}
+}
+
+func TestParseOwnerReferenceEnvUnsetIsNil(t *testing.T) {
+	clearSchedulingEnv(t)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if refs != nil {
+		t.Fatalf("refs = %#v, want nil", refs)
+	}
+}
+
+func TestParseOwnerReferenceEnvRejectsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "malformed JSON", value: "{", want: "parsing GC_K8S_OWNER_REFERENCE"},
+		{name: "array instead of object", value: `[{"apiVersion":"v1","kind":"K","name":"n","uid":"u"}]`, want: "parsing GC_K8S_OWNER_REFERENCE"},
+		{name: "unknown field", value: `{"apiVersion":"v1","kind":"K","name":"n","uid":"u","extra":1}`, want: "unknown field"},
+		{name: "trailing data", value: `{"apiVersion":"v1","kind":"K","name":"n","uid":"u"} {}`, want: "unexpected data"},
+		{name: "null", value: "null", want: "apiVersion is required"},
+		{name: "empty object", value: "{}", want: "apiVersion is required"},
+		{name: "missing kind", value: `{"apiVersion":"v1","name":"n","uid":"u"}`, want: "kind is required"},
+		{name: "missing name", value: `{"apiVersion":"v1","kind":"K","uid":"u"}`, want: "name is required"},
+		{name: "missing uid", value: `{"apiVersion":"v1","kind":"K","name":"n"}`, want: "uid is required"},
+		{name: "blank uid", value: `{"apiVersion":"v1","kind":"K","name":"n","uid":"  "}`, want: "uid is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearSchedulingEnv(t)
+			t.Setenv("GC_K8S_OWNER_REFERENCE", tc.value)
+
+			refs, err := parseOwnerReferenceEnv()
+			if err == nil {
+				t.Fatalf("expected %q to fail, got %#v", tc.value, refs)
+			}
+			if !strings.Contains(err.Error(), "GC_K8S_OWNER_REFERENCE") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want to mention GC_K8S_OWNER_REFERENCE and %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func clearSchedulingEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
@@ -252,6 +336,7 @@ func clearSchedulingEnv(t *testing.T) {
 		"GC_K8S_TOLERATIONS",
 		"GC_K8S_AFFINITY",
 		"GC_K8S_PRIORITY_CLASS_NAME",
+		"GC_K8S_OWNER_REFERENCE",
 		"GC_K8S_RUN_AS_USER",
 		"GC_K8S_RUN_AS_GROUP",
 		"GC_K8S_FS_GROUP",
@@ -984,6 +1069,33 @@ func TestStartRequiresImage(t *testing.T) {
 	}
 	if want := "GC_K8S_IMAGE is required"; !contains(err.Error(), want) {
 		t.Errorf("error = %q, want containing %q", err, want)
+	}
+}
+
+func TestStartSetsOwnerReferenceOnCreatedPod(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	p.prebaked = true // no staging: the fake exec does not model the tar stream
+	p.ownerReferences = []metav1.OwnerReference{{
+		APIVersion: "example.test/v1", Kind: "Widget", Name: "w1", UID: "u-1",
+	}}
+	fake.setExecResult("gc-test-agent",
+		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
+
+	cfg := runtime.Config{
+		Command:      "claude --settings .gc/settings.json",
+		ProcessNames: []string{"claude"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": t.TempDir()},
+	}
+	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pod := fake.pods["gc-test-agent"]
+	if pod == nil {
+		t.Fatal("pod not created")
+	}
+	if len(pod.OwnerReferences) != 1 || pod.OwnerReferences[0].Name != "w1" || pod.OwnerReferences[0].UID != "u-1" {
+		t.Fatalf("created pod OwnerReferences = %+v, want the provider's reference", pod.OwnerReferences)
 	}
 }
 

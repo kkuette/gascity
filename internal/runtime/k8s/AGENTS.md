@@ -50,6 +50,43 @@ these invariants when touching the staging or readiness path:
 - `LINUX_USERNAME` is refused on a city volume: its `chown -R` of the pod work
   directory would change the ownership of the controller's city.
 
+## Session pod owner reference
+
+`GC_K8S_OWNER_REFERENCE` (a JSON object with `apiVersion`, `kind`, `name`,
+`uid`, and optional `controller` and `blockOwnerDeletion`) is parsed once by
+`parseOwnerReferenceEnv` when the provider is built and set by `buildPod` as
+`metadata.ownerReferences` on every session Pod. Kubernetes garbage collection
+then removes the Pods when the owner goes away, with no cleanup code in Gas City.
+
+- **The owner is a stable object, never the controller Pod.** Session Pods must
+  survive a controller restart.
+- **A wrong owner deletes the session Pods.** Gas City does not check the owner
+  against the cluster, and the API server only validates the shape of the
+  reference (non-empty `apiVersion`, `kind`, `name`, `uid`); it accepts a
+  reference to an owner that does not exist. The garbage collector judges
+  afterwards: an owner that is missing, has a different `uid` (mistyped, or a
+  city recreated under the same name), or is namespaced in another namespace than
+  the Pods counts as absent, and the Pods are deleted once all their owners are
+  absent. Sessions then vanish without a Gas City error and the controller
+  recreates them. The owner must be in the Pods' namespace or cluster-scoped.
+- **A bad value fails provider construction.** Unknown fields, trailing data and
+  an empty required field are errors that name the variable. There is no
+  `city.toml` form: a `uid` is not something an operator writes by hand.
+- **Pods are still found by labels, not by owner.** Adoption, `ListRunning` and
+  the informer ignore `ownerReferences`. A Pod created without a reference stays
+  managed and is not patched to gain one on adoption.
+- **Garbage collection does not cover finished Pods.** A `Succeeded` or `Failed`
+  Pod whose owner still exists is not collected by this mechanism.
+
+## Credentials in the pod definition
+
+A variable named in `[session.k8s] secret_env` reaches the container only as
+its `valueFrom.secretKeyRef` entry, never also as a literal `value`:
+`buildPodEnvWithSecretEnv` adds those names to `skip` before it copies the
+forwarded environment. Pod definitions are readable by anyone who can `get`
+pods, so keep credential values out of every serialized field of the pod, and
+test for the value in the whole marshaled pod, not only in `env`.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer

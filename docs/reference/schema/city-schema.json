@@ -2089,7 +2089,7 @@
             "$ref": "#/$defs/K8sSecretEnv"
           },
           "type": "array",
-          "description": "SecretEnv projects Kubernetes Secret keys into named container env vars.\nA non-empty list replaces the default GITHUB_TOKEN projection."
+          "description": "SecretEnv projects Kubernetes Secret keys into named container env vars.\nA non-empty list replaces the default GITHUB_TOKEN projection.\nA variable listed here reaches the pod only as a Secret reference\n(valueFrom.secretKeyRef): the controller's own value for the same name is\nnever also set as a literal, so the pod definition does not carry it."
         },
         "secret_mounts": {
           "items": {

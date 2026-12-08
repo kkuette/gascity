@@ -570,10 +570,12 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	)
 
 	// Build environment, remapping K8s-specific vars.
-	env, err := buildPodEnvWithSecretEnv(forwardedEnv(cfg.Env, cfg.OperatorEnv), podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
+	forwarded := forwardedEnv(cfg.Env, cfg.OperatorEnv)
+	env, err := buildPodEnvWithSecretEnv(forwarded, podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
 	if err != nil {
 		return nil, err
 	}
+	p.warnLiteralSecretEnv(forwarded)
 	// The pod's processes are a remote stage of the controller's city from
 	// the container's first instruction (S5-A): gc honors these from process
 	// start, so no gc command started from the pod's environment, the agent's
@@ -673,6 +675,10 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 				"gc-agent":   agentLabel,
 			},
 			Annotations: annotations,
+			// Point the owner at a stable object, not the controller pod, so
+			// session pods outlive a controller restart and are garbage
+			// collected when the owner is deleted. gc does not check it.
+			OwnerReferences: cloneOwnerReferences(p.ownerReferences),
 		},
 		Spec: corev1.PodSpec{
 			SecurityContext:    agentPodSecurityContext(p.podSecurity, linuxUsername == ""),
@@ -732,6 +738,17 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	}
 
 	return pod, nil
+}
+
+func cloneOwnerReferences(in []metav1.OwnerReference) []metav1.OwnerReference {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]metav1.OwnerReference, len(in))
+	for i := range in {
+		out[i] = *in[i].DeepCopy()
+	}
+	return out
 }
 
 func cloneTolerations(in []corev1.Toleration) []corev1.Toleration {
@@ -852,6 +869,14 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			skip[key] = true
 		}
 	}
+	// A variable the operator supplies through secret_env enters the pod only as
+	// its SecretKeyRef. The literal copy of the controller's value is dropped, so
+	// the Secret reference is the sole declaration and the pod definition never
+	// carries the value. The default GITHUB_TOKEN projection below is not an
+	// operator declaration and keeps the historical behavior.
+	for _, projection := range secretEnv {
+		skip[projection.Name] = true
+	}
 
 	ctrlCity := controllerCityPath(cfgEnv)
 	ctrlRuntimeDir := strings.TrimSpace(cfgEnv["GC_CITY_RUNTIME_DIR"])
@@ -919,6 +944,77 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	}
 
 	return env, nil
+}
+
+// secretEnvNameSuffixes are the endings that mark an environment variable name
+// as holding a credential: upstream API keys and tokens, forge and model
+// tokens, and passwords. The match is on the name only; gc never inspects a
+// value to decide.
+var secretEnvNameSuffixes = []string{
+	"_API_KEY", "_AUTH_TOKEN", "_TOKEN", "_SECRET", "_SECRET_ACCESS_KEY", "_PASSWORD",
+}
+
+// secretEnvNames are credential names the suffix rule does not cover, or that
+// sit in the GC_ and BEADS_ namespaces it skips: the Dolt passwords, and the
+// AWS credentials that internal/processenv forwards to sessions under names
+// that end in neither a secret suffix nor a token word.
+var secretEnvNames = map[string]struct{}{
+	"GC_DOLT_PASSWORD":           {},
+	"BEADS_DOLT_PASSWORD":        {},
+	"BEADS_DOLT_SERVER_PASSWORD": {},
+	"AWS_ACCESS_KEY_ID":          {},
+	"AWS_BEARER_TOKEN_BEDROCK":   {},
+}
+
+// isSecretEnvName reports whether gc knows name to carry a credential. GC_ and
+// BEADS_ names are controller plumbing (GC_INSTANCE_TOKEN is a per-session
+// identity, not a secret to reference), so only the listed Dolt passwords count
+// there.
+func isSecretEnvName(name string) bool {
+	if _, ok := secretEnvNames[name]; ok {
+		return true
+	}
+	if strings.HasPrefix(name, "GC_") || strings.HasPrefix(name, "BEADS_") {
+		return false
+	}
+	for _, suffix := range secretEnvNameSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnLiteralSecretEnv warns, once per variable name per provider, about every
+// forwarded variable that gc knows to carry a credential, has a value, and is
+// not covered by a secret_env reference: that value enters the pod definition
+// as a literal. The warning names the variable and never its value. The pod is
+// still built unchanged.
+func (p *Provider) warnLiteralSecretEnv(forwarded map[string]string) {
+	if p.stderr == nil {
+		return
+	}
+	referenced := make(map[string]struct{}, len(p.secretEnv))
+	for _, projection := range p.secretEnv {
+		referenced[projection.Name] = struct{}{}
+	}
+	names := make([]string, 0)
+	for name, value := range forwarded {
+		if value == "" || !isSecretEnvName(name) {
+			continue
+		}
+		if _, ok := referenced[name]; ok {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, seen := p.secretWarned.LoadOrStore(name, struct{}{}); seen {
+			continue
+		}
+		fmt.Fprintf(p.stderr, "gc: warning: k8s pod env %s carries a credential as a literal value in the pod definition; declare it under [session.k8s] secret_env to pass it by Secret reference\n", name) //nolint:errcheck
+	}
 }
 
 var secretProjectionEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

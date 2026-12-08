@@ -1,13 +1,16 @@
 package k8s
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -189,6 +192,137 @@ func TestBuildPodAllowsDoltCredentialProjection(t *testing.T) {
 	}
 }
 
+const fakeSecretValue = "fake-secret-value-0001"
+
+func envEntries(env []corev1.EnvVar, name string) []corev1.EnvVar {
+	var out []corev1.EnvVar
+	for _, item := range env {
+		if item.Name == name {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// A variable supplied through secret_env enters the pod only as its
+// SecretKeyRef: the controller's value must appear nowhere in the serialized
+// pod definition.
+func TestBuildPodSecretEnvCarriesNoLiteralValue(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	p.secretEnv = []runtime.K8sSecretEnv{{Name: "MODELX_API_KEY", Secret: "model-token", Key: "MODELX_API_KEY"}}
+	cfg := runtime.Config{
+		Command: "/bin/bash",
+		Env: map[string]string{
+			"MODELX_API_KEY": fakeSecretValue,
+			"PLAIN_SETTING":  "plain-value",
+		},
+	}
+	pod, err := buildPod("test-session", cfg, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatalf("marshal pod: %v", err)
+	}
+	if bytes.Contains(raw, []byte(fakeSecretValue)) {
+		t.Fatal("serialized pod definition carries the secret value")
+	}
+	env := pod.Spec.Containers[0].Env
+	if !hasSecretEnvRef(env, "MODELX_API_KEY", "model-token", "MODELX_API_KEY") {
+		t.Fatalf("MODELX_API_KEY SecretKeyRef missing: %v", env)
+	}
+	if got := envEntries(env, "MODELX_API_KEY"); len(got) != 1 {
+		t.Fatalf("MODELX_API_KEY entries = %d, want exactly the reference", len(got))
+	}
+	if got := envEntries(env, "PLAIN_SETTING"); len(got) != 1 || got[0].Value != "plain-value" {
+		t.Fatalf("non-secret variable changed: %v", got)
+	}
+}
+
+func TestBuildPodSecretEnvDoltPasswordCarriesNoLiteralValue(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	p.secretEnv = []runtime.K8sSecretEnv{{Name: "GC_DOLT_PASSWORD", Secret: "dolt", Key: "password"}}
+	cfg := runtime.Config{Env: map[string]string{"GC_DOLT_PASSWORD": fakeSecretValue, "BEADS_DOLT_PASSWORD": "other-fake-value"}}
+	pod, err := buildPod("test-session", cfg, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatalf("marshal pod: %v", err)
+	}
+	if bytes.Contains(raw, []byte(fakeSecretValue)) {
+		t.Fatal("serialized pod definition carries the referenced Dolt password")
+	}
+	if !hasSecretEnvRef(pod.Spec.Containers[0].Env, "GC_DOLT_PASSWORD", "dolt", "password") {
+		t.Fatal("GC_DOLT_PASSWORD SecretKeyRef missing")
+	}
+	// Not declared: keeps its value (and is warned about).
+	if got := envEntries(pod.Spec.Containers[0].Env, "BEADS_DOLT_PASSWORD"); len(got) != 1 || got[0].Value != "other-fake-value" {
+		t.Fatalf("undeclared BEADS_DOLT_PASSWORD changed: %v", got)
+	}
+}
+
+// Without a reference the behavior is unchanged (the value is carried), and the
+// provider warns once per variable name, naming the variable and never the value.
+func TestBuildPodWarnsOnceForLiteralSecretWithoutReference(t *testing.T) {
+	var warnings bytes.Buffer
+	p := newProviderWithOps(newFakeK8sOps())
+	p.stderr = &warnings
+	cfg := runtime.Config{Env: map[string]string{
+		"MODELX_API_KEY": fakeSecretValue,
+		"PLAIN_SETTING":  "plain-value",
+		"EMPTY_TOKEN":    "",
+	}}
+	for i := 0; i < 2; i++ {
+		pod, err := buildPod("test-session", cfg, p)
+		if err != nil {
+			t.Fatalf("buildPod: %v", err)
+		}
+		got := envEntries(pod.Spec.Containers[0].Env, "MODELX_API_KEY")
+		if len(got) != 1 || got[0].Value != fakeSecretValue {
+			t.Fatalf("unreferenced variable must keep its value: %v", got)
+		}
+	}
+	out := warnings.String()
+	if n := strings.Count(out, "MODELX_API_KEY"); n != 1 {
+		t.Fatalf("warnings naming MODELX_API_KEY = %d, want 1:\n%s", n, out)
+	}
+	if strings.Contains(out, fakeSecretValue) {
+		t.Fatalf("warning leaks the value:\n%s", out)
+	}
+	if strings.Contains(out, "PLAIN_SETTING") || strings.Contains(out, "EMPTY_TOKEN") {
+		t.Fatalf("warning names a non-secret or empty variable:\n%s", out)
+	}
+}
+
+func TestBuildPodNoWarningWhenSecretReferenced(t *testing.T) {
+	var warnings bytes.Buffer
+	p := newProviderWithOps(newFakeK8sOps())
+	p.stderr = &warnings
+	p.secretEnv = []runtime.K8sSecretEnv{{Name: "MODELX_API_KEY", Secret: "model-token", Key: "MODELX_API_KEY"}}
+	if _, err := buildPod("test-session", runtime.Config{Env: map[string]string{"MODELX_API_KEY": fakeSecretValue}}, p); err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	if warnings.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", warnings.String())
+	}
+}
+
+func TestIsSecretEnvName(t *testing.T) {
+	for _, name := range []string{"MODELX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_BEARER_TOKEN_BEDROCK", "AWS_SESSION_TOKEN", "GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD", "DB_PASSWORD"} {
+		if !isSecretEnvName(name) {
+			t.Errorf("isSecretEnvName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"PLAIN_SETTING", "OPENAI_BASE_URL", "AWS_REGION", "AWS_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "GC_INSTANCE_TOKEN", "GC_CONTROLLER_TOKEN", "BEADS_DOLT_SERVER_USER", "GC_DOLT_USER"} {
+		if isSecretEnvName(name) {
+			t.Errorf("isSecretEnvName(%q) = true, want false", name)
+		}
+	}
+}
+
 func hasSecretEnvRef(env []corev1.EnvVar, name, secret, key string) bool {
 	for _, item := range env {
 		if item.Name == name && item.Value == "" && item.ValueFrom != nil && item.ValueFrom.SecretKeyRef != nil {
@@ -211,6 +345,53 @@ func hasSecretVolume(pod *corev1.Pod, secret, mountPath string) bool {
 		}
 	}
 	return false
+}
+
+func TestBuildPod_OwnerReference(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	yes := true
+	p.ownerReferences = []metav1.OwnerReference{{
+		APIVersion:         "example.test/v1",
+		Kind:               "Widget",
+		Name:               "w1",
+		UID:                "u-1",
+		BlockOwnerDeletion: &yes,
+	}}
+	pod, err := buildPod("test-session", runtime.Config{Command: "/bin/bash"}, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	if len(pod.OwnerReferences) != 1 {
+		t.Fatalf("len(OwnerReferences) = %d, want 1", len(pod.OwnerReferences))
+	}
+	got := pod.OwnerReferences[0]
+	if got.APIVersion != "example.test/v1" || got.Kind != "Widget" || got.Name != "w1" || got.UID != "u-1" {
+		t.Errorf("OwnerReferences[0] = %+v", got)
+	}
+	if got.BlockOwnerDeletion == nil || !*got.BlockOwnerDeletion {
+		t.Errorf("BlockOwnerDeletion = %v, want true", got.BlockOwnerDeletion)
+	}
+	if got.Controller != nil {
+		t.Errorf("Controller = %v, want unset", got.Controller)
+	}
+
+	// The pod owns a copy: mutating it must not leak into the provider.
+	*got.BlockOwnerDeletion = false
+	pod.OwnerReferences[0].Name = "changed"
+	if p.ownerReferences[0].Name != "w1" || !*p.ownerReferences[0].BlockOwnerDeletion {
+		t.Errorf("provider owner reference was mutated through the pod: %+v", p.ownerReferences[0])
+	}
+}
+
+func TestBuildPod_NoOwnerReference_NoBehaviorChange(t *testing.T) {
+	p := newProviderWithOps(newFakeK8sOps())
+	pod, err := buildPod("test-session", runtime.Config{Command: "/bin/bash"}, p)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	if pod.OwnerReferences != nil {
+		t.Errorf("OwnerReferences = %#v, want nil when not set", pod.OwnerReferences)
+	}
 }
 
 func TestBuildPod_NoSchedulingFields_NoBehaviorChange(t *testing.T) {
