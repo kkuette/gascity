@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/api/genclient"
 )
 
 // contractSupervisorFamily covers supervisor-scope reads and the city-level
@@ -31,6 +33,21 @@ func contractSupervisorFamily(t *testing.T, h *contractHarness) {
 	expectStatus(t, "GET city status", status, err, http.StatusOK)
 	cityHealth, err := c.GetV0CityByCityNameHealthWithResponse(ctx, contractCityName)
 	expectStatus(t, "GET city health", cityHealth, err, http.StatusOK)
+	// The store-health probe answers 200 while no bead store is cut off from
+	// its database; the 503 store_degraded refusal needs a cache cut off from
+	// the database and is owned by internal/api handler_status_test.go.
+	storeHealth, err := c.GetV0CityByCityNameHealthStoreWithResponse(ctx, contractCityName)
+	expectStatus(t, "GET city store health", storeHealth, err, http.StatusOK)
+	storeBody := mustJSON(t, "city store health", storeHealth.JSON200, storeHealth)
+	if storeBody.City == nil || *storeBody.City != contractCityName {
+		t.Fatalf("city store health = %s, want city %q", contractBody(storeHealth), contractCityName)
+	}
+	if storeBody.Status != genclient.Ok && storeBody.Status != genclient.Priming {
+		t.Fatalf("city store health status = %q, want ok or priming; body: %s", storeBody.Status, contractBody(storeHealth))
+	}
+	if storeBody.Stores == nil || len(*storeBody.Stores) == 0 {
+		t.Fatalf("city store health lists no store; body: %s", contractBody(storeHealth))
+	}
 	cityReady, err := c.GetV0CityByCityNameReadinessWithResponse(ctx, contractCityName, nil)
 	expectStatus(t, "GET city readiness", cityReady, err, http.StatusOK)
 	cityProvReady, err := c.GetV0CityByCityNameProviderReadinessWithResponse(ctx, contractCityName, nil)
