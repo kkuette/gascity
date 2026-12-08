@@ -34,6 +34,7 @@ go_test(
         "filemode_windows_test.go",
         "registry_content_memo_test.go",
         "registry_scoped_test.go",
+        "registry_swap_test.go",
         "registry_test.go",
         "registry_validate_tree_test.go",
         "testenv_import_test.go",

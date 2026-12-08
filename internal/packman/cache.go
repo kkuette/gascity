@@ -137,20 +137,16 @@ func ensureBundledRepoInCacheLocked(source, commit, cachePath string) (string, e
 	recoveryCause := validationErr
 	gitInfo, gitErr := os.Stat(filepath.Join(cachePath, ".git"))
 	if gitErr == nil && !gitutil.MissingCheckoutMarker(gitInfo, gitErr) {
+		// An unusable checkout is replaced by the materialization below,
+		// which moves it aside instead of deleting it in place.
 		if err := checkoutExistingCache(cachePath, commit); err == nil {
 			if err := validateCachedPackRoot(source, cachePath); err != nil {
 				recoveryCause = err
-				if removeErr := os.RemoveAll(cachePath); removeErr != nil {
-					return "", fmt.Errorf("removing invalid bundled repo cache %q after %w: %w", cachePath, err, removeErr)
-				}
 			} else {
 				return cachePath, nil
 			}
 		} else {
 			recoveryCause = err
-			if removeErr := os.RemoveAll(cachePath); removeErr != nil {
-				return "", fmt.Errorf("removing stale bundled repo cache %q after %w: %w", cachePath, err, removeErr)
-			}
 		}
 	} else if gitErr != nil && !gitutil.MissingCheckoutMarker(gitInfo, gitErr) {
 		return "", fmt.Errorf("checking bundled repo cache %q: %w", cachePath, gitErr)
