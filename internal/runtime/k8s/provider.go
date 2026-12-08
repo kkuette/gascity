@@ -107,6 +107,7 @@ type schedulingFields struct {
 //   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
 //   - GC_K8S_FS_GROUP_CHANGE_POLICY — optional fsGroupChangePolicy ("Always" or "OnRootMismatch"), used with an fsGroup
 //   - GC_K8S_OWNER_REFERENCE — optional JSON owner reference set on every session pod
+//   - GC_K8S_CLIENT_QPS, GC_K8S_CLIENT_BURST — API client rate limit (default: 50, 100)
 //
 // The in-cluster Dolt service alias defaults to the provider defaults
 // (dolt.gc.svc.cluster.local:3307). Pods receive projected GC_DOLT_* env;
@@ -142,6 +143,9 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 	restConfig, err := buildRESTConfig(k8sContext)
 	if err != nil {
 		return nil, fmt.Errorf("building K8s config: %w", err)
+	}
+	if err := applyClientRateLimit(restConfig); err != nil {
+		return nil, err
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
@@ -1933,6 +1937,24 @@ func buildRESTConfig(k8sContext string) (*rest.Config, error) {
 		overrides.CurrentContext = k8sContext
 	}
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
+}
+
+// applyClientRateLimit replaces client-go's default rate limit (5 QPS, burst
+// 10). Every session check lists pods by label, so a city with a dozen
+// sessions and a polled API outruns the default: requests queue behind the
+// limiter for minutes and the controller stops spawning and nudging sessions.
+// GC_K8S_CLIENT_QPS and GC_K8S_CLIENT_BURST override the defaults (50, 100).
+func applyClientRateLimit(cfg *rest.Config) error {
+	qps, err := strconv.ParseFloat(envOrDefault("GC_K8S_CLIENT_QPS", "50"), 32)
+	if err != nil || qps <= 0 {
+		return fmt.Errorf("parsing GC_K8S_CLIENT_QPS %q: want a positive number", os.Getenv("GC_K8S_CLIENT_QPS"))
+	}
+	burst, err := strconv.Atoi(envOrDefault("GC_K8S_CLIENT_BURST", "100"))
+	if err != nil || burst <= 0 {
+		return fmt.Errorf("parsing GC_K8S_CLIENT_BURST %q: want a positive integer", os.Getenv("GC_K8S_CLIENT_BURST"))
+	}
+	cfg.QPS, cfg.Burst = float32(qps), burst
+	return nil
 }
 
 func managedServiceAlias() (string, string, error) {
