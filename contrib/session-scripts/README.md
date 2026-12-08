@@ -215,6 +215,37 @@ mounts the city there either. When the volume is a PVC owned by another user,
 `fs_group` (or a cluster-assigned `fsGroup`) lets kubelet make it writable by
 the agent.
 
+A volume can also keep a Claude conversation across the replacement of its
+Pod. By default the Pod pins `CLAUDE_CONFIG_DIR` to `/home/gcagent/.claude`,
+on the Pod's own disk, where the transcript is lost with the Pod. When the
+environment declared for an agent (`[workspace].env`, `[providers.*].env` or
+`[[agent]].env`, never the controller's inherited process environment) sets
+`CLAUDE_CONFIG_DIR` to an absolute path strictly below the `mount_path` of a
+writable volume, the Pod receives that path as is: it pins the variable to it,
+creates the directory, and copies the credentials and the work-directory trust
+record there. A resumed session then finds its transcript on the volume. An
+unset, relative or `~` value, a path outside every volume (or on a `read_only`
+one), or a value that only the controller inherited keeps the default, and so
+does a pod that uses `LINUX_USERNAME`, whose `su -` login clears the variable.
+
+```toml
+[session.k8s]
+volume_mounts = [
+  { claim = "city-data", mount_path = "/workspace", sub_path = "cities/my-city" },
+]
+
+[[agent]]
+name = "worker"
+[agent.env]
+CLAUDE_CONFIG_DIR = "/workspace/.claude-state/worker"
+```
+
+The supervisor's stale-resume probe reads `<dir>/projects` of the same value,
+so it must see that path as well: on a volume mounted at `/workspace` it does
+when the city sits at `/workspace` for the supervisor too. A supervisor that
+cannot see the path reads the transcript as absent and starts the session
+fresh, resetting the committed conversation.
+
 Agent pods now set `runAsNonRoot`, and Kubernetes cannot verify a named image
 user against it. An agent image with a named `USER`, such as an older
 `USER gcagent` image or one that inherits it from `Dockerfile.base`, fails with
