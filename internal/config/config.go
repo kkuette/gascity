@@ -2204,6 +2204,9 @@ type K8sConfig struct {
 	Prebaked bool `toml:"prebaked,omitempty"`
 	// SecretEnv projects Kubernetes Secret keys into named container env vars.
 	// A non-empty list replaces the default GITHUB_TOKEN projection.
+	// A variable listed here reaches the pod only as a Secret reference
+	// (valueFrom.secretKeyRef): the controller's own value for the same name is
+	// never also set as a literal, so the pod definition does not carry it.
 	SecretEnv []K8sSecretEnv `toml:"secret_env,omitempty"`
 	// SecretMounts mounts Kubernetes Secrets read-only into the agent container.
 	// A non-empty list replaces the default claude-credentials mount.

@@ -1645,6 +1645,7 @@ type Config struct {
 }
 
 // K8sSecretEnv projects a Kubernetes Secret key into a pod environment variable.
+// The pod carries the variable only as that reference, never also as a literal value.
 type K8sSecretEnv struct {
 	Name   string
 	Secret string

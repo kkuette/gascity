@@ -78,6 +78,15 @@ then removes the Pods when the owner goes away, with no cleanup code in Gas City
 - **Garbage collection does not cover finished Pods.** A `Succeeded` or `Failed`
   Pod whose owner still exists is not collected by this mechanism.
 
+## Credentials in the pod definition
+
+A variable named in `[session.k8s] secret_env` reaches the container only as
+its `valueFrom.secretKeyRef` entry, never also as a literal `value`:
+`buildPodEnvWithSecretEnv` adds those names to `skip` before it copies the
+forwarded environment. Pod definitions are readable by anyone who can `get`
+pods, so keep credential values out of every serialized field of the pod, and
+test for the value in the whole marshaled pod, not only in `env`.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer
