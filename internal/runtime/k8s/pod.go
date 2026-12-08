@@ -247,14 +247,14 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 	return len(args) > 0 && filepath.Base(args[0]) == "claude"
 }
 
-// podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR
-// from the mounted credentials, so the copy and the pin agree for any HOME. For
-// a dynamic user the copy runs as root, so when the launcher pre-trusts the work
-// directory it also hands the directory to that user, who must be able to write
-// Claude's state file there.
-func podCredCopy(cfg runtime.Config) string {
+// podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR,
+// configDir, from the mounted credentials, so the copy and the pin agree for any
+// HOME. For a dynamic user the copy runs as root, so when the launcher
+// pre-trusts the work directory it also hands the directory to that user, who
+// must be able to write Claude's state file there.
+func podCredCopy(cfg runtime.Config, configDir string) string {
 	user := cfg.Env["LINUX_USERNAME"]
-	claudeDir := shellquote.Quote(claudeConfigDir(user))
+	claudeDir := shellquote.Quote(configDir)
 	script := fmt.Sprintf(`mkdir -p %s && cp -rL /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, claudeDir)
 	if user != "" && podPreTrustsClaude(cfg) {
 		script += fmt.Sprintf(`chown -R %s %s; `, shellquote.Quote(user), claudeDir)
@@ -520,7 +520,8 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			linuxUsername,
 		)
 	}
-	credCopy := podCredCopy(cfg)
+	configDir := podClaudeConfigDir(cfg.OperatorEnv, linuxUsername, p.volumeMounts)
+	credCopy := podCredCopy(cfg, configDir)
 	wsWait := ""
 	storeReadyMarker := ""
 	if !p.cityInPlace() {
@@ -571,7 +572,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 
 	// Build environment, remapping K8s-specific vars.
 	forwarded := forwardedEnv(cfg.Env, cfg.OperatorEnv)
-	env, err := buildPodEnvWithSecretEnv(forwarded, podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
+	env, err := buildPodEnvWithSecretEnv(forwarded, podWorkDir, configDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -843,10 +844,12 @@ func cloneInt64Ptr(value *int64) *int64 {
 // Removes controller-only vars, strips deprecated K8s compatibility inputs,
 // and remaps pod-visible ones.
 func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string) ([]corev1.EnvVar, error) {
-	return buildPodEnvWithSecretEnv(cfgEnv, podWorkDir, managedServiceHost, managedServicePort, nil)
+	return buildPodEnvWithSecretEnv(cfgEnv, podWorkDir, claudeConfigDir(cfgEnv["LINUX_USERNAME"]), managedServiceHost, managedServicePort, nil)
 }
 
-func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
+// buildPodEnvWithSecretEnv is buildPodEnv with the pod's CLAUDE_CONFIG_DIR pin,
+// configDir, chosen by the caller (podClaudeConfigDir).
+func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, configDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
 	// Start with cfg.Env, removing controller-only vars.
 	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass through.
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
@@ -926,10 +929,10 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// Add tmux session env so agent's tmux provider uses the same session.
 	env = append(env, corev1.EnvVar{Name: "GC_TMUX_SESSION", Value: tmuxSession})
 
-	// CLAUDE_CONFIG_DIR: use dynamic username home if LINUX_USERNAME is set,
-	// otherwise fall back to the baked-in gcagent user.
+	// CLAUDE_CONFIG_DIR: the caller's choice, the pod-local directory unless the
+	// operator declared one on a mounted volume (podClaudeConfigDir).
 	// This is the pod's only declaration: the cfgEnv value is skipped above.
-	env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: claudeConfigDir(cfgEnv["LINUX_USERNAME"])})
+	env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: configDir})
 
 	if len(secretEnv) == 0 {
 		secretEnv = []runtime.K8sSecretEnv{{Name: "GITHUB_TOKEN", Secret: "git-credentials", Key: "token"}}
