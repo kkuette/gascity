@@ -77,6 +77,7 @@ go_library(
 go_test(
     name = "packman_test",
     srcs = [
+        "bundled_concurrent_test.go",
         "bundled_test.go",
         "cache_compat_test.go",
         "cache_test.go",
