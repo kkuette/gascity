@@ -9633,6 +9633,27 @@ func TestLaunchTranscriptRoots(t *testing.T) {
 	}
 }
 
+// TestLaunchTranscriptRootsOperatorPinFollowsPodVolume holds the resume probe
+// to the directory a k8s pod writes its transcript under when the operator
+// declares CLAUDE_CONFIG_DIR on a mounted volume: the probe searches
+// <dir>/projects of the cleaned value, which is the value the pod pins
+// (internal/runtime/k8s TestPodClaudeConfigDir, same literals). The declared
+// value is the operator's, so gc's own environment never moves the root.
+func TestLaunchTranscriptRootsOperatorPinFollowsPodVolume(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "/ambient/a")
+	observed := &config.City{}
+	observed.Daemon.ObservePaths = []string{"/observed"}
+	for _, c := range []struct{ declared, want string }{
+		{"/workspace/.claude-state/worker", "/workspace/.claude-state/worker/projects"},
+		{" /state//worker/./x/../.claude/ ", "/state/worker/.claude/projects"},
+	} {
+		got := launchTranscriptRoots(observed, TemplateParams{OperatorEnv: map[string]string{"CLAUDE_CONFIG_DIR": c.declared}})
+		if want := []string{c.want}; !reflect.DeepEqual(got, want) {
+			t.Errorf("declared %q: probe roots %v, want %v", c.declared, got, want)
+		}
+	}
+}
+
 // conversationResets counts evs' session.conversation_reset events for id,
 // each checked for the agent as Subject and template and the stale-key reason
 // in its payload.
