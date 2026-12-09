@@ -1,6 +1,9 @@
 package k8s
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,8 +79,15 @@ func claudeConfigDirPod(t *testing.T, inherited string, operator map[string]stri
 	return pod
 }
 
-func credentialCopyTarget(dir string) string {
-	return "mkdir -p '" + dir + "' && cp -rL /tmp/claude-secret/. '" + dir + "'/"
+// credentialCopyTarget is the entrypoint's credential copy into dir: a
+// directory the operator declared keeps every file already in it (cp -n), the
+// pod-local default is rewritten from the Secret at every start.
+func credentialCopyTarget(dir string, declared bool) string {
+	flags := "-rL"
+	if declared {
+		flags = "-rLn"
+	}
+	return "mkdir -p '" + dir + "' && cp " + flags + " /tmp/claude-secret/. '" + dir + "'/"
 }
 
 func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
@@ -98,11 +108,14 @@ func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
 		t.Errorf("pod declares CLAUDE_CONFIG_DIR %d times, want once", n)
 	}
 	entrypoint := agent.Args[0]
-	if !strings.Contains(entrypoint, credentialCopyTarget(dir)) {
+	if !strings.Contains(entrypoint, credentialCopyTarget(dir, true)) {
 		t.Errorf("entrypoint does not seed the credentials into %s:\n%s", dir, entrypoint)
 	}
 	if strings.Contains(entrypoint, podLocalClaudeDir) {
 		t.Errorf("entrypoint still names the pod-local %s", podLocalClaudeDir)
+	}
+	if strings.Contains(entrypoint, "cp -rL /tmp/claude-secret") {
+		t.Errorf("entrypoint still copies the Secret over the declared %s:\n%s", dir, entrypoint)
 	}
 }
 
@@ -124,7 +137,7 @@ func TestBuildPodKeepsThePodLocalClaudeConfigDir(t *testing.T) {
 			if got := effectivePodEnv4a(agent.Env)["CLAUDE_CONFIG_DIR"]; got != podLocalClaudeDir {
 				t.Errorf("CLAUDE_CONFIG_DIR = %q, want %q", got, podLocalClaudeDir)
 			}
-			if !strings.Contains(agent.Args[0], credentialCopyTarget(podLocalClaudeDir)) {
+			if !strings.Contains(agent.Args[0], credentialCopyTarget(podLocalClaudeDir, false)) {
 				t.Errorf("entrypoint does not seed %s:\n%s", podLocalClaudeDir, agent.Args[0])
 			}
 		})
@@ -141,5 +154,116 @@ func TestPodWritesTheDirectoryTheResumeProbeReads(t *testing.T) {
 	pod := claudeConfigDirPod(t, "", map[string]string{"CLAUDE_CONFIG_DIR": dir})
 	if got := effectivePodEnv4a(pod.Spec.Containers[0].Env)["CLAUDE_CONFIG_DIR"]; got+"/projects" != dir+"/projects" {
 		t.Errorf("pod writes %q, the probe reads %q", got+"/projects", dir+"/projects")
+	}
+}
+
+// runCredCopy runs podCredCopy's script in a real shell. The Secret mount and
+// the Claude directory are remapped to a scratch tree; dir is the directory the
+// pod would pin. It returns the Secret and the directory on disk.
+func runCredCopy(t *testing.T, cfg runtime.Config, dir string, seed func(secret, claude string)) (secret, claude string) {
+	t.Helper()
+	base := t.TempDir()
+	secret = filepath.Join(base, "secret")
+	claude = filepath.Join(base, "claude")
+	home := filepath.Join(base, "home")
+	for _, d := range []string{secret, home} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		".credentials.json": `{"token":"from-secret"}`,
+		"settings.json":     `{"from":"secret"}`,
+		".claude.json":      `{"from":"secret"}`,
+		"CLAUDE.md":         "from the secret\n",
+	} {
+		if err := os.WriteFile(filepath.Join(secret, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(secret, claude)
+	script := strings.NewReplacer("/tmp/claude-secret", secret, dir, claude).Replace(podCredCopy(cfg, dir))
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + filepath.Join(home, ".gitconfig")}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("credential copy failed: %v\n%s", err, out)
+	}
+	return secret, claude
+}
+
+func readFileString(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A declared directory keeps what the agent put there: the copy adds the files
+// the directory lacks and rewrites none of those it has.
+func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
+	const dir = "/workspace/.claude-state/worker"
+	cfg := runtime.Config{Command: "/bin/bash"}
+	_, claude := runCredCopy(t, cfg, dir, func(_, claude string) {
+		if err := os.MkdirAll(claude, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string]string{
+			"CLAUDE.md":     "my instructions\n",
+			"settings.json": `{"mine":true}`,
+			".claude.json":  `{"mine":true}`,
+		} {
+			if err := os.WriteFile(filepath.Join(claude, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	for name, want := range map[string]string{
+		"CLAUDE.md":     "my instructions\n",
+		"settings.json": `{"mine":true}`,
+		".claude.json":  `{"mine":true}`,
+	} {
+		if got := readFileString(t, filepath.Join(claude, name)); got != want {
+			t.Errorf("%s = %q, want the kept %q", name, got, want)
+		}
+	}
+	if got := readFileString(t, filepath.Join(claude, ".credentials.json")); got != `{"token":"from-secret"}` {
+		t.Errorf("missing .credentials.json was not seeded: %q", got)
+	}
+}
+
+// The first start on an empty declared directory seeds all of the Secret.
+func TestCredCopySeedsAnEmptyDeclaredClaudeConfigDir(t *testing.T) {
+	secret, claude := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, "/workspace/.claude-state/worker", func(_, _ string) {})
+	for _, name := range []string{".credentials.json", "settings.json", ".claude.json", "CLAUDE.md"} {
+		if got, want := readFileString(t, filepath.Join(claude, name)), readFileString(t, filepath.Join(secret, name)); got != want {
+			t.Errorf("%s = %q, want the Secret's %q", name, got, want)
+		}
+	}
+}
+
+// The pod-local default is ephemeral and is refreshed from the Secret at every
+// start, as before.
+func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
+	_, claude := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, podLocalClaudeDir, func(_, claude string) {
+		if err := os.MkdirAll(claude, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claude, ".credentials.json"), []byte(`{"token":"stale"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got := readFileString(t, filepath.Join(claude, ".credentials.json")); got != `{"token":"from-secret"}` {
+		t.Errorf(".credentials.json = %q, want the Secret's", got)
+	}
+}
+
+// A dynamic user's directory is the pod-local one for that user, so it is
+// rewritten too.
+func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
+	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
+	if got := podCredCopy(cfg, claudeConfigDir("dev")); !strings.Contains(got, "cp -rL /tmp/claude-secret/.") {
+		t.Errorf("dynamic user's default directory is not rewritten: %s", got)
 	}
 }

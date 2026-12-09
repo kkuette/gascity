@@ -252,10 +252,22 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 // HOME. For a dynamic user the copy runs as root, so when the launcher
 // pre-trusts the work directory it also hands the directory to that user, who
 // must be able to write Claude's state file there.
+//
+// The pod-local default directory dies with the pod, so every start rewrites it
+// from the Secret. A directory the operator declared on a volume
+// (podClaudeConfigDir) outlives the pod and holds the agent's own CLAUDE.md,
+// settings and state: the copy there passes -n, so it adds only what the
+// directory lacks and a credential renewed in the Secret does not replace the
+// file already on the volume. -n is in coreutils and busybox cp; it needs no
+// extra shell logic and the step's exit status is ignored either way.
 func podCredCopy(cfg runtime.Config, configDir string) string {
 	user := cfg.Env["LINUX_USERNAME"]
 	claudeDir := shellquote.Quote(configDir)
-	script := fmt.Sprintf(`mkdir -p %s && cp -rL /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, claudeDir)
+	copyFlags := "-rL"
+	if configDir != claudeConfigDir(user) {
+		copyFlags = "-rLn"
+	}
+	script := fmt.Sprintf(`mkdir -p %s && cp %s /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, copyFlags, claudeDir)
 	if user != "" && podPreTrustsClaude(cfg) {
 		script += fmt.Sprintf(`chown -R %s %s; `, shellquote.Quote(user), claudeDir)
 	}
