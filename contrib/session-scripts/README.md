@@ -223,10 +223,18 @@ environment declared for an agent (`[workspace].env`, `[providers.*].env` or
 `CLAUDE_CONFIG_DIR` to an absolute path strictly below the `mount_path` of a
 writable volume, the Pod receives that path as is: it pins the variable to it,
 creates the directory, and copies the credentials and the work-directory trust
-record there. A resumed session then finds its transcript on the volume. An
-unset, relative or `~` value, a path outside every volume (or on a `read_only`
-one), or a value that only the controller inherited keeps the default, and so
-does a pod that uses `LINUX_USERNAME`, whose `su -` login clears the variable.
+record there. A resumed session then finds its transcript on the volume. The
+copy never overwrites a file the directory already holds (`cp -n`): the agent's
+own `CLAUDE.md`, `settings.json` and `.claude.json` survive every Pod start, and
+only a missing file is seeded, so a first start on an empty directory gets the
+whole Secret. The cost is that a credential renewed in the `claude-credentials`
+Secret does not replace the file already on the volume: delete that file there
+(for example `.credentials.json`) to have the next start seed the new one. The
+default pod-local directory is rewritten from the Secret at every start, as
+before. An unset, relative or `~` value, a path outside every volume (or on a
+`read_only` one), or a value that only the controller inherited keeps the
+default, and so does a pod that uses `LINUX_USERNAME`, whose `su -` login clears
+the variable.
 
 ```toml
 [session.k8s]
