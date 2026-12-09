@@ -53,6 +53,20 @@ these invariants when touching the staging or readiness path:
 - `LINUX_USERNAME` is refused on a city volume: its `chown -R` of the pod work
   directory would change the ownership of the controller's city.
 
+## Claude configuration directory
+
+`podClaudeConfigDir` picks the directory the pod pins as `CLAUDE_CONFIG_DIR` and
+`podCredCopy` seeds it from the `claude-credentials` Secret at entrypoint time
+(the only caller; `Relaunch` respawns in the warm pod and copies nothing).
+
+- The pod-local default (`claudeConfigDir`) is ephemeral: every start rewrites
+  it from the Secret (`cp -rL`).
+- A directory the operator declared on a volume outlives the pod and holds the
+  agent's own `CLAUDE.md`, settings and state: the copy there is `cp -rLn`,
+  which seeds only the missing files. A credential renewed in the Secret does
+  not replace the file already on the volume. Documented in
+  `contrib/session-scripts/README.md`.
+
 ## Session pod owner reference
 
 `GC_K8S_OWNER_REFERENCE` (a JSON object with `apiVersion`, `kind`, `name`,
