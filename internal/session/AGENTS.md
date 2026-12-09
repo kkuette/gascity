@@ -223,7 +223,11 @@ failure or churn would discard a conversation. A committed manual conversation
 the `started_config_hash` it started under) keeps its provider key and start
 configuration through the heal, the stuck-creating, pre-boot and dead-runtime
 corpse reapers, wake failure and churn; retry and quarantine accounting still
-apply. A failed resume of a conversation the policy covers that has both a
+apply. A churn death classifies by lifetime alone, so a runtime lost from
+outside (a deleted pod, a lost node) reads as churn: `ChurnKeepsConversation`
+extends the same retention to a named `always` session, up to the cycle that
+quarantines it, and the start's stale-key probe still begins fresh when the
+keyed transcript is unreadable. A failed resume of a conversation the policy covers that has both a
 `session_key` and a `started_config_hash`, always-named ones included, returns
 `ErrConversationRetained` wrapping the start's own error, its pane output
 redacted against the launch's environment, instead of starting fresh, so the

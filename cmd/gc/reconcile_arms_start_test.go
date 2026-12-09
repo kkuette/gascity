@@ -157,7 +157,9 @@ func TestDecideRowHeartbeatRespawn(t *testing.T) {
 // Kills a dead seat's death accrual lost, miscounted, or restarting the
 // pass legacy records it (SESS-537/538): a death inside the stability
 // threshold accrues a wake failure, quarantining at the limit; one before the
-// productivity threshold accrues churn and resets the conversation; each
+// productivity threshold accrues churn and resets the conversation, except a
+// named always row's, kept for the start's probe until the churn that
+// quarantines it; each
 // clears last_woke_at and restarts the next pass; a productive death clears
 // churn and restarts in the same pass, as does a death in a drain the row
 // asked for, or a subprocess worker's exit, which accrue nothing.
@@ -176,7 +178,8 @@ func TestDeadRuntimeAccrualMatchesLegacy(t *testing.T) {
 		{"churn", []string{"last_woke_at", woke(2 * time.Minute), "churn_count", "1"}, map[string]string{"churn_count": "2", "last_woke_at": "", "continuation_reset_pending": "true"}, false, ""},
 		{"a rapid crash of a named always claude row keeps the conversation for its probe", []string{"last_woke_at", woke(10 * time.Second), "provider_kind", "claude", "configured_named_session", "true", "configured_named_identity", "chat", "configured_named_mode", "always"}, map[string]string{"wake_attempts": "1"}, false, "session_key"},
 		{"a death in churn's window of a start not yet committed", []string{"last_woke_at", woke(2 * time.Minute), "churn_count", "1", "pending_create_started_at", woke(3 * time.Minute)}, map[string]string{"state": "asleep"}, true, "churn_count"},
-		{"churn on a named always row, whose heal keeps the conversation", []string{"last_woke_at", woke(2 * time.Minute), "configured_named_session", "true", "configured_named_identity", "chat", "configured_named_mode", "always"}, map[string]string{"churn_count": "1", "session_key": "", "continuation_reset_pending": "true"}, false, ""},
+		{"churn on a named always row keeps the conversation for its probe: a lost runtime reads as churn", []string{"last_woke_at", woke(2 * time.Minute), "configured_named_session", "true", "configured_named_identity", "chat", "configured_named_mode", "always"}, map[string]string{"churn_count": "1"}, false, "session_key"},
+		{"churn that quarantines a named always row resets the conversation", []string{"last_woke_at", woke(2 * time.Minute), "churn_count", "2", "configured_named_session", "true", "configured_named_identity", "chat", "configured_named_mode", "always"}, map[string]string{"churn_count": "3", "session_key": "", "continuation_reset_pending": "true"}, false, ""},
 		{"a productive death", []string{"last_woke_at", woke(10 * time.Minute), "churn_count", "2"}, map[string]string{"churn_count": "0", "state": "asleep"}, true, ""},
 		{"a drain it asked for", []string{"last_woke_at", woke(10 * time.Second), "drain_intent_reason", "idle", "drain_intent_at", woke(time.Minute), "drain_intent_incarnation", "3"}, map[string]string{"state": "asleep"}, true, ""},
 	} {

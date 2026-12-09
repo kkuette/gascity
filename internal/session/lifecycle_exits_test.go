@@ -425,3 +425,35 @@ func assertPatch(t *testing.T, got, want MetadataPatch) {
 		}
 	}
 }
+
+// TestChurnKeepsConversation pins which conversations a churn death leaves
+// bound to their session_key: a runtime lost from outside (a deleted pod) is a
+// churn death by lifetime alone, so a named always session and a committed
+// manual conversation keep theirs, the former until the cycle that
+// quarantines it; every other session resets as before.
+func TestChurnKeepsConversation(t *testing.T) {
+	always := Info{ConfiguredNamedSession: true, ConfiguredNamedMode: "always", SessionKey: "k-1"}
+	onDemand := Info{ConfiguredNamedSession: true, ConfiguredNamedMode: "on_demand", SessionKey: "k-1"}
+	manual := Info{SessionOrigin: "manual", SessionKey: "k-1", StartedConfigHash: "h-1"}
+	manualUncommitted := Info{SessionOrigin: "manual", SessionKey: "k-1"}
+	automatic := Info{SessionKey: "k-1", StartedConfigHash: "h-1"}
+	for _, c := range []struct {
+		name  string
+		info  Info
+		prior int
+		want  bool
+	}{
+		{"named always, first cycle", always, 0, true},
+		{"named always, last cycle before the bound", always, 1, true},
+		{"named always, the cycle that quarantines", always, 2, false},
+		{"named on demand", onDemand, 0, false},
+		{"committed manual, first cycle", manual, 0, true},
+		{"committed manual, the cycle that quarantines", manual, 2, true},
+		{"manual without a committed start", manualUncommitted, 0, false},
+		{"automatic", automatic, 0, false},
+	} {
+		if got := ChurnKeepsConversation(c.info, c.prior, 3); got != c.want {
+			t.Errorf("%s: ChurnKeepsConversation(prior %d, max 3) = %v, want %v", c.name, c.prior, got, c.want)
+		}
+	}
+}

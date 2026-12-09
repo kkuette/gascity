@@ -1054,9 +1054,10 @@ func isDeliberateSleepReason(reason string) bool {
 	return sessionpkg.IsDeliberateSleepReason(reason)
 }
 
-// recordChurn increments the churn counter and clears session_key on every
-// churn event to force a fresh conversation on next wake. When the counter
-// reaches defaultMaxChurnCycles, the session is quarantined.
+// recordChurn increments the churn counter and clears session_key on a churn
+// event to force a fresh conversation on next wake, except where
+// ChurnKeepsConversation keeps it. When the counter reaches
+// defaultMaxChurnCycles, the session is quarantined.
 //
 // It returns the snapshot Info advanced by every write it made (front-door
 // migration Step 6d, write-returns-Info):
@@ -1074,9 +1075,12 @@ func recordChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Cl
 	// conversation itself is the problem. A fresh conversation avoids
 	// re-hitting the same wall. A committed manual conversation keeps its
 	// identity under the same retry/quarantine accounting; replacing it takes
-	// an explicit reset. Best-effort store write (error ignored, as before)
+	// an explicit reset. A named always one keeps it too until the cycle that
+	// quarantines it (ChurnKeepsConversation): the death may be a lost
+	// runtime, not an exhausted context, and a start whose transcript is gone
+	// begins fresh anyway. Best-effort store write (error ignored, as before)
 	// with an unconditional Info fold.
-	if info.SessionKey != "" && !sessionpkg.HasStartedManualConversation(info) {
+	if info.SessionKey != "" && !sessionpkg.ChurnKeepsConversation(info, count, defaultMaxChurnCycles) {
 		reset := sessionpkg.ConversationResetPatch(false, clk.Now().UTC())
 		_ = sessFront.ApplyPatch(info.ID, reset)
 		info = info.ApplyPatch(reset)
