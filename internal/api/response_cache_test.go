@@ -23,6 +23,10 @@ type countingStore struct {
 	listCalls           int
 	listByLabelCalls    int
 	listByAssigneeCalls int
+	// activeBeadReads counts every in_progress List, whatever else it
+	// filters on: the reads a build of the agent list makes to find each
+	// row's active bead.
+	activeBeadReads int
 }
 
 func (s *countingStore) ListOpen(status ...string) ([]beads.Bead, error) {
@@ -31,6 +35,9 @@ func (s *countingStore) ListOpen(status ...string) ([]beads.Bead, error) {
 }
 
 func (s *countingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Status == "in_progress" {
+		s.activeBeadReads++
+	}
 	switch {
 	case query.Assignee != "":
 		s.listByAssigneeCalls++
@@ -545,9 +552,9 @@ func TestHandleAgentListCachesAcrossIndexChanges(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first agents = %d, want 200", rec.Code)
 	}
-	perBuild := store.listByAssigneeCalls
+	perBuild := store.activeBeadReads
 	if perBuild == 0 {
-		t.Fatal("first agents issued no assignee lookups; the build count cannot tell a hit from a rebuild")
+		t.Fatal("first agents issued no active-bead reads; the build count cannot tell a hit from a rebuild")
 	}
 	builtIndex := responseIndex(t, rec)
 
@@ -558,8 +565,8 @@ func TestHandleAgentListCachesAcrossIndexChanges(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("agents after event %d = %d, want 200", i, rec.Code)
 		}
-		if store.listByAssigneeCalls != perBuild {
-			t.Fatalf("assignee lookups after event %d = %d, want %d (one build; the cache must survive sequence churn)", i, store.listByAssigneeCalls, perBuild)
+		if store.activeBeadReads != perBuild {
+			t.Fatalf("active-bead reads after event %d = %d, want %d (one build; the cache must survive sequence churn)", i, store.activeBeadReads, perBuild)
 		}
 		// The cached body predates the events recorded since its build, so
 		// the hit must report the build index, not the live head.
@@ -591,9 +598,9 @@ func TestHandleAgentListServesRecentBodyAfterBucketRollover(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first agents = %d, want 200", rec.Code)
 	}
-	perBuild := store.listByAssigneeCalls
+	perBuild := store.activeBeadReads
 	if perBuild == 0 {
-		t.Fatal("first agents issued no assignee lookups; the build count cannot tell a hit from a rebuild")
+		t.Fatal("first agents issued no active-bead reads; the build count cannot tell a hit from a rebuild")
 	}
 	builtIndex := responseIndex(t, rec)
 	state.eventProv.Record(events.Event{Type: events.SessionWoke, Actor: "gc"})
@@ -603,8 +610,8 @@ func TestHandleAgentListServesRecentBodyAfterBucketRollover(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second agents = %d, want 200", rec.Code)
 	}
-	if store.listByAssigneeCalls != perBuild {
-		t.Fatalf("assignee lookups = %d, want %d: the repeat was rebuilt instead of served from the TTL floor", store.listByAssigneeCalls, perBuild)
+	if store.activeBeadReads != perBuild {
+		t.Fatalf("active-bead reads = %d, want %d: the repeat was rebuilt instead of served from the TTL floor", store.activeBeadReads, perBuild)
 	}
 	if got := responseIndex(t, rec); got != builtIndex {
 		t.Fatalf("X-GC-Index = %d, want the build index %d on a TTL-floor hit", got, builtIndex)
@@ -632,9 +639,9 @@ func TestHandleAgentListRebuildsAfterTTLFloor(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first agents = %d, want 200", rec.Code)
 	}
-	perBuild := store.listByAssigneeCalls
+	perBuild := store.activeBeadReads
 	if perBuild == 0 {
-		t.Fatal("first agents issued no assignee lookups; the build count cannot tell a hit from a rebuild")
+		t.Fatal("first agents issued no active-bead reads; the build count cannot tell a hit from a rebuild")
 	}
 	state.eventProv.Record(events.Event{Type: events.SessionWoke, Actor: "gc"})
 	head, err := state.eventProv.LatestSeq()
@@ -647,8 +654,8 @@ func TestHandleAgentListRebuildsAfterTTLFloor(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second agents = %d, want 200", rec.Code)
 	}
-	if want := 2 * perBuild; store.listByAssigneeCalls != want {
-		t.Fatalf("assignee lookups = %d, want %d: a list older than the floor was served instead of rebuilt", store.listByAssigneeCalls, want)
+	if want := 2 * perBuild; store.activeBeadReads != want {
+		t.Fatalf("active-bead reads = %d, want %d: a list older than the floor was served instead of rebuilt", store.activeBeadReads, want)
 	}
 	if got := responseIndex(t, rec); got != head {
 		t.Fatalf("X-GC-Index = %d, want the head %d the rebuilt list was read at", got, head)
@@ -692,10 +699,10 @@ func TestHandleAgentListRebuildsCheapListAfterEvent(t *testing.T) {
 	}
 }
 
-// gatedAssigneeStore parks the first active-bead lookup a list build makes
+// gatedActiveBeadStore parks the first active-bead lookup a list build makes
 // until open is called, so a test can hold that build open while another one
 // runs. Later lookups pass straight through.
-type gatedAssigneeStore struct {
+type gatedActiveBeadStore struct {
 	beads.Store
 	lookups   atomic.Int64
 	parked    atomic.Bool
@@ -704,12 +711,12 @@ type gatedAssigneeStore struct {
 	closeOnce sync.Once
 }
 
-func newGatedAssigneeStore() *gatedAssigneeStore {
-	return &gatedAssigneeStore{Store: beads.NewMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
+func newGatedActiveBeadStore() *gatedActiveBeadStore {
+	return &gatedActiveBeadStore{Store: beads.NewMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
 }
 
-func (s *gatedAssigneeStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Assignee != "" {
+func (s *gatedActiveBeadStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Status == "in_progress" {
 		s.lookups.Add(1)
 		if s.parked.CompareAndSwap(false, true) {
 			close(s.entered)
@@ -720,7 +727,7 @@ func (s *gatedAssigneeStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 }
 
 // open releases the parked lookup; it is safe to call more than once.
-func (s *gatedAssigneeStore) open() { s.closeOnce.Do(func() { close(s.release) }) }
+func (s *gatedActiveBeadStore) open() { s.closeOnce.Do(func() { close(s.release) }) }
 
 // TestHandleAgentListKeepsLaterStartedBuild pins the overlap rule: on a loaded
 // city list builds overlap and can finish out of order, and the age floor
@@ -734,7 +741,7 @@ func TestHandleAgentListKeepsLaterStartedBuild(t *testing.T) {
 	pinAgentListBuildsSlow(t)
 
 	state := newFakeState(t)
-	gate := newGatedAssigneeStore()
+	gate := newGatedActiveBeadStore()
 	state.stores["myrig"] = gate
 	h := newTestCityHandler(t, state)
 
@@ -781,7 +788,7 @@ func TestHandleAgentListKeepsLaterStartedBuild(t *testing.T) {
 		t.Fatalf("repeat served running=%v at X-GC-Index %d, want the later-started build's running=true at %d: the build that finished last replaced it", row.Running, index, newerIndex)
 	}
 	if got := gate.lookups.Load(); got != lookups {
-		t.Fatalf("assignee lookups = %d after the repeat, want %d: it was rebuilt, not served from the cache", got, lookups)
+		t.Fatalf("active-bead reads = %d after the repeat, want %d: it was rebuilt, not served from the cache", got, lookups)
 	}
 }
 
@@ -853,9 +860,9 @@ func TestHandleAgentListBlockingBypassesTimeCache(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first blocking agents = %d, want 200", rec.Code)
 	}
-	perBuild := store.listByAssigneeCalls
+	perBuild := store.activeBeadReads
 	if perBuild == 0 {
-		t.Fatal("first blocking agents issued no assignee lookups; the build count cannot tell a hit from a rebuild")
+		t.Fatal("first blocking agents issued no active-bead reads; the build count cannot tell a hit from a rebuild")
 	}
 
 	rec = httptest.NewRecorder()
@@ -863,8 +870,8 @@ func TestHandleAgentListBlockingBypassesTimeCache(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second blocking agents = %d, want 200", rec.Code)
 	}
-	if want := 2 * perBuild; store.listByAssigneeCalls != want {
-		t.Fatalf("assignee lookups after second blocking request = %d, want %d (blocking must bypass the cache)", store.listByAssigneeCalls, want)
+	if want := 2 * perBuild; store.activeBeadReads != want {
+		t.Fatalf("active-bead reads after second blocking request = %d, want %d (blocking must bypass the cache)", store.activeBeadReads, want)
 	}
 }
 
@@ -938,7 +945,7 @@ func TestHandleAgentListPeekBypassesCache(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("priming agents = %d, want 200", rec.Code)
 	}
-	perBuild := store.listByAssigneeCalls
+	perBuild := store.activeBeadReads
 	if perBuild == 0 {
 		t.Fatal("priming agents build issued no assignee-scoped List calls")
 	}
@@ -979,8 +986,8 @@ func TestHandleAgentListPeekBypassesCache(t *testing.T) {
 	if row.LastOutput != "two" {
 		t.Fatalf("peek last_output = %q, want %q (peek requests must rebuild on every request)", row.LastOutput, "two")
 	}
-	if got := store.listByAssigneeCalls; got != 3*perBuild {
-		t.Fatalf("assignee List calls after prime + two peeks = %d, want %d (one prime build plus one rebuild per peek)", got, 3*perBuild)
+	if got := store.activeBeadReads; got != 3*perBuild {
+		t.Fatalf("active-bead reads after prime + two peeks = %d, want %d (one prime build plus one rebuild per peek)", got, 3*perBuild)
 	}
 
 	// The peek requests must not have disturbed the plain list's cache.
@@ -989,8 +996,8 @@ func TestHandleAgentListPeekBypassesCache(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("plain agents after peeks = %d, want 200", rec.Code)
 	}
-	if got := store.listByAssigneeCalls; got != 3*perBuild {
-		t.Fatalf("assignee List calls after plain repeat = %d, want %d (peek requests must not evict the plain cache)", got, 3*perBuild)
+	if got := store.activeBeadReads; got != 3*perBuild {
+		t.Fatalf("active-bead reads after plain repeat = %d, want %d (peek requests must not evict the plain cache)", got, 3*perBuild)
 	}
 }
 
