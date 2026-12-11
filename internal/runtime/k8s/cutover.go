@@ -116,10 +116,11 @@ func (s *seamBackedProvider) Stop(name string) error {
 // that is not running, so each is gated on one fresh has-session. The gate is
 // read from the pod and never from a memory: served stale, it would make a
 // verb aimed at a session that just died fail where the adapter returned nil.
+// They read through [Provider.isRunningFresh].
 
 // Nudge delivers content as input to a running session.
 func (s *seamBackedProvider) Nudge(name string, content []runtime.ContentBlock) error {
-	if !s.raw.IsRunning(name) {
+	if !s.raw.isRunningFresh(name) {
 		return nil
 	}
 	return s.raw.Nudge(name, content)
@@ -127,7 +128,7 @@ func (s *seamBackedProvider) Nudge(name string, content []runtime.ContentBlock) 
 
 // SendKeys sends keystrokes to a running session.
 func (s *seamBackedProvider) SendKeys(name string, keys ...string) error {
-	if !s.raw.IsRunning(name) {
+	if !s.raw.isRunningFresh(name) {
 		return nil
 	}
 	return s.raw.SendKeys(name, keys...)
@@ -135,7 +136,7 @@ func (s *seamBackedProvider) SendKeys(name string, keys ...string) error {
 
 // Interrupt sends Ctrl-C to a running session.
 func (s *seamBackedProvider) Interrupt(name string) error {
-	if !s.raw.IsRunning(name) {
+	if !s.raw.isRunningFresh(name) {
 		return nil
 	}
 	return s.raw.Interrupt(name)
@@ -143,7 +144,7 @@ func (s *seamBackedProvider) Interrupt(name string) error {
 
 // ClearScrollback clears the scrollback of a running session.
 func (s *seamBackedProvider) ClearScrollback(name string) error {
-	if !s.raw.IsRunning(name) {
+	if !s.raw.isRunningFresh(name) {
 		return nil
 	}
 	return s.raw.ClearScrollback(name)

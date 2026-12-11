@@ -7,6 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	execerr "k8s.io/client-go/util/exec"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -30,12 +31,15 @@ func newSeamBackedForTest(ops *fakeK8sOps) *seamBackedProvider {
 }
 
 // addProbePod adds a Running pod for session name whose agent container is
-// running, the shape the informer and the apiserver report for a live session.
+// running, the shape the informer and the apiserver report for a live session:
+// it has a UID and a container ID, the identity the probe memory keys on.
 func addProbePod(fake *fakeK8sOps, name string) {
 	addRunningPod(fake, name, name)
+	fake.pods[name].UID = types.UID("uid-" + name)
 	fake.pods[name].Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name:  "agent",
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		Name:        "agent",
+		ContainerID: "containerd://" + name,
+		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	}}
 }
 
@@ -296,7 +300,7 @@ func probeSessionNames(n int) []string {
 
 // TestReconcilerLivenessPassExecBound: one liveness pass over N running
 // sessions (the reconciler's observeRuntimeProviderLiveness loop) costs at most
-// N execs when cold. The 0-execs-inside-the-window half arrives with the memory.
+// N execs when cold, and none for the next pass inside probeMemoryTTL.
 func TestReconcilerLivenessPassExecBound(t *testing.T) {
 	const n = 5
 	names := probeSessionNames(n)
@@ -310,6 +314,12 @@ func TestReconcilerLivenessPassExecBound(t *testing.T) {
 			}
 		}
 		requireExecBound(t, fake, "liveness pass without names", n)
+		for _, name := range names {
+			if live, err := sp.ObserveLivenessWithError(name, nil); err != nil || !live.Running || !live.Alive {
+				t.Fatalf("%s: second pass: ObserveLivenessWithError = %+v, %v", name, live, err)
+			}
+		}
+		requireExecBound(t, fake, "second liveness pass inside the window", n)
 	})
 	t.Run("names", func(t *testing.T) {
 		fake, _ := newProbeFake(names...)
@@ -322,6 +332,12 @@ func TestReconcilerLivenessPassExecBound(t *testing.T) {
 		}
 		// One batched probe per session: tmux and the process names together.
 		requireExecBound(t, fake, "liveness pass with names", n)
+		for _, name := range names {
+			if live, err := sp.ObserveLivenessWithError(name, procs); err != nil || !live.Alive {
+				t.Fatalf("%s: second pass: ObserveLivenessWithError = %+v, %v", name, live, err)
+			}
+		}
+		requireExecBound(t, fake, "second liveness pass inside the window", n)
 	})
 }
 
@@ -340,10 +356,17 @@ func TestReadActivitiesPassExecBound(t *testing.T) {
 		}
 	}
 	requireExecBound(t, fake, "activity pass", n)
+	for _, name := range names {
+		if got, err := sp.GetLastActivity(name); err != nil || !got.Equal(time.Unix(probeActivity, 0)) {
+			t.Fatalf("%s: second pass: GetLastActivity = %v, %v", name, got, err)
+		}
+	}
+	requireExecBound(t, fake, "second activity pass inside the window", n)
 }
 
 // TestSessionListRowExecBound: a row of GET …/sessions asks IsRunning and, with
-// peek=true, Peek: at most 1 exec for the first and 1 more for the second.
+// peek=true, Peek: at most 1 exec for the first and 1 more for the second; a
+// second page inside probeMemoryTTL costs no probe.
 func TestSessionListRowExecBound(t *testing.T) {
 	t.Run("default row", func(t *testing.T) {
 		fake, _ := newProbeFake("sess-1")
@@ -375,5 +398,11 @@ func TestSessionListRowExecBound(t *testing.T) {
 			}
 		}
 		requireExecBound(t, fake, "default list page", n)
+		for _, name := range names {
+			if !sp.IsRunning(name) {
+				t.Fatalf("%s: second page: IsRunning = false", name)
+			}
+		}
+		requireExecBound(t, fake, "second list page inside the window", n)
 	})
 }

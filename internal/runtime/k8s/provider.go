@@ -75,6 +75,7 @@ type Provider struct {
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
+	probes             probeMemory        // short memory of probe answers that found the session running
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -389,6 +390,8 @@ func newProviderWithOps(ops k8sOps) *Provider {
 
 // Start creates a new K8s pod running a tmux session with the agent command.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.probes.invalidate(name)
+	defer p.probes.invalidate(name)
 	if p.image == "" {
 		return fmt.Errorf("starting session %q: GC_K8S_IMAGE is required", name)
 	}
@@ -679,6 +682,8 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 // server itself died (not just the agent), respawn-pane fails and Relaunch
 // returns ErrSessionNotFound so the reconciler reprovisions.
 func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	p.probes.invalidate(name)
+	defer p.probes.invalidate(name)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -768,6 +773,11 @@ func k8sRequiresPostStartLiveness(cfg runtime.Config) bool {
 // genuine Kubernetes NotFound (the pod raced to gone) is treated as idempotent.
 // This mirrors the ssh provider's Stop discrimination.
 func (p *Provider) Stop(name string) error {
+	// Forget before the pods go, and again after: a probe that started in
+	// between finds no entry and publishes nothing, and no reader is served an
+	// answer about a pod this call removed.
+	p.probes.forget(name)
+	defer p.probes.forget(name)
 	ctx := context.Background()
 	label := SanitizeLabel(name)
 
@@ -792,6 +802,7 @@ func (p *Provider) Stop(name string) error {
 
 // Interrupt sends Ctrl-C to the tmux session inside the pod.
 func (p *Provider) Interrupt(name string) error {
+	defer p.probes.invalidate(name)
 	_ = p.carrier().Interrupt(context.Background(), name) // best-effort
 	return nil
 }
@@ -800,7 +811,15 @@ func (p *Provider) Interrupt(name string) error {
 // deleted) with a live tmux session. The pod's status answers a negative
 // without an exec; otherwise one probe asks.
 func (p *Provider) IsRunning(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil)
+	r, ok := p.askSession(context.Background(), name, nil, false)
+	return ok && r.has == 0
+}
+
+// isRunningFresh is IsRunning read from the pod, never from the probe memory:
+// the answer a caller that acts on it (a verb gated on the session running)
+// needs.
+func (p *Provider) isRunningFresh(name string) bool {
+	r, ok := p.askSession(context.Background(), name, nil, true)
 	return ok && r.has == 0
 }
 
@@ -822,7 +841,7 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 // IsAttached reports whether a user terminal is connected to the tmux
 // session inside the pod.
 func (p *Provider) IsAttached(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil)
+	r, ok := p.askSession(context.Background(), name, nil, false)
 	return ok && r.attached()
 }
 
@@ -855,7 +874,7 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		return true
 	}
-	r, ok := p.askSession(context.Background(), name, processNames)
+	r, ok := p.askSession(context.Background(), name, processNames, false)
 	return ok && r.has == 0 && r.found()
 }
 
@@ -889,6 +908,10 @@ func (p *Provider) SendKeys(name string, keys ...string) error {
 // clock, so the echo is matched there and only the grace runs on the
 // provider's ([runtime.PokeLedger]).
 func (p *Provider) poke(ctx context.Context, name string, send func() error) error {
+	// The keystrokes move the session's activity: what was read before them is
+	// not served after them. A read that started before the invalidation cannot
+	// publish across it.
+	defer p.probes.invalidate(name)
 	commit := p.pokes.Begin(name, p.rawActivity(ctx, name))
 	if err := send(); err != nil {
 		return err
@@ -1098,7 +1121,7 @@ func (p *Provider) ListRunningShared() bool { return true }
 // pinned at creation/attach time for a detached session and does not advance
 // when the agent prints output.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	r, _ := p.askSession(context.Background(), name, nil)
+	r, _ := p.askSession(context.Background(), name, nil, false)
 	return p.pokes.Discount(name, r.activity(), p.clock()), nil
 }
 
@@ -1114,6 +1137,7 @@ func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
 func (p *Provider) ClearScrollback(name string) error {
+	defer p.probes.invalidate(name)
 	_ = p.carrier().ClearScrollback(context.Background(), name) // best-effort
 	return nil
 }

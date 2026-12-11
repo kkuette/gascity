@@ -346,10 +346,16 @@ func TestProbeAttachedKeepsExactOne(t *testing.T) {
 func TestProbeProcessMatchesAnyName(t *testing.T) {
 	fake, _ := newProbeFake("sess-1")
 	p := newProviderWithOps(fake)
+	clock := newTestClock()
+	p.now = clock.Now
 	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1, 0), nil)
 	if !p.ProcessAlive("sess-1", []string{"a", "b"}) {
 		t.Error("ProcessAlive = false with the second name found")
 	}
+	// A name that was found is kept for probeMemoryTTL: a process that dies is
+	// seen at the first read after that (REQ-007), never from an answer that
+	// found nothing.
+	clock.Advance(probeMemoryTTL)
 	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1, 1), nil)
 	if p.ProcessAlive("sess-1", []string{"a", "b"}) {
 		t.Error("ProcessAlive = true with no name found")

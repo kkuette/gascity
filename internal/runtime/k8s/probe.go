@@ -321,16 +321,17 @@ func (p *Provider) probeSession(ctx context.Context, pod *corev1.Pod, names []st
 }
 
 // askSession reads the session's pod and, when its status leaves the question
-// open, probes it once. answered is false when the pod read or the probe failed
+// open, answers it from the probe memory or one probe (see [Provider.probeServing];
+// fresh skips the memory). answered is false when the pod read or the probe failed
 // (unknown) and for a definitive negative from the pod's status; the boolean
 // questions (IsRunning, IsAttached, ProcessAlive, GetLastActivity) answer false
 // or zero in both cases, as they always have.
-func (p *Provider) askSession(ctx context.Context, name string, names []string) (r podProbe, answered bool) {
+func (p *Provider) askSession(ctx context.Context, name string, names []string, fresh bool) (r podProbe, answered bool) {
 	pod, verdict, err := p.servingPod(ctx, name)
 	if err != nil || !verdict.canExec() {
 		return podProbe{}, false
 	}
-	r, err = p.probeSession(ctx, pod, names)
+	r, err = p.probeServing(ctx, name, pod, names, fresh)
 	if err != nil {
 		return podProbe{}, false
 	}
@@ -359,7 +360,7 @@ func (p *Provider) observeSession(ctx context.Context, name string, names []stri
 		probeErr error
 	)
 	for attempt := 0; attempt < livenessProbeAttempts; attempt++ {
-		r, probeErr = p.probeSession(ctx, pod, names)
+		r, probeErr = p.probeServing(ctx, name, pod, names, false)
 		if probeErr == nil || ctx.Err() != nil {
 			break
 		}

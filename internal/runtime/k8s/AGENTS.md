@@ -176,6 +176,35 @@ invariants when touching it:
   `GetLastActivity` discounts gc's own keystrokes (`pokes.Discount`); `poke`
   itself reads the raw activity directly, before and after the send.
 - `probeTmuxLiveness` stays for `Start`'s stale-pod check.
+- **A short memory of "yes", shared by every reader** (`probe_memory.go`). The
+  controller and the API hold the same `*Provider`, so one probe serves both
+  for `probeMemoryTTL` (5 s, counted from the start of the exec). Keep it to:
+  - **Only a complete probe in which tmux was alive is kept** (`has`, `win` and
+    `att` all 0). A "no", an error, a cut output and a process name that was not
+    found are never published and never clear a valid snapshot; they are asked
+    again on every question. A found process name is kept with its own age.
+  - **Key: session + pod UID + agent container ID.** A replaced pod or a
+    restarted container is not served the old answer, with no exec to find out.
+    A pod whose status has no UID or container ID (`podUnknownContainer`) has no
+    key: nothing is read from or written to the memory for it. The pod's status
+    is read before the memory, so a status "no" outranks a remembered "yes".
+  - **Invalidation opens a new generation.** `Start`, `Relaunch`, `Stop`,
+    `Interrupt`, `Nudge`, `SendKeys` and `ClearScrollback` invalidate (`Stop`
+    deletes the entry). A probe publishes only into the generation it started
+    in, and a caller never joins a probe of an earlier generation. `poke` still
+    reads the raw activity directly.
+  - **Callers that act on the answer read fresh** (`askSession(…, fresh)`,
+    `isRunningFresh`): they skip the memory and never join a probe that left
+    before them. The driving-verb gates of `seamBackedProvider` are fresh. A new
+    reader that stops, restarts, drains or quarantines on an answer reads fresh;
+    a remembered "yes" only delays the discovery of a death by up to
+    `probeMemoryTTL`.
+  - **Concurrent callers share one exec**, hand-made (no `singleflight`). The
+    probe runs detached from its callers, bounded by
+    `livenessObservationTimeout`; each caller waits under its own context and
+    gets "unknown" when it expires, which does not cancel the probe.
+  - **Never keep a route's answer.** The memory is per session; a list built
+    from it has no slow shared mode.
 - `fakeK8sOps` plays the script: it answers `sh -s` by asking its configured
   answers for each `tmux` and `pgrep` command, so a test that configures
   `tmux has-session` still works. A test that configures the answer of
