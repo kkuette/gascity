@@ -30,12 +30,15 @@ go_test(
         "store_test.go",
         "testenv_import_test.go",
         "waits_test.go",
+        "wake_socket_test.go",
     ],
     embed = [":nudgequeue"],
     deps = [
         "//internal/beads",
         "//internal/beads/beadstest",
+        "//internal/citylayout",
         "//internal/platform/filelock",
+        "//internal/platform/localsocket",
         "//internal/testenv",
     ],
 )
