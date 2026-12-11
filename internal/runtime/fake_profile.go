@@ -42,7 +42,8 @@ func (p Profile) String() string {
 // that answers from session state. A profiled fake forwards each such
 // interface its profile has to one, and hides the rest; it answers the ones
 // that report a backend's fixed traits (sleep capability, fresh reads, an
-// identity sidecar, transports) itself, as the backend does. [FullFake] is
+// identity sidecar, transports) or from state it has none of (k8s's probe
+// memory, exec counts and warm-up) itself, as the backend does. [FullFake] is
 // one; a test scripting a read embeds it and overrides that method.
 type ProfileBackend interface {
 	Provider
@@ -148,7 +149,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
 		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
@@ -217,6 +218,25 @@ func (sidecarTrait) LocalIdentitySidecar() bool { return true }
 func (transportTrait) SupportsTransport(transport string) bool { return transport == "acp" }
 
 func (sharedListingTrait) ListRunningShared() bool { return true }
+
+// The probe capabilities of the k8s profile. The real provider keeps a short
+// memory of its probes, counts the execs they cost per class of caller and
+// warms the memory for a page of a list; a profiled fake has no memory, no
+// counter and nothing to warm, so each answers neutrally: a read is already
+// fresh, a view of the fake is the fake, no exec is counted (nil, so
+// [ExecCountsOf] carries no field), and a warm-up does nothing.
+
+// FreshReads returns the profile itself: a fake has no memory to bypass.
+func (p k8sProfile) FreshReads() Provider { return p }
+
+// CallerView returns the profile itself: a fake counts no caller class.
+func (p k8sProfile) CallerView(string) Provider { return p }
+
+// ExecCounts reports no count: a fake runs no exec.
+func (k8sProfile) ExecCounts() map[string]uint64 { return nil }
+
+// WarmSessionProbes does nothing: a fake has no memory to fill.
+func (k8sProfile) WarmSessionProbes([]string) {}
 
 // profileCapabilities are each backend's static capabilities; subprocess
 // has none. exec's come from its script's handshake: the profile is a pack
@@ -326,6 +346,7 @@ type (
 	}
 	k8sProfile struct {
 		Provider
+		AttachmentObserverWithError
 		ListingAttestation
 		RelaunchProvider
 		LivenessObserverWithError
