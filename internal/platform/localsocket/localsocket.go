@@ -31,12 +31,28 @@
 package localsocket
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// DirEnv names the environment variable that moves a city's own endpoints,
+// the controller socket and the nudge wake socket, out of the city directory.
+//
+// Those endpoints live in the city's .gc directory by default. A city
+// directory on a filesystem that cannot hold a socket file (an SMB share
+// such as Azure Files refuses the bind with "permission denied") needs them
+// elsewhere. A socket only ever connects processes on one host, so a
+// directory local to that host loses nothing: a process on another host could
+// not have dialed the socket on a shared volume either.
+//
+// The value must be an absolute path. Every process that dials a city's
+// endpoints must see the same value as the process that listens on them,
+// since the path is computed, not discovered.
+const DirEnv = "GC_LOCAL_SOCKET_DIR"
 
 // PathLimit is the longest endpoint pathname callers may use.
 //
@@ -129,7 +145,32 @@ func FallbackDir(namespace string) string {
 	return filepath.Join(fallbackRoot(), namespace)
 }
 
+// CityEndpoint returns the pathname of one of a city's own endpoints.
+//
+// canonical is the endpoint's place in the city directory, and key the
+// canonical city path that names the city. When DirEnv is set the endpoint is
+// <DirEnv>/<namespace>/<hash of key>.sock, whatever the length of canonical.
+// Otherwise it is canonical when that fits PathLimit, and the same hashed name
+// under FallbackDir(namespace) when it does not.
+func CityEndpoint(namespace, canonical, key string) string {
+	if root := os.Getenv(DirEnv); root != "" {
+		return filepath.Join(root, namespace, hashedName(key))
+	}
+	if len(canonical) <= PathLimit {
+		return canonical
+	}
+	return filepath.Join(FallbackDir(namespace), hashedName(key))
+}
+
+func hashedName(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return fmt.Sprintf("%x.sock", sum[:16])
+}
+
 func checkPath(op, path string) error {
+	if root := os.Getenv(DirEnv); root != "" && !filepath.IsAbs(root) {
+		return fmt.Errorf("%s local socket %q: %s=%q is not an absolute path", op, path, DirEnv, root)
+	}
 	if len(path) > PathLimit {
 		return &PathTooLongError{Op: op, Path: path, Limit: PathLimit}
 	}
