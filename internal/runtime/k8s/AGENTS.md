@@ -199,6 +199,19 @@ invariants when touching it:
     reader that stops, restarts, drains or quarantines on an answer reads fresh;
     a remembered "yes" only delays the discovery of a death by up to
     `probeMemoryTTL`.
+  - **How a caller asks for fresh.** `*Provider` and `seamBackedProvider`
+    implement `runtime.FreshReader`; the caller wraps the one decisional read in
+    `runtime.FreshReadsFor(sp, name)` and calls the same method on the view
+    (`IsRunning`, `IsAttached`, `IsAttachedWithError`, `GetLastActivity`,
+    `ProcessAlive`, `ObserveLivenessWithError`; `freshView`). The view is the
+    provider for every other method and capability, so it is never kept or
+    passed on as the provider. `FreshReadsFor` returns `sp` unchanged for a
+    provider without the capability, an unknown route, or a router that falls
+    through to another backend (auto). `IsAttachedWithError` is implemented here
+    and is always read from the pod: its callers hold a destructive action on it
+    and need no wrapper. It answers `(value, nil)`, as the fallback to
+    `IsAttached` did. Never route `runtime.FreshActivityProvider` through the
+    view.
   - **Concurrent callers share one exec**, hand-made (no `singleflight`). The
     probe runs detached from its callers, bounded by
     `livenessObservationTimeout`; each caller waits under its own context and

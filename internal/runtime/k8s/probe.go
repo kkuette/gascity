@@ -343,8 +343,9 @@ func (p *Provider) askSession(ctx context.Context, name string, names []string, 
 // exec is not evidence about tmux; two in a row are a pattern). names are the
 // non-blank process names to look for; wantProc says the caller asked about
 // processes at all, so that a list of blank names is "none found", not "none
-// asked".
-func (p *Provider) observeSession(ctx context.Context, name string, names []string, wantProc bool) (runtime.Liveness, error) {
+// asked". fresh skips the
+// probe memory and never joins an earlier probe.
+func (p *Provider) observeSession(ctx context.Context, name string, names []string, wantProc, fresh bool) (runtime.Liveness, error) {
 	pod, verdict, err := p.servingPod(ctx, name)
 	if err != nil {
 		return runtime.Liveness{}, fmt.Errorf("observing k8s session %q: listing pods: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
@@ -360,7 +361,7 @@ func (p *Provider) observeSession(ctx context.Context, name string, names []stri
 		probeErr error
 	)
 	for attempt := 0; attempt < livenessProbeAttempts; attempt++ {
-		r, probeErr = p.probeServing(ctx, name, pod, names, false)
+		r, probeErr = p.probeServing(ctx, name, pod, names, fresh)
 		if probeErr == nil || ctx.Err() != nil {
 			break
 		}

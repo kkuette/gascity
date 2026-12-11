@@ -298,7 +298,9 @@ func drainAckEscalationQuietHold(sp runtime.Provider, name string, now time.Time
 	} else if attached {
 		return "attached", true
 	}
-	activity, err := sp.GetLastActivity(name)
+	// The action is a forceful termination: the quiet proof is read from the
+	// runtime, never from a short memory of an earlier read.
+	activity, err := runtime.FreshReadsFor(sp, name).GetLastActivity(name)
 	if err != nil || activity.IsZero() {
 		return "activity_unreadable", true
 	}

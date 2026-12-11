@@ -467,7 +467,9 @@ func (p poolExecutionBackstop) quietHold(s beads.Bead, sessName string) string {
 // its terminal drain, with the screen read as its nudges read it
 // (turnHoldFor).
 func sessionQuietHold(sp runtime.Provider, s beads.Bead, sessName string, now time.Time, screen func(runtime.Provider, string) string) string {
-	last, err := sp.GetLastActivity(sessName)
+	// Quiet is the proof a terminal drain rests on, so the activity clock is
+	// read from the runtime, never from a short memory of an earlier read.
+	last, err := runtime.FreshReadsFor(sp, sessName).GetLastActivity(sessName)
 	if err != nil || last.IsZero() || now.Sub(last) < idleClaimNudgeGrace {
 		return executionHoldNotQuiet
 	}

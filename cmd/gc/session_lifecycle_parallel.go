@@ -5386,7 +5386,8 @@ var errRuntimeSurvivedStop = errors.New("survived its stop")
 // without error, is gone. nil confirms it; errRuntimeSurvivedStop says it
 // still reads running; any other error says an observation failed.
 func confirmRuntimeStopped(name string, sp runtime.Provider) error {
-	obs, err := runtime.ObserveLivenessWithError(sp, name, nil)
+	// A stop is confirmed on a fresh read, never on a remembered answer.
+	obs, err := runtime.ObserveLivenessWithError(runtime.FreshReadsFor(sp, name), name, nil)
 	if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		return err
 	}

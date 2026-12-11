@@ -7,6 +7,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // probeMemoryTTL is how long a probe answer that found the session running is
@@ -308,4 +310,69 @@ func restrictProbe(r podProbe, from, to []string) podProbe {
 	}
 	r.procs = procs
 	return r
+}
+
+// freshView is what [Provider.FreshReads] and [seamBackedProvider.FreshReads]
+// return: the provider, with the six reads a decision rests on taken from the
+// pod instead of the probe memory. A fresh read that finds tmux alive still
+// publishes its answer for the readers that do not decide (under the
+// generation rule), so a decision does not cost the others a second probe.
+//
+// Only those six methods are the view's own. Every other method, and every
+// optional capability a caller asserts, is the wrapped provider's: the view is
+// handed to the one call that decides, never kept as the provider.
+type freshView struct {
+	runtime.Provider
+	raw *Provider
+	// seamed is true when the wrapped provider is the seam-backed one, whose
+	// ProcessAlive without names is IsRunning (see [seamBackedProvider.ProcessAlive]).
+	seamed bool
+}
+
+var (
+	_ runtime.Provider                    = freshView{}
+	_ runtime.LivenessObserverWithError   = freshView{}
+	_ runtime.AttachmentObserverWithError = freshView{}
+)
+
+// IsRunning reports whether the session has a serving pod with a live tmux,
+// read from the pod.
+func (v freshView) IsRunning(name string) bool { return v.raw.isRunningFresh(name) }
+
+// IsAttached reports whether exactly one client is attached, read from the pod.
+func (v freshView) IsAttached(name string) bool { return v.raw.isAttachedFresh(name) }
+
+// IsAttachedWithError is IsAttached, with the nil error the provider has
+// always answered.
+func (v freshView) IsAttachedWithError(name string) (bool, error) {
+	return v.raw.isAttachedFresh(name), nil
+}
+
+// GetLastActivity reads the window activity from the pod, less gc's own
+// keystroke echo.
+func (v freshView) GetLastActivity(name string) (time.Time, error) {
+	return v.raw.lastActivityFresh(name)
+}
+
+// ProcessAlive keeps the meaning of the provider it wraps: without names the
+// seam-backed provider asks whether the session runs, the bare one answers true
+// without reading the pod; with names, tmux alive and one name found.
+func (v freshView) ProcessAlive(name string, processNames []string) bool {
+	if len(processNames) == 0 {
+		if v.seamed {
+			return v.raw.isRunningFresh(name)
+		}
+		return true
+	}
+	return v.raw.processAliveFresh(name, processNames)
+}
+
+// ObserveLivenessWithError is the three-valued liveness read, taken from the pod.
+func (v freshView) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	return v.raw.observeLiveness(name, processNames, true)
+}
+
+// FreshReads implements [runtime.FreshReader].
+func (p *Provider) FreshReads() runtime.Provider {
+	return freshView{Provider: p, raw: p}
 }

@@ -19,12 +19,14 @@ type seamBackedProvider struct {
 }
 
 var (
-	_ runtime.Provider                  = (*seamBackedProvider)(nil)
-	_ runtime.LivenessObserverWithError = (*seamBackedProvider)(nil)
-	_ runtime.SleepCapabilityProvider   = (*seamBackedProvider)(nil)
-	_ runtime.RelaunchProvider          = (*seamBackedProvider)(nil)
-	_ runtime.ListingAttestation        = (*seamBackedProvider)(nil)
-	_ runtime.SharedListing             = (*seamBackedProvider)(nil)
+	_ runtime.Provider                    = (*seamBackedProvider)(nil)
+	_ runtime.LivenessObserverWithError   = (*seamBackedProvider)(nil)
+	_ runtime.AttachmentObserverWithError = (*seamBackedProvider)(nil)
+	_ runtime.FreshReader                 = (*seamBackedProvider)(nil)
+	_ runtime.SleepCapabilityProvider     = (*seamBackedProvider)(nil)
+	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
+	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
+	_ runtime.SharedListing               = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBacked constructs a k8s provider served through the seams.
@@ -85,6 +87,19 @@ func (s *seamBackedProvider) IsAttached(name string) bool {
 // gc's own pokes (see [Provider.poke]), which raw.GetLastActivity discounts.
 func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
 	return s.raw.GetLastActivity(name)
+}
+
+// IsAttachedWithError is IsAttached read from the pod, never from the probe
+// memory: the callers of this capability hold a destructive action on it. The
+// adapter path answered (IsAttached, nil), and so does this.
+func (s *seamBackedProvider) IsAttachedWithError(name string) (bool, error) {
+	return s.raw.IsAttachedWithError(name)
+}
+
+// FreshReads implements [runtime.FreshReader]: the provider with the reads a
+// decision rests on taken from the pod, never from the probe memory.
+func (s *seamBackedProvider) FreshReads() runtime.Provider {
+	return freshView{Provider: s, raw: s.raw, seamed: true}
 }
 
 // ProcessAlive keeps the adapter's meaning: tmux is running AND, when names are

@@ -2265,6 +2265,7 @@ go_test(
         "reconcile_execution_stalled_oneshot_test.go",
         "reconcile_fenced_store_test.go",
         "reconcile_finalize_test.go",
+        "reconcile_fresh_reads_test.go",
         "reconcile_gather_demand_test.go",
         "reconcile_gather_templates_test.go",
         "reconcile_gather_test.go",

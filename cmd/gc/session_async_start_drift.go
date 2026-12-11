@@ -128,7 +128,8 @@ func pendingCreateRuntimeAbsenceConfirmed(name string, sp runtime.Provider, stde
 	if name == "" {
 		return false
 	}
-	obs, err := runtime.ObserveLivenessWithError(sp, name, nil)
+	// Absence is confirmed on a fresh read, never on a remembered "no tmux".
+	obs, err := runtime.ObserveLivenessWithError(runtime.FreshReadsFor(sp, name), name, nil)
 	if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		fmt.Fprintf(stderr, "session reconciler: cannot confirm runtime %s is gone (%v); keeping its bead so its alias is not stranded\n", name, err) //nolint:errcheck // best-effort diagnostics
 		return false

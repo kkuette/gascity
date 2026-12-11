@@ -34,9 +34,11 @@ import (
 
 // Compile-time interface checks.
 var (
-	_ runtime.Provider                  = (*Provider)(nil)
-	_ runtime.ExecProvider              = (*Provider)(nil)
-	_ runtime.LivenessObserverWithError = (*Provider)(nil)
+	_ runtime.Provider                    = (*Provider)(nil)
+	_ runtime.ExecProvider                = (*Provider)(nil)
+	_ runtime.LivenessObserverWithError   = (*Provider)(nil)
+	_ runtime.AttachmentObserverWithError = (*Provider)(nil)
+	_ runtime.FreshReader                 = (*Provider)(nil)
 )
 
 // livenessObservationTimeout bounds the Kubernetes API and pod-exec reads
@@ -826,6 +828,12 @@ func (p *Provider) isRunningFresh(name string) bool {
 // ObserveLivenessWithError reports pod and agent-process liveness without
 // collapsing Kubernetes API or pod-exec failures into confirmed absence.
 func (p *Provider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	return p.observeLiveness(name, processNames, false)
+}
+
+// observeLiveness is ObserveLivenessWithError; fresh skips the probe memory
+// (see [Provider.FreshReads]).
+func (p *Provider) observeLiveness(name string, processNames []string, fresh bool) (runtime.Liveness, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), livenessObservationTimeout)
 	defer cancel()
 
@@ -835,7 +843,7 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 			names = append(names, processName)
 		}
 	}
-	return p.observeSession(ctx, name, names, len(processNames) > 0)
+	return p.observeSession(ctx, name, names, len(processNames) > 0, fresh)
 }
 
 // IsAttached reports whether a user terminal is connected to the tmux
@@ -843,6 +851,22 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 func (p *Provider) IsAttached(name string) bool {
 	r, ok := p.askSession(context.Background(), name, nil, false)
 	return ok && r.attached()
+}
+
+// isAttachedFresh is IsAttached read from the pod, never from the probe memory.
+func (p *Provider) isAttachedFresh(name string) bool {
+	r, ok := p.askSession(context.Background(), name, nil, true)
+	return ok && r.attached()
+}
+
+// IsAttachedWithError implements [runtime.AttachmentObserverWithError]. The
+// callers of that capability hold a destructive action on the answer, so it
+// is read from the pod, never from the probe memory. The values are the ones
+// the fallback to IsAttached always gave: the error is nil, and a probe that
+// could not answer reads as "not attached" exactly as before. Reporting that
+// failure as an error is a separate change.
+func (p *Provider) IsAttachedWithError(name string) (bool, error) {
+	return p.isAttachedFresh(name), nil
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
@@ -875,6 +899,13 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 		return true
 	}
 	r, ok := p.askSession(context.Background(), name, processNames, false)
+	return ok && r.has == 0 && r.found()
+}
+
+// processAliveFresh is ProcessAlive with names, read from the pod, never from
+// the probe memory.
+func (p *Provider) processAliveFresh(name string, processNames []string) bool {
+	r, ok := p.askSession(context.Background(), name, processNames, true)
 	return ok && r.has == 0 && r.found()
 }
 
@@ -1122,6 +1153,13 @@ func (p *Provider) ListRunningShared() bool { return true }
 // when the agent prints output.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
 	r, _ := p.askSession(context.Background(), name, nil, false)
+	return p.pokes.Discount(name, r.activity(), p.clock()), nil
+}
+
+// lastActivityFresh is GetLastActivity read from the pod, never from the probe
+// memory.
+func (p *Provider) lastActivityFresh(name string) (time.Time, error) {
+	r, _ := p.askSession(context.Background(), name, nil, true)
 	return p.pokes.Discount(name, r.activity(), p.clock()), nil
 }
 

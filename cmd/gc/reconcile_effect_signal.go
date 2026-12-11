@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // The drain signal's effect (CONTRACT v5 D1's signaled transition, D2, F4;
@@ -93,7 +95,9 @@ func respawnReads(r effectReads, v txView) respawnRecheck {
 	if v.RT == nil || v.RT.leaf == nil {
 		return respawnRecheck{unsafe: "activity-observation-error"}
 	}
-	switch last, err := v.RT.leaf.GetLastActivity(strings.TrimSpace(v.Row.SessionName)); {
+	sessionName := strings.TrimSpace(v.Row.SessionName)
+	// The recheck decides on activity since the drain began: read it fresh.
+	switch last, err := runtime.FreshReadsFor(v.RT.leaf, sessionName).GetLastActivity(sessionName); {
 	case err != nil:
 		return respawnRecheck{unsafe: "activity-observation-error"}
 	case last.After(req.At):

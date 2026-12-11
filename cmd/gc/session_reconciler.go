@@ -704,7 +704,10 @@ func queueDrainAckAsyncStop(cityPath string, store beads.Store, sp runtime.Provi
 func confirmDrainAckRuntimeDead(ctx context.Context, by sessionpkg.Actor, cityPath string, store beads.Store, sp runtime.Provider, cfg *config.City, sessionID, name, expectedToken string, processNames []string, stderr io.Writer, timeout, poll time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		running, alive, livenessErr := observeRuntimeProviderLiveness(sp, name, processNames)
+		// Confirm-dead reads fresh: a remembered "alive" would only delay it, but
+		// the loop's own re-kill decision must never rest on an answer older than
+		// the kill it just made.
+		running, alive, livenessErr := observeRuntimeProviderLiveness(runtime.FreshReadsFor(sp, name), name, processNames)
 		if livenessErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: async drain-ack stop %s: deferring confirm-dead because liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 			return false
