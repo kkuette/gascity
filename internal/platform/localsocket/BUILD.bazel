@@ -21,6 +21,7 @@ go_library(
 go_test(
     name = "localsocket_test",
     srcs = [
+        "city_endpoint_test.go",
         "localsocket_test.go",
         "localsocket_unix_test.go",
         "testenv_import_test.go",

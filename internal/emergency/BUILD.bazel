@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//internal/citylayout",
         "//internal/events",
+        "//internal/fsys",
     ],
 )
 

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // legacySharedDoltDatabase is the database name every city used before cities
@@ -76,8 +78,10 @@ func mintCityDoltDatabaseID(cityPath string) error {
 		return fmt.Errorf("chmod %s: %w", tmpPath, err)
 	}
 	// Link, not rename: a rename would replace an id a concurrent mint just
-	// published, leaving two callers holding different ids.
-	if err := os.Link(tmpPath, path); err != nil && !errors.Is(err, os.ErrExist) {
+	// published, leaving two callers holding different ids. On a city
+	// directory that refuses hard links (SMB), PublishNew creates the file
+	// exclusively instead, which keeps a single winner.
+	if err := fsys.PublishNew(tmpPath, path); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	return nil

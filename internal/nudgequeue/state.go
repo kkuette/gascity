@@ -3,7 +3,6 @@ package nudgequeue
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -478,18 +477,16 @@ func LockPath(cityPath string) string {
 //
 // Preserves the legacy `<city>/.gc/runtime/nudges/wake.sock` location for
 // short city paths but falls back to a deterministic short path when the
-// legacy pathname is too close to the platform's endpoint limit. Mirrors the
+// legacy pathname is too close to the platform's endpoint limit, or when
+// GC_LOCAL_SOCKET_DIR moves the city's endpoints off a city directory that
+// cannot hold a socket (see localsocket.DirEnv). Mirrors the
 // controllerSocketPath pattern in cmd/gc/controller.go.
 func WakeSocketPath(cityPath string) string {
 	legacy := citylayout.RuntimePath(cityPath, "nudges", "wake.sock")
-	if len(legacy) <= localsocket.PathLimit {
-		return legacy
-	}
 	canonical, err := filepath.Abs(cityPath)
 	if err != nil {
 		canonical = cityPath
 	}
 	canonical = filepath.Clean(canonical)
-	sum := sha256.Sum256([]byte(canonical))
-	return filepath.Join(localsocket.FallbackDir("gascity-nudge"), fmt.Sprintf("%x.sock", sum[:16]))
+	return localsocket.CityEndpoint("gascity-nudge", legacy, canonical)
 }

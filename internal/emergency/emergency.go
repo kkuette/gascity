@@ -16,6 +16,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 const (
@@ -290,8 +291,11 @@ func writeFileAtomic(finalPath string, data []byte, mode os.FileMode) error {
 	return fmt.Errorf("creating temp spool file after retries in %s: %w", dir, lastErr)
 }
 
+// linkTempFile publishes tmpPath as finalPath, refusing an existing record. It
+// hard-links, or copies exclusively on a filesystem that refuses hard links
+// (see fsys.PublishNew).
 func linkTempFile(tmpPath, finalPath string) error {
-	if err := os.Link(tmpPath, finalPath); err != nil {
+	if err := fsys.PublishNew(tmpPath, finalPath); err != nil {
 		if os.IsExist(err) {
 			return fmt.Errorf("record already exists: %w", err)
 		}

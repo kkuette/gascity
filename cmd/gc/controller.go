@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,15 +112,13 @@ type sessionCircuitResetReply struct {
 // controllerSocketPath returns the local endpoint path for controller commands.
 // It uses the canonical .gc/controller.sock location for short city paths,
 // but falls back to a deterministic short path when that pathname is too
-// close to the platform's endpoint length limit.
+// close to the platform's endpoint length limit, or when GC_LOCAL_SOCKET_DIR
+// moves the city's endpoints off a city directory that cannot hold a socket
+// (see localsocket.DirEnv).
 func controllerSocketPath(cityPath string) string {
 	canonicalCityPath := normalizePathForCompare(cityPath)
 	canonicalLegacy := filepath.Join(canonicalCityPath, ".gc", "controller.sock")
-	if len(canonicalLegacy) <= localsocket.PathLimit {
-		return canonicalLegacy
-	}
-	sum := sha256.Sum256([]byte(canonicalCityPath))
-	return filepath.Join(localsocket.FallbackDir("gascity-controller"), fmt.Sprintf("%x.sock", sum[:16]))
+	return localsocket.CityEndpoint("gascity-controller", canonicalLegacy, canonicalCityPath)
 }
 
 // acquireControllerLock takes an exclusive flock on .gc/controller.lock.
