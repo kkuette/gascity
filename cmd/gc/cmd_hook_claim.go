@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/pathutil"
@@ -2468,13 +2469,67 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	if missing := unresolvedMemberIDs(members); purgeable && len(missing) == len(members) {
 		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
 	}
-	settled, err := workflowInputMembersSettled(members, identityCandidates, func() ([]string, error) {
-		return workflowStepAssignees(graph, rootID)
-	})
+	// The seats are read at most once per verdict, whichever convoy needs them.
+	var workflowSeats []string
+	seatsRead := false
+	seats := func() ([]string, error) {
+		if !seatsRead {
+			assignees, err := workflowStepAssignees(graph, rootID)
+			if err != nil {
+				return nil, err
+			}
+			workflowSeats, seatsRead = assignees, true
+		}
+		return workflowSeats, nil
+	}
+	settled, err := workflowInputMembersSettled(members, identityCandidates, seats)
 	if err != nil || !settled {
 		return pending, err
 	}
+	// The input convoy can be repointed in flight: a workflow that plans its
+	// own work points gc.input_convoy_id at the convoy its drain step runs,
+	// while gc.var.convoy_id keeps the convoy the workflow was launched on.
+	// When the drain finishes, the repointed convoy is all terminal although
+	// the workflow is still running its later steps; only the launch convoy
+	// says whether the requested work is done. A root that was not repointed,
+	// or whose launch convoy cannot be read as live, keeps the verdict above,
+	// so this never makes retirement more likely. Removable once upstream
+	// ships its own fix for the repointed input (upstream issue 9325).
+	live, err := workflowLaunchInputLive(work, root, convoyID, identityCandidates, seats)
+	if err != nil || live {
+		return pending, err
+	}
 	return workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil
+}
+
+// workflowLaunchInputLive reports whether root was launched on a convoy other
+// than its (repointed) input convoy whose resolvable members are not all
+// settled. A root without a distinct launch convoy, or whose launch convoy is
+// missing or has no resolvable member, is not live: absence of evidence never
+// keeps a workflow alive. Read failures are returned.
+func workflowLaunchInputLive(work beads.WorkStore, root beads.Bead, inputConvoyID string, identityCandidates []string, seats func() ([]string, error)) (bool, error) {
+	launchID := strings.TrimSpace(root.Metadata[beadmeta.FormulaVarPrefix+graphv2.ConvoyIDVar])
+	if launchID == "" || launchID == inputConvoyID {
+		return false, nil
+	}
+	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: work}, launchID, true)
+	if err != nil {
+		if errors.Is(err, beads.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("listing launch convoy %s members: %w", launchID, err)
+	}
+	resolved := members[:0:0]
+	for _, m := range members {
+		if !convoy.IsUnresolvedTrackedItem(m) {
+			resolved = append(resolved, m)
+		}
+	}
+	if len(resolved) == 0 {
+		return false, nil
+	}
+	settled, err := workflowInputMembersSettled(resolved, identityCandidates, seats)
+	return !settled, err
 }
 
 // workflowInputMembersSettled reports whether every one of members is
