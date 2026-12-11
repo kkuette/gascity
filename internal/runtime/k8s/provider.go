@@ -78,6 +78,7 @@ type Provider struct {
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
 	probes             probeMemory        // short memory of probe answers that found the session running
+	execs              execCounter        // pod execs run for questions about sessions, per class and question
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -804,8 +805,13 @@ func (p *Provider) Stop(name string) error {
 
 // Interrupt sends Ctrl-C to the tmux session inside the pod.
 func (p *Provider) Interrupt(name string) error {
+	return p.interruptFor(runtime.CallerClassDefault, name)
+}
+
+// interruptFor is Interrupt on behalf of a class of caller.
+func (p *Provider) interruptFor(class, name string) error {
 	defer p.probes.invalidate(name)
-	_ = p.carrier().Interrupt(context.Background(), name) // best-effort
+	_ = p.carrier().Interrupt(execContext(class, execQuestionOther), name) // best-effort
 	return nil
 }
 
@@ -813,7 +819,13 @@ func (p *Provider) Interrupt(name string) error {
 // deleted) with a live tmux session. The pod's status answers a negative
 // without an exec; otherwise one probe asks.
 func (p *Provider) IsRunning(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil, false)
+	return p.runningFor(runtime.CallerClassDefault, name, false)
+}
+
+// runningFor is IsRunning on behalf of a class of caller; fresh skips the
+// probe memory.
+func (p *Provider) runningFor(class, name string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionLiveness), name, nil, fresh)
 	return ok && r.has == 0
 }
 
@@ -821,20 +833,19 @@ func (p *Provider) IsRunning(name string) bool {
 // the answer a caller that acts on it (a verb gated on the session running)
 // needs.
 func (p *Provider) isRunningFresh(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil, true)
-	return ok && r.has == 0
+	return p.runningFor(runtime.CallerClassDefault, name, true)
 }
 
 // ObserveLivenessWithError reports pod and agent-process liveness without
 // collapsing Kubernetes API or pod-exec failures into confirmed absence.
 func (p *Provider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
-	return p.observeLiveness(name, processNames, false)
+	return p.observeLiveness(runtime.CallerClassDefault, name, processNames, false)
 }
 
-// observeLiveness is ObserveLivenessWithError; fresh skips the probe memory
-// (see [Provider.FreshReads]).
-func (p *Provider) observeLiveness(name string, processNames []string, fresh bool) (runtime.Liveness, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), livenessObservationTimeout)
+// observeLiveness is ObserveLivenessWithError on behalf of a class of caller;
+// fresh skips the probe memory (see [Provider.FreshReads]).
+func (p *Provider) observeLiveness(class, name string, processNames []string, fresh bool) (runtime.Liveness, error) {
+	ctx, cancel := context.WithTimeout(execContext(class, execQuestionLiveness), livenessObservationTimeout)
 	defer cancel()
 
 	var names []string
@@ -849,14 +860,19 @@ func (p *Provider) observeLiveness(name string, processNames []string, fresh boo
 // IsAttached reports whether a user terminal is connected to the tmux
 // session inside the pod.
 func (p *Provider) IsAttached(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil, false)
+	return p.attachedFor(runtime.CallerClassDefault, name, false)
+}
+
+// attachedFor is IsAttached on behalf of a class of caller; fresh skips the
+// probe memory.
+func (p *Provider) attachedFor(class, name string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionAttachment), name, nil, fresh)
 	return ok && r.attached()
 }
 
 // isAttachedFresh is IsAttached read from the pod, never from the probe memory.
 func (p *Provider) isAttachedFresh(name string) bool {
-	r, ok := p.askSession(context.Background(), name, nil, true)
-	return ok && r.attached()
+	return p.attachedFor(runtime.CallerClassDefault, name, true)
 }
 
 // IsAttachedWithError implements [runtime.AttachmentObserverWithError]. The
@@ -898,15 +914,20 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		return true
 	}
-	r, ok := p.askSession(context.Background(), name, processNames, false)
+	return p.processAliveFor(runtime.CallerClassDefault, name, processNames, false)
+}
+
+// processAliveFor is ProcessAlive with names on behalf of a class of caller;
+// fresh skips the probe memory.
+func (p *Provider) processAliveFor(class, name string, processNames []string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionProcess), name, processNames, fresh)
 	return ok && r.has == 0 && r.found()
 }
 
 // processAliveFresh is ProcessAlive with names, read from the pod, never from
 // the probe memory.
 func (p *Provider) processAliveFresh(name string, processNames []string) bool {
-	r, ok := p.askSession(context.Background(), name, processNames, true)
-	return ok && r.has == 0 && r.found()
+	return p.processAliveFor(runtime.CallerClassDefault, name, processNames, true)
 }
 
 // Nudge types a message into the tmux session followed by Enter.
@@ -915,7 +936,12 @@ func (p *Provider) processAliveFresh(name string, processNames []string) bool {
 // delivery is a poke whose keystroke echo GetLastActivity discounts (see
 // [Provider.poke]).
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
-	ctx := context.Background()
+	return p.nudgeFor(runtime.CallerClassDefault, name, content)
+}
+
+// nudgeFor is Nudge on behalf of a class of caller.
+func (p *Provider) nudgeFor(class, name string, content []runtime.ContentBlock) error {
+	ctx := execContext(class, execQuestionOther)
 	return p.poke(ctx, name, func() error { return p.carrier().Nudge(ctx, name, content) })
 }
 
@@ -924,7 +950,12 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 // Best-effort on a missing session (contract: no-op), but a genuine
 // transport failure to a live pod is propagated (#4389).
 func (p *Provider) SendKeys(name string, keys ...string) error {
-	ctx := context.Background()
+	return p.sendKeysFor(runtime.CallerClassDefault, name, keys...)
+}
+
+// sendKeysFor is SendKeys on behalf of a class of caller.
+func (p *Provider) sendKeysFor(class, name string, keys ...string) error {
+	ctx := execContext(class, execQuestionOther)
 	if err := p.poke(ctx, name, func() error { return p.carrier().SendKeys(ctx, name, keys...) }); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		return err
 	}
@@ -966,12 +997,12 @@ func (p *Provider) RunLive(_ string, _ runtime.Config) error {
 
 // SetMeta stores a key-value pair in the tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
-	ctx := context.Background()
+	ctx := execContext(runtime.CallerClassDefault, execQuestionMeta)
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
+	_, _ = p.execInSession(ctx, podName,
 		[]string{"tmux", "set-environment", "-t", tmuxSession, key, value}, nil)
 	return nil
 }
@@ -980,7 +1011,12 @@ func (p *Provider) SetMeta(name, key, value string) error {
 // keys (isPodIdentityKey) are read from the serving pod's spec first, with
 // that pod's tmux environment as the fallback (getPodIdentityMeta).
 func (p *Provider) GetMeta(name, key string) (string, error) {
-	ctx := context.Background()
+	return p.getMetaFor(runtime.CallerClassDefault, name, key)
+}
+
+// getMetaFor is GetMeta on behalf of a class of caller.
+func (p *Provider) getMetaFor(class, name, key string) (string, error) {
+	ctx := execContext(class, execQuestionMeta)
 	if isPodIdentityKey(key) {
 		return p.getPodIdentityMeta(ctx, name, key)
 	}
@@ -988,7 +1024,7 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 	if err != nil {
 		return "", nil
 	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
+	output, err := p.execInSession(ctx, podName,
 		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
 	if err != nil {
 		return "", nil
@@ -1027,7 +1063,7 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
+	output, err := p.execInSession(ctx, pod.Name,
 		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
@@ -1088,19 +1124,24 @@ func firstRunningPod(pods []corev1.Pod) *corev1.Pod {
 
 // RemoveMeta removes a metadata key from the tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
-	ctx := context.Background()
+	ctx := execContext(runtime.CallerClassDefault, execQuestionMeta)
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
+	_, _ = p.execInSession(ctx, podName,
 		[]string{"tmux", "set-environment", "-t", tmuxSession, "-u", key}, nil)
 	return nil
 }
 
 // Peek captures the last N lines of tmux pane output (best-effort: empty on failure).
 func (p *Provider) Peek(name string, lines int) (string, error) {
-	ctx := context.Background()
+	return p.peekFor(runtime.CallerClassDefault, name, lines)
+}
+
+// peekFor is Peek on behalf of a class of caller.
+func (p *Provider) peekFor(class, name string, lines int) (string, error) {
+	ctx := execContext(class, execQuestionPeek)
 	pod, verdict, err := p.servingPod(ctx, name)
 	if err != nil || !verdict.canExec() {
 		return "", nil
@@ -1152,15 +1193,20 @@ func (p *Provider) ListRunningShared() bool { return true }
 // pinned at creation/attach time for a detached session and does not advance
 // when the agent prints output.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	r, _ := p.askSession(context.Background(), name, nil, false)
+	return p.activityFor(runtime.CallerClassDefault, name, false)
+}
+
+// activityFor is GetLastActivity on behalf of a class of caller; fresh skips
+// the probe memory.
+func (p *Provider) activityFor(class, name string, fresh bool) (time.Time, error) {
+	r, _ := p.askSession(execContext(class, execQuestionActivity), name, nil, fresh)
 	return p.pokes.Discount(name, r.activity(), p.clock()), nil
 }
 
 // lastActivityFresh is GetLastActivity read from the pod, never from the probe
 // memory.
 func (p *Provider) lastActivityFresh(name string) (time.Time, error) {
-	r, _ := p.askSession(context.Background(), name, nil, true)
-	return p.pokes.Discount(name, r.activity(), p.clock()), nil
+	return p.activityFor(runtime.CallerClassDefault, name, true)
 }
 
 // rawActivity reads the session's raw activity clock, the newest
@@ -1175,8 +1221,13 @@ func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
 func (p *Provider) ClearScrollback(name string) error {
+	return p.clearScrollbackFor(runtime.CallerClassDefault, name)
+}
+
+// clearScrollbackFor is ClearScrollback on behalf of a class of caller.
+func (p *Provider) clearScrollbackFor(class, name string) error {
 	defer p.probes.invalidate(name)
-	_ = p.carrier().ClearScrollback(context.Background(), name) // best-effort
+	_ = p.carrier().ClearScrollback(execContext(class, execQuestionOther), name) // best-effort
 	return nil
 }
 
@@ -1314,7 +1365,7 @@ func (x pinnedPod) Exec(ctx context.Context, _ string, argv []string) ([]byte, i
 // execInSessionPod runs argv in podName's "agent" container with the result
 // shape [runtime.ExecProvider] defines.
 func (p *Provider) execInSessionPod(ctx context.Context, podName string, argv []string) ([]byte, int, error) {
-	out, err := p.ops.execInPod(ctx, podName, "agent", argv, nil)
+	out, err := p.execInSession(ctx, podName, argv, nil)
 	if err != nil {
 		var exitErr execerr.ExitError
 		if errors.As(err, &exitErr) && exitErr.Exited() {

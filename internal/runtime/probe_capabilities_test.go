@@ -89,3 +89,87 @@ func TestFreshReadsForResolvesTheLeafView(t *testing.T) {
 		t.Fatalf("views asked = %d, want 2", leaf.views)
 	}
 }
+
+// countingProvider reports fixed exec totals and serves a class view of itself.
+type countingProvider struct {
+	*runtime.Fake
+	counts map[string]uint64
+	class  string
+}
+
+func (c *countingProvider) ExecCounts() map[string]uint64 { return c.counts }
+
+func (c *countingProvider) CallerView(class string) runtime.Provider {
+	view := *c
+	view.class = class
+	return &view
+}
+
+// backends makes a provider a composite of the given leaves, as hybrid and
+// auto are.
+type backends struct {
+	runtime.Provider
+	leaves []runtime.Provider
+}
+
+func (b backends) Backends() []runtime.Backend {
+	out := make([]runtime.Backend, len(b.leaves))
+	for i, leaf := range b.leaves {
+		out[i] = runtime.Backend{Label: "leaf", Provider: leaf}
+	}
+	return out
+}
+
+func TestCallerViewFallsBackToSameProvider(t *testing.T) {
+	plain := runtime.NewFake()
+	if got := runtime.CallerView(nil, runtime.CallerClassAPI); got != nil {
+		t.Fatalf("nil provider: got %v, want nil", got)
+	}
+	if got := runtime.CallerView(plain, runtime.CallerClassAPI); got != runtime.Provider(plain) {
+		t.Fatalf("provider without the capability: got %T, want the provider itself", got)
+	}
+	// A composite is not copied: its leaves are not looked through.
+	leaf := &countingProvider{Fake: runtime.NewFake()}
+	composite := backends{Provider: plain, leaves: []runtime.Provider{leaf}}
+	if got := runtime.CallerView(composite, runtime.CallerClassAPI); got.(backends).leaves[0] != runtime.Provider(leaf) {
+		t.Fatalf("composite: got %T, want the composite itself", got)
+	}
+	view, ok := runtime.CallerView(leaf, runtime.CallerClassAPI).(*countingProvider)
+	if !ok || view.class != runtime.CallerClassAPI {
+		t.Fatalf("provider with the capability: got %T, want its API view", view)
+	}
+}
+
+func TestExecCountsOfSumsTheLeaves(t *testing.T) {
+	plain := runtime.NewFake()
+	if got := runtime.ExecCountsOf(nil); got != nil {
+		t.Fatalf("nil provider: got %v, want nil", got)
+	}
+	if got := runtime.ExecCountsOf(plain); got != nil {
+		t.Fatalf("provider that does not count: got %v, want nil", got)
+	}
+
+	a := &countingProvider{Fake: runtime.NewFake(), counts: map[string]uint64{"api.liveness": 2, "default.peek": 1}}
+	b := &countingProvider{Fake: runtime.NewFake(), counts: map[string]uint64{"api.liveness": 3}}
+	if got := runtime.ExecCountsOf(a); got["api.liveness"] != 2 || got["default.peek"] != 1 || len(got) != 2 {
+		t.Fatalf("a counting provider: got %v, want its own totals", got)
+	}
+
+	// A composite is read at its leaves, nested ones included, and leaves that
+	// do not count add nothing.
+	nested := backends{Provider: plain, leaves: []runtime.Provider{b, plain}}
+	outer := backends{Provider: plain, leaves: []runtime.Provider{a, nested}}
+	got := runtime.ExecCountsOf(outer)
+	if got["api.liveness"] != 5 || got["default.peek"] != 1 || len(got) != 2 {
+		t.Fatalf("composite: got %v, want api.liveness=5 default.peek=1", got)
+	}
+	// The totals are copies: summing must not write into a leaf's own map.
+	if a.counts["api.liveness"] != 2 {
+		t.Fatalf("summing changed a leaf's totals: %v", a.counts)
+	}
+
+	// A composite none of whose leaves counts reports nothing.
+	if got := runtime.ExecCountsOf(backends{Provider: plain, leaves: []runtime.Provider{plain}}); got != nil {
+		t.Fatalf("composite of providers that do not count: got %v, want nil", got)
+	}
+}

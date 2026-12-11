@@ -1510,7 +1510,7 @@ func (cr *CityRuntime) tick(
 			if p.completed {
 				completion = TraceCompletionCompleted
 			}
-			p.trace.end(completion, traceRecordPayload{"phase": "tick", "trigger": traceTrigger})
+			p.trace.end(completion, tickEndPayload(cr.sp, traceTrigger))
 		}
 	}()
 	// Under v2 every maintenance tick, however it ends, records the pass.
@@ -5258,6 +5258,22 @@ func reportStandaloneRigStoreFailures(stores map[string]beads.Store, failures []
 		fmt.Fprintf(stderr, "gc supervisor: rig bead store %q: %v\n", f.rig, f.err) //nolint:errcheck // best-effort stderr
 	}
 	return stores
+}
+
+// tickEndPayload is the payload of a pass's end-of-pass trace record. When the
+// session provider counts the pod execs its probes cost (see
+// [runtime.ExecCountReporter]) it carries them as "runtime_exec_counts": the
+// cumulative totals since the provider was built, keyed "class.question", read
+// as the difference between two passes. The field is always there for a
+// counting provider (a composite's leaves are summed), whether or not a trace
+// is armed: the end-of-pass record is the always-on cycle result. No log line
+// is added.
+func tickEndPayload(sp runtime.Provider, trigger string) traceRecordPayload {
+	payload := traceRecordPayload{"phase": "tick", "trigger": trigger}
+	if counts := runtime.ExecCountsOf(sp); counts != nil {
+		payload["runtime_exec_counts"] = counts
+	}
+	return payload
 }
 
 func (cr *CityRuntime) beginTraceCycle(trigger, detail string, sessionBeads *sessionBeadSnapshot) *sessionReconcilerTraceCycle {

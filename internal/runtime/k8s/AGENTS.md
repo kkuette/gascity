@@ -218,6 +218,29 @@ invariants when touching it:
     gets "unknown" when it expires, which does not cancel the probe.
   - **Never keep a route's answer.** The memory is per session; a list built
     from it has no slow shared mode.
+- **Execs are counted, per question and per class of caller** (`probe_count.go`).
+  Every exec on a probe path goes through `Provider.execInSession`, the one
+  place that counts; the count is under `class.question` (`api.liveness`,
+  `default.peek`, ...), with the questions `liveness`, `activity`,
+  `attachment`, `process`, `peek`, `meta` and `other` (the driving verbs and
+  untagged execs). A probe is counted once, under the question of the caller
+  that started it, never for the callers that joined it or were served from the
+  memory. Keep these invariants:
+  - **The tag travels in the context** (`execContext`), so the probe a caller
+    starts is counted for it although it runs detached. A new probe-path exec
+    calls `execInSession`, not `ops.execInPod`; start-up, staging and relaunch
+    are not questions about a session and stay uncounted.
+  - **The class is the provider view's.** `seamBackedProvider.CallerView(class)`
+    is a copy of the same concrete type (every capability assertion still
+    holds) over the same `raw`, so the memory and the counters are shared; the
+    `FreshReads` view keeps its class. A new method on the seam-backed provider
+    passes `s.class` to the raw `...For(class, ...)` form, never the plain
+    method, or its execs fall under `default`.
+  - **Exposure is one field, no log line.** `runtime.ExecCountReporter` gives
+    cumulative totals; `cmd/gc` adds them to the end-of-pass trace record as
+    `runtime_exec_counts` (always, armed trace or not). Read a window as the
+    difference of two passes. A composite (hybrid, auto) is read at its leaves
+    but not copied: through one, the API's calls are counted as `default`.
 - `fakeK8sOps` plays the script: it answers `sh -s` by asking its configured
   answers for each `tmux` and `pgrep` command, so a test that configures
   `tmux has-session` still works. A test that configures the answer of

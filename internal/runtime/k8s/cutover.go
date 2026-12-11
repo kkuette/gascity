@@ -16,6 +16,10 @@ import (
 type seamBackedProvider struct {
 	runtime.Provider
 	raw *Provider
+	// class is the class of caller this view of the provider serves (see
+	// [runtime.CallerView]); the pod execs its calls cost are counted under it.
+	// Empty is the default class.
+	class string
 }
 
 var (
@@ -23,6 +27,8 @@ var (
 	_ runtime.LivenessObserverWithError   = (*seamBackedProvider)(nil)
 	_ runtime.AttachmentObserverWithError = (*seamBackedProvider)(nil)
 	_ runtime.FreshReader                 = (*seamBackedProvider)(nil)
+	_ runtime.CallerClassViewer           = (*seamBackedProvider)(nil)
+	_ runtime.ExecCountReporter           = (*seamBackedProvider)(nil)
 	_ runtime.SleepCapabilityProvider     = (*seamBackedProvider)(nil)
 	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
 	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
@@ -60,7 +66,7 @@ func newSeamBacked(raw *Provider) *seamBackedProvider {
 // IsRunning/ProcessAlive methods, which would turn a transient exec failure
 // into a false zombie observation.
 func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
-	return s.raw.ObserveLivenessWithError(name, processNames)
+	return s.raw.observeLiveness(s.class, name, processNames, false)
 }
 
 // The methods below answer each question straight from raw. The generic seam
@@ -73,33 +79,33 @@ func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames 
 // IsRunning reports whether the session has a running pod with a live tmux
 // session: one has-session exec.
 func (s *seamBackedProvider) IsRunning(name string) bool {
-	return s.raw.IsRunning(name)
+	return s.raw.runningFor(s.class, name, false)
 }
 
 // IsAttached reports whether a client is attached to the session's tmux. It is
 // false for a session that is not running, because display-message fails when
 // tmux is gone, as the adapter's IsRunning gate did.
 func (s *seamBackedProvider) IsAttached(name string) bool {
-	return s.raw.IsAttached(name)
+	return s.raw.attachedFor(s.class, name, false)
 }
 
 // GetLastActivity reads the session's window activity less the keystroke echo of
 // gc's own pokes (see [Provider.poke]), which raw.GetLastActivity discounts.
 func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
-	return s.raw.GetLastActivity(name)
+	return s.raw.activityFor(s.class, name, false)
 }
 
 // IsAttachedWithError is IsAttached read from the pod, never from the probe
 // memory: the callers of this capability hold a destructive action on it. The
 // adapter path answered (IsAttached, nil), and so does this.
 func (s *seamBackedProvider) IsAttachedWithError(name string) (bool, error) {
-	return s.raw.IsAttachedWithError(name)
+	return s.raw.attachedFor(s.class, name, true), nil
 }
 
 // FreshReads implements [runtime.FreshReader]: the provider with the reads a
 // decision rests on taken from the pod, never from the probe memory.
 func (s *seamBackedProvider) FreshReads() runtime.Provider {
-	return freshView{Provider: s, raw: s.raw, seamed: true}
+	return freshView{Provider: s, raw: s.raw, class: s.class, seamed: true}
 }
 
 // ProcessAlive keeps the adapter's meaning: tmux is running AND, when names are
@@ -110,15 +116,15 @@ func (s *seamBackedProvider) FreshReads() runtime.Provider {
 // second exec.
 func (s *seamBackedProvider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
-		return s.raw.IsRunning(name)
+		return s.raw.runningFor(s.class, name, false)
 	}
-	return s.raw.ProcessAlive(name, processNames)
+	return s.raw.processAliveFor(s.class, name, processNames, false)
 }
 
 // Peek captures the last lines of pane output: empty, with no error, when the
 // session is absent or the capture fails, as the adapter answered.
 func (s *seamBackedProvider) Peek(name string, lines int) (string, error) {
-	return s.raw.Peek(name, lines)
+	return s.raw.peekFor(s.class, name, lines)
 }
 
 // Stop deletes the session's pods. The adapter's Attachment.Close, which it
@@ -131,38 +137,68 @@ func (s *seamBackedProvider) Stop(name string) error {
 // that is not running, so each is gated on one fresh has-session. The gate is
 // read from the pod and never from a memory: served stale, it would make a
 // verb aimed at a session that just died fail where the adapter returned nil.
-// They read through [Provider.isRunningFresh].
+// They read through [Provider.runningFor] with fresh set.
 
 // Nudge delivers content as input to a running session.
 func (s *seamBackedProvider) Nudge(name string, content []runtime.ContentBlock) error {
-	if !s.raw.isRunningFresh(name) {
+	if !s.raw.runningFor(s.class, name, true) {
 		return nil
 	}
-	return s.raw.Nudge(name, content)
+	return s.raw.nudgeFor(s.class, name, content)
 }
 
 // SendKeys sends keystrokes to a running session.
 func (s *seamBackedProvider) SendKeys(name string, keys ...string) error {
-	if !s.raw.isRunningFresh(name) {
+	if !s.raw.runningFor(s.class, name, true) {
 		return nil
 	}
-	return s.raw.SendKeys(name, keys...)
+	return s.raw.sendKeysFor(s.class, name, keys...)
 }
 
 // Interrupt sends Ctrl-C to a running session.
 func (s *seamBackedProvider) Interrupt(name string) error {
-	if !s.raw.isRunningFresh(name) {
+	if !s.raw.runningFor(s.class, name, true) {
 		return nil
 	}
-	return s.raw.Interrupt(name)
+	return s.raw.interruptFor(s.class, name)
 }
 
 // ClearScrollback clears the scrollback of a running session.
 func (s *seamBackedProvider) ClearScrollback(name string) error {
-	if !s.raw.isRunningFresh(name) {
+	if !s.raw.runningFor(s.class, name, true) {
 		return nil
 	}
-	return s.raw.ClearScrollback(name)
+	return s.raw.clearScrollbackFor(s.class, name)
+}
+
+// GetMeta reads a metadata value from the session, as the adapter's did (it
+// delegated straight to the raw provider), with the exec counted under this
+// view's class.
+func (s *seamBackedProvider) GetMeta(name, key string) (string, error) {
+	return s.raw.getMetaFor(s.class, name, key)
+}
+
+// CallerView implements [runtime.CallerClassViewer]: a copy of the provider
+// that is the same concrete type, with the same raw provider and so the same
+// probe memory and counters, whose calls are counted under class. Every
+// capability assertion that holds on the provider holds on the copy. An empty
+// or unknown class is the default one, for which the provider itself serves.
+func (s *seamBackedProvider) CallerView(class string) runtime.Provider {
+	if classIndex(class) == 0 {
+		class = runtime.CallerClassDefault
+	}
+	if class == s.class || (class == runtime.CallerClassDefault && s.class == "") {
+		return s
+	}
+	view := *s
+	view.class = class
+	return &view
+}
+
+// ExecCounts implements [runtime.ExecCountReporter] with the raw provider's
+// totals, which every class view shares.
+func (s *seamBackedProvider) ExecCounts() map[string]uint64 {
+	return s.raw.ExecCounts()
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).

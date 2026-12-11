@@ -2365,6 +2365,7 @@ go_test(
         "route_recovery_test.go",
         "routed_rows_manifest_test.go",
         "run_cancel_bd_calls_test.go",
+        "runtime_exec_counts_test.go",
         "runtime_inventory_activity_test.go",
         "runtime_inventory_differential_test.go",
         "runtime_inventory_exec_test.go",

@@ -309,7 +309,7 @@ func parseProbe(out string, nproc int) (podProbe, error) {
 // shell exited non-zero or the output does not parse; none of those is ever
 // read as an absence.
 func (p *Provider) probeSession(ctx context.Context, pod *corev1.Pod, names []string) (podProbe, error) {
-	out, err := p.ops.execInPod(ctx, pod.Name, "agent", []string{"sh", "-s"}, strings.NewReader(probeScript(names)))
+	out, err := p.execInSession(ctx, pod.Name, []string{"sh", "-s"}, strings.NewReader(probeScript(names)))
 	if err != nil {
 		return podProbe{}, fmt.Errorf("probing pod %s: %w", pod.Name, err)
 	}

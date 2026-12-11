@@ -59,3 +59,87 @@ func FreshReadsFor(sp Provider, name string) Provider {
 	}
 	return sp
 }
+
+// The classes of caller a provider can count its pod probes for. The class of a
+// call is the one of the provider view it was made through ([CallerView]); a
+// provider that does not know a class counts it as the default one.
+const (
+	// CallerClassDefault is every caller that was not given another class: the
+	// reconciler, the lanes, the CLI.
+	CallerClassDefault = "default"
+	// CallerClassAPI is the HTTP API, which reads its provider through
+	// the controller state's SessionProvider.
+	CallerClassAPI = "api"
+)
+
+// CallerClassViewer is an optional capability for providers that count what
+// their probes cost per class of caller. CallerView returns a view of the same
+// provider, of the same concrete type so that every other capability it has
+// still holds, that shares its state (memory, counters) and whose calls are
+// counted under class.
+//
+// No provider is obliged to implement it.
+type CallerClassViewer interface {
+	CallerView(class string) Provider
+}
+
+// CallerView returns the view of sp whose calls are counted under class, or sp
+// itself, unchanged, when sp is nil or does not implement [CallerClassViewer].
+// It does not look through a [Router]: a composite (auto, hybrid) is not
+// copied, so a city served through one counts every call under the default
+// class.
+func CallerView(sp Provider, class string) Provider {
+	if viewer, ok := sp.(CallerClassViewer); ok {
+		if view := viewer.CallerView(class); view != nil {
+			return view
+		}
+	}
+	return sp
+}
+
+// ExecCountReporter is an optional capability for providers that count the
+// pod execs their probes cost. ExecCounts returns the cumulative totals since
+// the provider was built, keyed "class.question" ("api.liveness",
+// "default.peek"); a key with no exec yet may be left out. A reader takes the
+// difference between two readings.
+type ExecCountReporter interface {
+	ExecCounts() map[string]uint64
+}
+
+// ExecCountsOf returns the exec totals of sp: its own when it reports them,
+// else the sum over the leaf backends of a composite ([BackendsProvider], walked
+// to the leaves, as auto and hybrid are), by key. It returns nil when no
+// provider on the way reports any, so a city whose providers do not count
+// carries no field.
+func ExecCountsOf(sp Provider) map[string]uint64 {
+	var total map[string]uint64
+	collectExecCounts(sp, &total, 0)
+	return total
+}
+
+// maxCompositeDepth bounds the walk of nested composites.
+const maxCompositeDepth = 8
+
+func collectExecCounts(sp Provider, total *map[string]uint64, depth int) {
+	if sp == nil || depth > maxCompositeDepth {
+		return
+	}
+	if reporter, ok := sp.(ExecCountReporter); ok {
+		counts := reporter.ExecCounts()
+		if counts == nil {
+			return
+		}
+		if *total == nil {
+			*total = make(map[string]uint64, len(counts))
+		}
+		for k, v := range counts {
+			(*total)[k] += v
+		}
+		return
+	}
+	if composite, ok := sp.(BackendsProvider); ok {
+		for _, b := range composite.Backends() {
+			collectExecCounts(b.Provider, total, depth+1)
+		}
+	}
+}

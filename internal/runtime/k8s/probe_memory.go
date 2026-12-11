@@ -324,6 +324,9 @@ func restrictProbe(r podProbe, from, to []string) podProbe {
 type freshView struct {
 	runtime.Provider
 	raw *Provider
+	// class is the class of caller the view reads for (see [runtime.CallerView]);
+	// its execs are counted under it.
+	class string
 	// seamed is true when the wrapped provider is the seam-backed one, whose
 	// ProcessAlive without names is IsRunning (see [seamBackedProvider.ProcessAlive]).
 	seamed bool
@@ -337,21 +340,21 @@ var (
 
 // IsRunning reports whether the session has a serving pod with a live tmux,
 // read from the pod.
-func (v freshView) IsRunning(name string) bool { return v.raw.isRunningFresh(name) }
+func (v freshView) IsRunning(name string) bool { return v.raw.runningFor(v.class, name, true) }
 
 // IsAttached reports whether exactly one client is attached, read from the pod.
-func (v freshView) IsAttached(name string) bool { return v.raw.isAttachedFresh(name) }
+func (v freshView) IsAttached(name string) bool { return v.raw.attachedFor(v.class, name, true) }
 
 // IsAttachedWithError is IsAttached, with the nil error the provider has
 // always answered.
 func (v freshView) IsAttachedWithError(name string) (bool, error) {
-	return v.raw.isAttachedFresh(name), nil
+	return v.raw.attachedFor(v.class, name, true), nil
 }
 
 // GetLastActivity reads the window activity from the pod, less gc's own
 // keystroke echo.
 func (v freshView) GetLastActivity(name string) (time.Time, error) {
-	return v.raw.lastActivityFresh(name)
+	return v.raw.activityFor(v.class, name, true)
 }
 
 // ProcessAlive keeps the meaning of the provider it wraps: without names the
@@ -360,16 +363,16 @@ func (v freshView) GetLastActivity(name string) (time.Time, error) {
 func (v freshView) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		if v.seamed {
-			return v.raw.isRunningFresh(name)
+			return v.raw.runningFor(v.class, name, true)
 		}
 		return true
 	}
-	return v.raw.processAliveFresh(name, processNames)
+	return v.raw.processAliveFor(v.class, name, processNames, true)
 }
 
 // ObserveLivenessWithError is the three-valued liveness read, taken from the pod.
 func (v freshView) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
-	return v.raw.observeLiveness(name, processNames, true)
+	return v.raw.observeLiveness(v.class, name, processNames, true)
 }
 
 // FreshReads implements [runtime.FreshReader].
