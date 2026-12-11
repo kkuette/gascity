@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -100,7 +101,13 @@ func (r *realK8sOps) execInPod(ctx context.Context, pod, container string, cmd [
 
 // fakeK8sOps is an in-memory test double with spy capabilities.
 // Records all calls for assertions and returns configurable results.
+//
+// The mutex guards calls, pods, execOutput and execErr so tests can drive the
+// provider from several goroutines under -race. Tests that read or write those
+// fields directly do so from a single goroutine, before or after the calls
+// under test. The mutex is never held while execFunc runs.
 type fakeK8sOps struct {
+	mu    sync.Mutex
 	pods  map[string]*corev1.Pod
 	calls []fakeCall
 
@@ -132,11 +139,44 @@ func newFakeK8sOps() *fakeK8sOps {
 }
 
 func (f *fakeK8sOps) record(method, pod string, cmd []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{method: method, pod: pod, cmd: cmd})
+}
+
+// execCount returns how many execInPod calls the fake has recorded.
+func (f *fakeK8sOps) execCount() int {
+	return f.execCountBy()
+}
+
+// execCountBy returns how many recorded execInPod calls run a command whose
+// leading arguments equal prefix. With no prefix it counts every execInPod call.
+func (f *fakeK8sOps) execCountBy(prefix ...string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c.method != "execInPod" || len(c.cmd) < len(prefix) {
+			continue
+		}
+		match := true
+		for i, want := range prefix {
+			if c.cmd[i] != want {
+				match = false
+				break
+			}
+		}
+		if match {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeK8sOps) createPod(_ context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 	f.record("createPod", pod.Name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
@@ -148,6 +188,8 @@ func (f *fakeK8sOps) createPod(_ context.Context, pod *corev1.Pod) (*corev1.Pod,
 
 func (f *fakeK8sOps) getPod(_ context.Context, name string) (*corev1.Pod, error) {
 	f.record("getPod", name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -160,6 +202,8 @@ func (f *fakeK8sOps) getPod(_ context.Context, name string) (*corev1.Pod, error)
 
 func (f *fakeK8sOps) deletePod(_ context.Context, name string, _ int64) error {
 	f.record("deletePod", name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -168,6 +212,8 @@ func (f *fakeK8sOps) deletePod(_ context.Context, name string, _ int64) error {
 }
 
 func (f *fakeK8sOps) listPods(_ context.Context, selector string, fieldSelector string) ([]corev1.Pod, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{method: "listPods", selector: selector})
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -190,15 +236,20 @@ func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []s
 			call.stdin = string(data)
 		}
 	}
+	f.mu.Lock()
 	f.calls = append(f.calls, call)
-	if f.execFunc != nil {
-		return f.execFunc(pod, cmd)
-	}
+	execFunc := f.execFunc
 	key := execKey(pod, cmd)
-	if err, ok := f.execErr[key]; ok {
+	err, errOK := f.execErr[key]
+	out, outOK := f.execOutput[key]
+	f.mu.Unlock()
+	if execFunc != nil {
+		return execFunc(pod, cmd)
+	}
+	if errOK {
 		return "", err
 	}
-	if out, ok := f.execOutput[key]; ok {
+	if outOK {
 		return out, nil
 	}
 	return "", nil
@@ -207,6 +258,8 @@ func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []s
 // setExecResult configures the fake to return specific output for a pod+cmd combo.
 // Clears any conflicting entry in the other map.
 func (f *fakeK8sOps) setExecResult(pod string, cmd []string, output string, err error) { //nolint:unparam // pod varies by caller context
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	key := execKey(pod, cmd)
 	if err != nil {
 		f.execErr[key] = err

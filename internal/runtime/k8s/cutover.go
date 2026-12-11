@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -42,8 +43,14 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 	for _, opt := range opts {
 		opt(raw)
 	}
+	return newSeamBacked(raw), nil
+}
+
+// newSeamBacked wraps raw in the production seam-backed provider. It is the one
+// construction path: NewSeamBackedWithConfig and the tests both go through it.
+func newSeamBacked(raw *Provider) *seamBackedProvider {
 	rt, tp := raw.Seams()
-	return &seamBackedProvider{Provider: runtime.NewProviderFromSeams(rt, tp), raw: raw}, nil
+	return &seamBackedProvider{Provider: runtime.NewProviderFromSeams(rt, tp), raw: raw}
 }
 
 // ObserveLivenessWithError preserves Kubernetes probe uncertainty across the
@@ -52,6 +59,93 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 // into a false zombie observation.
 func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
 	return s.raw.ObserveLivenessWithError(name, processNames)
+}
+
+// The methods below answer each question straight from raw. The generic seam
+// adapter re-resolves the session on every call (Runtime.Open then Transport.Open,
+// each a has-session exec in a pod) and Attachment.Observe always reads activity,
+// process and attachment together, so one question cost up to four pod execs.
+// Every override returns the value the adapter path returned, for one exec (the
+// question's own) or, for a driving verb, one fresh has-session gate.
+
+// IsRunning reports whether the session has a running pod with a live tmux
+// session: one has-session exec.
+func (s *seamBackedProvider) IsRunning(name string) bool {
+	return s.raw.IsRunning(name)
+}
+
+// IsAttached reports whether a client is attached to the session's tmux. It is
+// false for a session that is not running, because display-message fails when
+// tmux is gone, as the adapter's IsRunning gate did.
+func (s *seamBackedProvider) IsAttached(name string) bool {
+	return s.raw.IsAttached(name)
+}
+
+// GetLastActivity reads the session's window activity less the keystroke echo of
+// gc's own pokes (see [Provider.poke]), which raw.GetLastActivity discounts.
+func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
+	return s.raw.GetLastActivity(name)
+}
+
+// ProcessAlive keeps the adapter's meaning: tmux is running AND, when names are
+// given, one of them is found. Without names that is IsRunning, where the bare
+// Provider.ProcessAlive answers true without reading the pod; with names the
+// tmux gate stays, since the bare provider's pgrep alone would turn true for a
+// dead tmux.
+func (s *seamBackedProvider) ProcessAlive(name string, processNames []string) bool {
+	if len(processNames) == 0 {
+		return s.raw.IsRunning(name)
+	}
+	return s.raw.IsRunning(name) && s.raw.ProcessAlive(name, processNames)
+}
+
+// Peek captures the last lines of pane output: empty, with no error, when the
+// session is absent or the capture fails, as the adapter answered.
+func (s *seamBackedProvider) Peek(name string, lines int) (string, error) {
+	return s.raw.Peek(name, lines)
+}
+
+// Stop deletes the session's pods. The adapter's Attachment.Close, which it
+// opened two has-session execs to reach, is a no-op for k8s.
+func (s *seamBackedProvider) Stop(name string) error {
+	return s.raw.Stop(name)
+}
+
+// Nudge, SendKeys, Interrupt and ClearScrollback are no-ops (nil) for a session
+// that is not running, so each is gated on one fresh has-session. The gate is
+// read from the pod and never from a memory: served stale, it would make a
+// verb aimed at a session that just died fail where the adapter returned nil.
+
+// Nudge delivers content as input to a running session.
+func (s *seamBackedProvider) Nudge(name string, content []runtime.ContentBlock) error {
+	if !s.raw.IsRunning(name) {
+		return nil
+	}
+	return s.raw.Nudge(name, content)
+}
+
+// SendKeys sends keystrokes to a running session.
+func (s *seamBackedProvider) SendKeys(name string, keys ...string) error {
+	if !s.raw.IsRunning(name) {
+		return nil
+	}
+	return s.raw.SendKeys(name, keys...)
+}
+
+// Interrupt sends Ctrl-C to a running session.
+func (s *seamBackedProvider) Interrupt(name string) error {
+	if !s.raw.IsRunning(name) {
+		return nil
+	}
+	return s.raw.Interrupt(name)
+}
+
+// ClearScrollback clears the scrollback of a running session.
+func (s *seamBackedProvider) ClearScrollback(name string) error {
+	if !s.raw.IsRunning(name) {
+		return nil
+	}
+	return s.raw.ClearScrollback(name)
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).
