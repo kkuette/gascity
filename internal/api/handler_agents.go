@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/agent"
@@ -383,163 +382,33 @@ func rigTemplateInstance(cfg *config.City, name string) (template, rig string, o
 	return instance.QualifiedName(), rig, true
 }
 
+// findActiveBeadForAssignees returns the ID of the first in_progress bead
+// assigned to the given identities using the cached active snapshot. If rig is
+// non-empty, only that rig's store is searched; otherwise all stores are
+// searched. A store only rigs suspended by effective state reach is never
+// searched (activeBeadSearchScope). Returns "" if no match.
+func (s *Server) findActiveBeadForAssignees(rig string, assignees ...string) string {
+	return s.findActiveBeadForAssigneesWithFreshness(rig, false, assignees...)
+}
+
 // findLiveActiveBeadForAssignees returns the ID of the first in_progress bead
 // assigned to the given identities, bypassing the cache. Use this on
 // lower-frequency detail views where external reassignment freshness matters.
-// It returns the in_progress bead of the highest-priority identity: identity
-// order first, then store order, then newest first within a store. A store
-// only rigs suspended by effective state reach is never searched
-// (activeBeadSearchScope).
-//
-// A list view must use activeBeadIndex instead, which reads each store once
-// for the whole list.
+// A store only rigs suspended by effective state reach is never searched.
 func (s *Server) findLiveActiveBeadForAssignees(rig string, assignees ...string) string {
+	return s.findActiveBeadForAssigneesWithFreshness(rig, true, assignees...)
+}
+
+// findActiveBeadForAssigneesWithFreshness returns the in_progress bead of the
+// highest-priority identity: identity order first, then store order, then
+// newest first within a store. Cached reads use a targeted ListQuery with
+// Limit=1 per identity and store, stopping at the first match; live reads go
+// through findLiveActiveBeadInStores. Both read only the stores
+// activeBeadSearchScope picks.
+func (s *Server) findActiveBeadForAssigneesWithFreshness(rig string, live bool, assignees ...string) string {
 	stores, rigNames := activeBeadSearchScope(workStoresByName(s.state.Stores(), s.state.CityName()), s.loadCacheColdRigs(), rig)
-	return findLiveActiveBeadInStores(stores, rigNames, uniqueAssignees(assignees))
-}
-
-// activeBeadFinder answers "which in_progress bead does one of these
-// identities hold?" There are two kinds. A list builds ONE activeBeadIndex
-// per request and shares it across every row. A single-item view that must
-// see external reassignment at once uses liveActiveBeadFinder.
-type activeBeadFinder interface {
-	lookup(rig string, assignees ...string) string
-}
-
-// liveActiveBeadFinder reads the bead stores fresh on every lookup.
-type liveActiveBeadFinder struct{ s *Server }
-
-func (f liveActiveBeadFinder) lookup(rig string, assignees ...string) string {
-	return f.s.findLiveActiveBeadForAssignees(rig, assignees...)
-}
-
-// activeBeadIndex answers "which in_progress bead does this assignee hold?"
-// for every row of one list request. It reads each physical bead store at
-// most once, the first time a row's search reaches that store, and keeps the
-// answer for the rest of the request. It searches the stores a per-row lookup
-// would (activeBeadSearchScope): a store only rigs suspended by effective
-// state reach is never read.
-//
-// Do not go back to one query per row: that cost one store read per identity
-// per store per row, so a list took longer with every rig of the city.
-//
-// It is safe to call from many goroutines at once.
-type activeBeadIndex struct {
-	s *Server
-
-	scopeOnce sync.Once
-	all       map[string]beads.WorkStore
-	cold      map[string]bool
-
-	mu     sync.Mutex
-	scopes map[string]activeBeadScope // by the rig a lookup is scoped to
-	reads  map[string]*storeActiveBeads
-}
-
-// activeBeadScope is the answer of activeBeadSearchScope for one rig scope.
-type activeBeadScope struct {
-	stores   map[string]beads.WorkStore
-	rigNames []string
-}
-
-// storeActiveBeads is one physical store's in_progress beads, keyed by
-// assignee. Each assignee maps to its NEWEST in_progress bead, which is the
-// bead a per-assignee query (Limit 1, newest first) returns.
-type storeActiveBeads struct {
-	once       sync.Once
-	byAssignee map[string]string
-}
-
-func (s *Server) newActiveBeadIndex() *activeBeadIndex {
-	return &activeBeadIndex{
-		s:      s,
-		scopes: make(map[string]activeBeadScope),
-		reads:  make(map[string]*storeActiveBeads),
-	}
-}
-
-// lookup returns the ID of the first in_progress bead held by the given
-// identities, trying them in order. The rig scope is the one
-// activeBeadSearchScope gives: a rig that names a store searches only that
-// store; otherwise every store is searched in name order. Returns "" when
-// nothing matches.
-func (x *activeBeadIndex) lookup(rig string, assignees ...string) string {
-	scope := x.scope(rig)
-	for _, assignee := range uniqueAssignees(assignees) {
-		for _, rn := range scope.rigNames {
-			if id := x.load(rn, scope.stores[rn])[assignee]; id != "" {
-				return id
-			}
-		}
-	}
-	return ""
-}
-
-// scope reads the city's stores and its suspended rigs once for the whole
-// index, and the search scope of rig once per rig.
-func (x *activeBeadIndex) scope(rig string) activeBeadScope {
-	x.scopeOnce.Do(func() {
-		x.all = workStoresByName(x.s.state.Stores(), x.s.state.CityName())
-		x.cold = x.s.loadCacheColdRigs()
-	})
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if sc, ok := x.scopes[rig]; ok {
-		return sc
-	}
-	stores, rigNames := activeBeadSearchScope(x.all, x.cold, rig)
-	sc := activeBeadScope{stores: stores, rigNames: rigNames}
-	x.scopes[rig] = sc
-	return sc
-}
-
-// load reads one store's in_progress beads, once per physical store per
-// index, whatever rig names reach it. It uses the in-memory cache when the
-// cache is clean and falls back to one store List when it is not. A failed
-// List reads as "no active beads in this store", and a partial result keeps
-// the rows that did decode.
-func (x *activeBeadIndex) load(rig string, store beads.WorkStore) map[string]string {
-	key := beads.PhysicalStoreKey(store)
-	x.mu.Lock()
-	entry, ok := x.reads[key]
-	if !ok {
-		entry = &storeActiveBeads{}
-		x.reads[key] = entry
-	}
-	x.mu.Unlock()
-	entry.once.Do(func() {
-		query := beads.ListQuery{Status: "in_progress", Sort: beads.SortCreatedDesc}
-		var rows []beads.Bead
-		cacheOK := false
-		if cached, ok := beads.As[beads.CachedLister](store); ok {
-			rows, cacheOK = cached.CachedList(query)
-		}
-		if !cacheOK {
-			var err error
-			if rows, err = store.List(query); err != nil {
-				log.Printf("api: listing active work in rig %q: %v", rig, err)
-				if !beads.IsPartialResult(err) {
-					rows = nil
-				}
-			}
-		}
-		entry.byAssignee = make(map[string]string, len(rows))
-		for _, b := range rows {
-			// Rows are newest first, so the first bead seen for an
-			// assignee is the one to keep.
-			if _, seen := entry.byAssignee[b.Assignee]; !seen {
-				entry.byAssignee[b.Assignee] = b.ID
-			}
-		}
-	})
-	return entry.byAssignee
-}
-
-// uniqueAssignees trims the identities and drops blanks and repeats, keeping
-// the caller's order (the order is the lookup priority).
-func uniqueAssignees(assignees []string) []string {
 	seen := make(map[string]bool, len(assignees))
-	unique := make([]string, 0, len(assignees))
+	var unique []string
 	for _, assignee := range assignees {
 		assignee = strings.TrimSpace(assignee)
 		if assignee == "" || seen[assignee] {
@@ -548,7 +417,36 @@ func uniqueAssignees(assignees []string) []string {
 		seen[assignee] = true
 		unique = append(unique, assignee)
 	}
-	return unique
+	if live {
+		return findLiveActiveBeadInStores(stores, rigNames, unique)
+	}
+	for _, assignee := range unique {
+		for _, rn := range rigNames {
+			query := beads.ListQuery{
+				Assignee: assignee,
+				Status:   "in_progress",
+				Limit:    1,
+				Sort:     beads.SortCreatedDesc,
+			}
+			if cached, ok := beads.As[beads.CachedLister](stores[rn]); ok {
+				matches, cacheOK := cached.CachedList(query)
+				if cacheOK {
+					if len(matches) > 0 {
+						return matches[0].ID
+					}
+					continue
+				}
+			}
+			matches, err := stores[rn].List(query)
+			if err != nil {
+				continue
+			}
+			if len(matches) > 0 {
+				return matches[0].ID
+			}
+		}
+	}
+	return ""
 }
 
 // activeBeadSearchScope returns the stores an active-bead lookup may read and
