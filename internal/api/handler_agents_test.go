@@ -39,15 +39,13 @@ func (p partialAgentSessionLister) ListRunning(prefix string) ([]string, error) 
 	return filtered, p.err
 }
 
-// activeBeadQueryStore records every in_progress List, so a test can count
-// how many store reads the active-bead lookup cost.
 type activeBeadQueryStore struct {
 	beads.Store
 	queries []beads.ListQuery
 }
 
 func (s *activeBeadQueryStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Status == "in_progress" {
+	if query.Status == "in_progress" && (query.Assignee != "" || len(query.Assignees) > 0) {
 		s.queries = append(s.queries, query)
 	}
 	return s.Store.List(query)
@@ -916,144 +914,6 @@ func TestAgentListActiveBeadUsesCachedLookup(t *testing.T) {
 	}
 	if store.queries[0].Live {
 		t.Fatal("agent list active-bead lookup should stay cached")
-	}
-}
-
-// perAssigneeActiveBead is the active-bead pick of the per-row lookup the
-// lists used before activeBeadIndex: for each identity in order, each store
-// in name order, the newest in_progress bead of that assignee. The index must
-// keep answering exactly this.
-func perAssigneeActiveBead(t *testing.T, stores map[string]beads.Store, assignees ...string) string {
-	t.Helper()
-	names := make([]string, 0, len(stores))
-	for name := range stores {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, assignee := range assignees {
-		if strings.TrimSpace(assignee) == "" {
-			continue // a blank assignee filters nothing: the lookup skips it
-		}
-		for _, name := range names {
-			got, err := stores[name].List(beads.ListQuery{
-				Assignee: assignee, Status: "in_progress", Limit: 1, Sort: beads.SortCreatedDesc,
-			})
-			if err != nil {
-				t.Fatalf("per-assignee lookup %s in %s: %v", assignee, name, err)
-			}
-			if len(got) > 0 {
-				return got[0].ID
-			}
-		}
-	}
-	return ""
-}
-
-// TestAgentListReadsEachStoreOnceForActiveBeads: the list used to run one
-// store query per assignee per agent per store, so it got slower with every
-// rig. Now a whole list costs one in_progress read per store, however many
-// agents and stores there are, and each agent still gets the bead the old
-// newest-first Limit 1 query returned.
-func TestAgentListReadsEachStoreOnceForActiveBeads(t *testing.T) {
-	state := newFakeState(t)
-	state.cfg.Agents = []config.Agent{{
-		Name:              "polecat",
-		Dir:               "myrig",
-		MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(40), ScaleCheck: "echo 40",
-	}}
-	store := &activeBeadQueryStore{Store: beads.NewMemStore()}
-	state.stores["myrig"] = store
-
-	// polecat-2 holds two beads, so the pick between them matters.
-	// polecat-7 is not running and still reports the bead it holds.
-	addActiveWork(t, store.Store, "myrig/polecat-2")
-	addActiveWork(t, store.Store, "myrig/polecat-2")
-	addActiveWork(t, store.Store, "myrig/polecat-7")
-	addActiveWork(t, store.Store, "somebody-else")
-
-	stores := map[string]beads.Store{"myrig": store.Store}
-	want := map[string]string{}
-	for _, name := range []string{"myrig/polecat-2", "myrig/polecat-7"} {
-		want[name] = perAssigneeActiveBead(t, stores, name)
-		if want[name] == "" {
-			t.Fatalf("old-style lookup for %s found nothing", name)
-		}
-	}
-
-	srv := New(state)
-	h := newTestCityHandlerWith(t, state, srv)
-	req := httptest.NewRequest("GET", cityURL(state, "/agents"), nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
-	}
-	var resp struct {
-		Items []agentResponse `json:"items"`
-		Total int             `json:"total"`
-	}
-	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp.Total != 40 {
-		t.Fatalf("Total = %d, want 40", resp.Total)
-	}
-	for i, item := range resp.Items {
-		if wantName := fmt.Sprintf("myrig/polecat-%d", i+1); item.Name != wantName {
-			t.Fatalf("Items[%d].Name = %q, want %q (rows must keep config order)", i, item.Name, wantName)
-		}
-		if got := item.ActiveBead; got != want[item.Name] {
-			t.Errorf("%s active_bead = %q, want %q", item.Name, got, want[item.Name])
-		}
-	}
-	if len(store.queries) != 1 {
-		t.Fatalf("in_progress store reads = %d, want 1 for the whole list", len(store.queries))
-	}
-}
-
-// TestActiveBeadIndexKeepsThePickAcrossStores: a row whose identities hold
-// work in several stores gets the bead the per-assignee lookup picked:
-// identity order first (the session id outranks the template), then store
-// name order for one identity, then the newest bead within a store.
-func TestActiveBeadIndexKeepsThePickAcrossStores(t *testing.T) {
-	state := newFakeState(t)
-	early := &activeBeadQueryStore{Store: &beads.MemStore{IDPrefix: "early"}}
-	late := &activeBeadQueryStore{Store: &beads.MemStore{IDPrefix: "late"}}
-	state.stores = map[string]beads.Store{"early": early, "late": late}
-	srv := New(state)
-
-	// The template's work sits in the earlier store, the session's own in the
-	// later one, twice: the older bead must lose to the newer one, and the
-	// template's must lose to both.
-	addActiveWork(t, early.Store, "template")
-	addActiveWork(t, late.Store, "session-id")
-	addActiveWork(t, late.Store, "session-id")
-	// Work for the same alias in both stores: the earlier store wins.
-	addActiveWork(t, early.Store, "alias")
-	addActiveWork(t, late.Store, "alias")
-
-	stores := map[string]beads.Store{"early": early.Store, "late": late.Store}
-	for _, identities := range [][]string{
-		{"session-id", "alias", "template"},
-		{"alias", "template"},
-		{"template", "session-id"},
-		{"unknown"},
-	} {
-		want := perAssigneeActiveBead(t, stores, identities...)
-		if got := srv.newActiveBeadIndex().lookup("", identities...); got != want {
-			t.Errorf("index lookup %v = %q, want the per-assignee pick %q", identities, got, want)
-		}
-	}
-
-	// One index answers many rows from one read per store.
-	early.queries, late.queries = nil, nil
-	index := srv.newActiveBeadIndex()
-	for range 5 {
-		index.lookup("", "session-id", "alias", "template")
-		index.lookup("", "unknown")
-	}
-	if len(early.queries) != 1 || len(late.queries) != 1 {
-		t.Errorf("reads early=%d late=%d, want 1 and 1 for ten lookups", len(early.queries), len(late.queries))
 	}
 }
 
@@ -2147,7 +2007,7 @@ func lookupActiveBead(srv *Server, live bool, rig string, assignees ...string) s
 	if live {
 		return srv.findLiveActiveBeadForAssignees(rig, assignees...)
 	}
-	return srv.newActiveBeadIndex().lookup(rig, assignees...)
+	return srv.findActiveBeadForAssignees(rig, assignees...)
 }
 
 // TestActiveBeadLookupSkipsSuspendedRig: a rig suspended by effective state
@@ -2348,7 +2208,7 @@ func TestActiveBeadLookupSuspensionStateEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		got := New(l.state).newActiveBeadIndex().lookup("", "session-id")
+		got := New(l.state).findActiveBeadForAssignees("", "session-id")
 
 		if l.alpha.listCalls != 0 {
 			t.Errorf("suspended_on_start rig alpha List calls = %d, want 0", l.alpha.listCalls)
@@ -2401,7 +2261,7 @@ func TestActiveBeadLookupLogsUnreadableSuspensionStateOnce(t *testing.T) {
 	srv := New(l.state)
 	lookupRows := func() {
 		for range 3 {
-			srv.newActiveBeadIndex().lookup("", "session-id")
+			srv.findActiveBeadForAssignees("", "session-id")
 		}
 	}
 	var logs bytes.Buffer

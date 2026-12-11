@@ -100,16 +100,6 @@ through that rig. A lookup scoped to a suspended rig reads only that shared
 store, or nothing, and never falls back to the other rigs' stores
 (`activeBeadSearchScope`).
 
-A list (`GET /agents`, `GET /sessions`) must not look up each row's active bead
-one row at a time: that costs a store read per identity per store per row, so
-the list slows with every rig. It builds one `activeBeadIndex` per request
-(`newActiveBeadIndex`), which reads each physical store's in_progress beads
-once (the cache when it is clean, else one `List`) and answers every row from a
-map, with the same pick as the live lookup: identity order first, then store
-order, then the newest bead. The index searches the same stores
-(`activeBeadSearchScope`) and keeps a store's partial rows. Single-item views
-keep the live lookup (`findLiveActiveBeadForAssignees`).
-
 ## Deferred creation baseline
 
 Before scheduling an agent session, persist the command the controller resolves
