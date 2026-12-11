@@ -63,6 +63,7 @@ go_test(
         "probe_fresh_test.go",
         "probe_memory_test.go",
         "probe_test.go",
+        "probe_warm_test.go",
         "provider_stale_probe_test.go",
         "provider_test.go",
         "seams_test.go",

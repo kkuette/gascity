@@ -1,5 +1,7 @@
 package runtime
 
+import "reflect"
+
 // FreshReader is an optional capability for providers that may answer a
 // liveness, activity or attachment question from a short memory of an earlier
 // probe (the k8s provider shares one probe per session between its readers).
@@ -142,4 +144,71 @@ func collectExecCounts(sp Provider, total *map[string]uint64, depth int) {
 			collectExecCounts(b.Provider, total, depth+1)
 		}
 	}
+}
+
+// ProbeWarmer is an optional capability for providers whose reads of a session
+// share a short memory of an earlier probe (see [FreshReader]) and that can
+// fill that memory for many sessions at once. WarmSessionProbes asks, for each
+// name, the one probe the page of a list will ask next, with a bounded number
+// in flight, and keeps the answers in the provider's memory only: it returns
+// nothing, reports no error, and a session it could not probe is left for the
+// reader to ask, as it would have been without the warm-up.
+//
+// No provider is obliged to implement it.
+type ProbeWarmer interface {
+	WarmSessionProbes(names []string)
+}
+
+// WarmSessionProbes warms the probe memory for the sessions of one page of a
+// list. It groups names by the leaf backend [ResolveBackend] names, so a
+// router (auto, hybrid) sends each session to the backend that serves it, and
+// hands each group to a leaf that implements [ProbeWarmer]. It does nothing
+// for a nil provider, a blank or repeated name, a name whose route is not
+// known, and a leaf without the capability: no probe is added for them.
+func WarmSessionProbes(sp Provider, names []string) {
+	if sp == nil || len(names) == 0 {
+		return
+	}
+	type group struct {
+		warmer ProbeWarmer
+		names  []string
+	}
+	var groups []group
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		leaf, _, known := ResolveBackend(sp, name)
+		if !known || leaf == nil {
+			continue
+		}
+		warmer, ok := leaf.(ProbeWarmer)
+		if !ok {
+			continue
+		}
+		placed := false
+		for i := range groups {
+			if sameLeaf(groups[i].warmer, warmer) {
+				groups[i].names = append(groups[i].names, name)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			groups = append(groups, group{warmer: warmer, names: []string{name}})
+		}
+	}
+	for _, g := range groups {
+		g.warmer.WarmSessionProbes(g.names)
+	}
+}
+
+// sameLeaf reports whether a and b are the same provider. Providers of a
+// non-comparable type are never the same as another, so each name of such a
+// leaf is warmed in a group of its own rather than panicking on the comparison.
+func sameLeaf(a, b ProbeWarmer) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
 }

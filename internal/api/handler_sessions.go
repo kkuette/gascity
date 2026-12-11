@@ -323,6 +323,7 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
+	warmSessionListProbes(s.state.SessionProvider(), listings, stateFilter, templateFilter)
 	sessions, responseByID := filterEnrichReadModel(mgr, listings, stateFilter, templateFilter)
 
 	// Resolve the legacy offset page before runtime/transcript enrichment so

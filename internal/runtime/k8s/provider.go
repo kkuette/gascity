@@ -39,6 +39,7 @@ var (
 	_ runtime.LivenessObserverWithError   = (*Provider)(nil)
 	_ runtime.AttachmentObserverWithError = (*Provider)(nil)
 	_ runtime.FreshReader                 = (*Provider)(nil)
+	_ runtime.ProbeWarmer                 = (*Provider)(nil)
 )
 
 // livenessObservationTimeout bounds the Kubernetes API and pod-exec reads

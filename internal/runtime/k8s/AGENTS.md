@@ -241,6 +241,27 @@ invariants when touching it:
     `runtime_exec_counts` (always, armed trace or not). Read a window as the
     difference of two passes. A composite (hybrid, auto) is read at its leaves
     but not copied: through one, the API's calls are counted as `default`.
+- **A page's probes are warmed in parallel, bounded** (`probeWarmConcurrency` 8,
+  `probeWarmTimeout` 4 s, `probe_memory.go`). `runtime.WarmSessionProbes(sp,
+  names)` groups names by leaf (`ResolveBackend`) and hands each group to a leaf
+  that implements `runtime.ProbeWarmer`; the others are not asked, so another
+  provider pays no probe more (REQ-012). The k8s warm-up asks the one probe a
+  row's `IsRunning` asks, through the memory like any non-deciding reader (not
+  fresh), only for a session whose pod status says `podServing` with a valid
+  key, and publishes into the memory only. Keep these invariants:
+  - **Where it is called.** Both session list handlers call it once per request,
+    before the runtime overlay (`Manager.EnrichInfos`), which reads every listed
+    active session before the page is cut; the rows read it again after. A
+    warm-up placed after the overlay warms nothing. No route is kept: each
+    request warms what it is about to read.
+  - **What it bounds, and what it does not.** The warm-up phase ends within
+    ceil(N / 8) x 4 s even when every exec blocks. A probe still running when its
+    wait ends is left to finish (10 s, `livenessObservationTimeout`) and
+    publishes if it answers. An error and a dead tmux are never kept, so the
+    session is probed again by the reader of its row: the worst case of a page
+    with several blocked execs is not shown to be shorter than without the
+    warm-up. Do not write a worst case for the page from the warm-up's bound.
+  - A decision still reads fresh: the warm-up never serves or weakens it.
 - `fakeK8sOps` plays the script: it answers `sh -s` by asking its configured
   answers for each `tmux` and `pgrep` command, so a test that configures
   `tmux has-session` still works. A test that configures the answer of

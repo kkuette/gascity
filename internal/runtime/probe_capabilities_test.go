@@ -173,3 +173,62 @@ func TestExecCountsOfSumsTheLeaves(t *testing.T) {
 		t.Fatalf("composite of providers that do not count: got %v, want nil", got)
 	}
 }
+
+// warmer records the names it was asked to warm.
+type warmer struct {
+	*runtime.Fake
+	calls [][]string
+}
+
+func (w *warmer) WarmSessionProbes(names []string) {
+	w.calls = append(w.calls, append([]string(nil), names...))
+}
+
+// namedRouter routes a name to the backend its table names; a name missing
+// from the table has an unknown route.
+type namedRouter struct {
+	runtime.Provider
+	to map[string]runtime.Provider
+}
+
+func (r namedRouter) RouteFor(name string) runtime.Route {
+	leaf, ok := r.to[name]
+	if !ok {
+		return runtime.Route{Backend: runtime.Backend{Label: "none", Provider: r.Provider}}
+	}
+	return runtime.Route{Backend: runtime.Backend{Label: "leaf", Provider: leaf}, Known: true}
+}
+
+func TestWarmSessionProbesGroupsByLeaf(t *testing.T) {
+	a := &warmer{Fake: runtime.NewFake()}
+	b := &warmer{Fake: runtime.NewFake()}
+	plain := runtime.NewFake()
+	router := namedRouter{Provider: plain, to: map[string]runtime.Provider{
+		"s1": a, "s2": b, "s3": a, "s4": plain,
+	}}
+
+	runtime.WarmSessionProbes(router, []string{"s1", "s2", "s3", "s4", "s1", "", "unrouted"})
+	if len(a.calls) != 1 || len(a.calls[0]) != 2 || a.calls[0][0] != "s1" || a.calls[0][1] != "s3" {
+		t.Errorf("leaf a asked %v, want one call [s1 s3]: repeated and blank names left out, one call per leaf", a.calls)
+	}
+	if len(b.calls) != 1 || len(b.calls[0]) != 1 || b.calls[0][0] != "s2" {
+		t.Errorf("leaf b asked %v, want one call [s2]", b.calls)
+	}
+}
+
+func TestWarmSessionProbesIsANoOpWithoutTheCapability(t *testing.T) {
+	// Nothing to assert beyond "does not panic and asks no one": a nil
+	// provider, a provider without the capability, a router over one, and a
+	// router whose route is not known.
+	runtime.WarmSessionProbes(nil, []string{"s1"})
+	plain := runtime.NewFake()
+	runtime.WarmSessionProbes(plain, []string{"s1"})
+	runtime.WarmSessionProbes(plainRouter{Provider: plain, to: plain, known: true}, []string{"s1"})
+
+	leaf := &warmer{Fake: runtime.NewFake()}
+	runtime.WarmSessionProbes(plainRouter{Provider: plain, to: leaf, known: false}, []string{"s1"})
+	runtime.WarmSessionProbes(leaf, nil)
+	if len(leaf.calls) != 0 {
+		t.Errorf("a leaf behind an unknown route, or asked for no name, was warmed: %v", leaf.calls)
+	}
+}

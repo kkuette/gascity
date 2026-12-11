@@ -40,6 +40,7 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
 	}
+	warmSessionListProbes(s.state.SessionProvider(), listings, input.State, input.Template)
 	sessions, responseByID := filterEnrichReadModel(mgr, listings, input.State, input.Template)
 
 	// Unified page contract (S4): default 100 like every other keyset list.

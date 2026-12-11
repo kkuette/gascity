@@ -379,3 +379,86 @@ func (v freshView) ObserveLivenessWithError(name string, processNames []string) 
 func (p *Provider) FreshReads() runtime.Provider {
 	return freshView{Provider: p, raw: p}
 }
+
+// The warm-up of a page (see [Provider.WarmSessionProbes]) is bounded twice:
+// at most probeWarmConcurrency probes are in flight at once, and each waits at
+// most probeWarmTimeout for its answer.
+//
+// What the bounds say, and what they do not. The warm-up phase ends within
+// ceil(N / probeWarmConcurrency) * probeWarmTimeout for a page of N sessions,
+// even when every exec blocks: a probe that is still running when its wait
+// expires is left to finish (it is bounded by [livenessObservationTimeout]) and
+// publishes into the memory if it answers. That is not a bound on the request:
+// an error is never kept, so a session whose warm-up probe failed is probed
+// again, by the reader of its row, one row after another. The worst case of a
+// page with several blocked execs is therefore not shown to be shorter than it
+// is without the warm-up; only the cold, answering case is.
+const (
+	probeWarmConcurrency = 8
+	probeWarmTimeout     = 4 * time.Second
+)
+
+// WarmSessionProbes implements [runtime.ProbeWarmer]: it fills the probe memory
+// of the sessions of a page with the one probe their rows ask, in parallel,
+// counted under the default class.
+func (p *Provider) WarmSessionProbes(names []string) {
+	p.warmProbes(runtime.CallerClassDefault, names, probeWarmConcurrency, probeWarmTimeout)
+}
+
+// warmProbes probes each distinct session of names once, at most concurrency at
+// a time, each under its own deadline of timeout, and returns when all have
+// answered or timed out. The probe is the one a row's IsRunning asks (no
+// process names), read through the memory like any non-deciding reader: a
+// session whose answer is already remembered costs no exec, a probe already in
+// flight is joined, and an answer in which tmux was alive is kept for the rows
+// to read. Nothing else is kept or reported. The execs are counted under class.
+func (p *Provider) warmProbes(class string, names []string, concurrency int, timeout time.Duration) {
+	var todo []string
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			todo = append(todo, name)
+		}
+	}
+	if len(todo) == 0 {
+		return
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(todo) {
+		concurrency = len(todo)
+	}
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				p.warmOne(class, name, timeout)
+			}
+		}()
+	}
+	for _, name := range todo {
+		jobs <- name
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// warmOne probes one session under its own deadline. Only a session the pod's
+// status says is serving, and whose pod and container identity are known, is
+// probed: the others are answered by the status without an exec, or are never
+// kept (a pod whose status is not filled in yet), so a probe for them would
+// only be asked again.
+func (p *Provider) warmOne(class, name string, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(execContext(class, execQuestionLiveness), timeout)
+	defer cancel()
+	pod, verdict, err := p.servingPod(ctx, name)
+	if err != nil || verdict != podServing || !podProbeKey(pod).valid() {
+		return
+	}
+	_, _ = p.probeServing(ctx, name, pod, nil, false)
+}

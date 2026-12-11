@@ -29,6 +29,7 @@ var (
 	_ runtime.FreshReader                 = (*seamBackedProvider)(nil)
 	_ runtime.CallerClassViewer           = (*seamBackedProvider)(nil)
 	_ runtime.ExecCountReporter           = (*seamBackedProvider)(nil)
+	_ runtime.ProbeWarmer                 = (*seamBackedProvider)(nil)
 	_ runtime.SleepCapabilityProvider     = (*seamBackedProvider)(nil)
 	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
 	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
@@ -199,6 +200,13 @@ func (s *seamBackedProvider) CallerView(class string) runtime.Provider {
 // totals, which every class view shares.
 func (s *seamBackedProvider) ExecCounts() map[string]uint64 {
 	return s.raw.ExecCounts()
+}
+
+// WarmSessionProbes implements [runtime.ProbeWarmer] for the page of a list:
+// the probes its rows will ask, in parallel and bounded, kept in the shared
+// memory and counted under this view's class.
+func (s *seamBackedProvider) WarmSessionProbes(names []string) {
+	s.raw.warmProbes(s.class, names, probeWarmConcurrency, probeWarmTimeout)
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).
