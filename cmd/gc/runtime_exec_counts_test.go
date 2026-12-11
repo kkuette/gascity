@@ -63,8 +63,10 @@ func TestSessionProviderIsTheAPIClassView(t *testing.T) {
 		t.Errorf("provider that does not count: SessionProvider() = %T, want the provider itself", got)
 	}
 
-	// A composite is not copied: the leaves are not looked through, so a city
-	// served through one counts every call under the default class.
+	// A composite that does not implement CallerClassViewer (auto) is not
+	// copied: its leaves are not looked through, so a city served through it
+	// counts every call under the default class. Hybrid copies itself; that is
+	// proved over the real k8s provider in internal/runtime/k8s.
 	composite := execCountingComposite{Provider: plain, leaves: []runtime.Provider{counting}}
 	cs = &controllerState{sp: composite}
 	got, ok := cs.SessionProvider().(execCountingComposite)

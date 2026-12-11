@@ -17,6 +17,7 @@ go_library(
 go_test(
     name = "hybrid_test",
     srcs = [
+        "caller_view_test.go",
         "composite_forward_test.go",
         "conformance_test.go",
         "fence_test.go",

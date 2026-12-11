@@ -2365,7 +2365,8 @@ var _ api.RolloutFlagsProvider = (*controllerState)(nil)
 // it: a provider that counts what its probes cost per class of caller hands
 // back a view that counts under the API class, sharing everything else with the
 // provider the reconciler and the lanes hold (see [runtime.CallerView]). Any
-// other provider, and a composite (auto, hybrid), is returned as it is.
+// other provider is returned as it is. Hybrid hands back a copy over the API
+// view of both leaves; auto is returned as it is.
 func (cs *controllerState) SessionProvider() runtime.Provider {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()

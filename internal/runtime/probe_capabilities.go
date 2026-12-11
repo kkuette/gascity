@@ -87,9 +87,10 @@ type CallerClassViewer interface {
 
 // CallerView returns the view of sp whose calls are counted under class, or sp
 // itself, unchanged, when sp is nil or does not implement [CallerClassViewer].
-// It does not look through a [Router]: a composite (auto, hybrid) is not
-// copied, so a city served through one counts every call under the default
-// class.
+// It does not look through a [Router]: a composite copies itself, leaf by leaf,
+// only if it implements [CallerClassViewer] (hybrid does). One that does not
+// (auto) is returned as it is, so a city served through it counts every call
+// under the default class.
 func CallerView(sp Provider, class string) Provider {
 	if viewer, ok := sp.(CallerClassViewer); ok {
 		if view := viewer.CallerView(class); view != nil {

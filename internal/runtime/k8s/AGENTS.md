@@ -207,9 +207,14 @@ invariants when touching it:
     provider for every other method and capability, so it is never kept or
     passed on as the provider. `FreshReadsFor` returns `sp` unchanged for a
     provider without the capability, an unknown route, or a router that falls
-    through to another backend (auto). `IsAttachedWithError` is implemented here
-    and is always read from the pod: its callers hold a destructive action on it
-    and need no wrapper. It answers `(value, nil)`, as the fallback to
+    through to another backend (auto). Under `auto`, therefore, the decision
+    sites read the short memory (at most `probeMemoryTTL`, 5 s) for activity,
+    attachment and idle; liveness observed for an effect stays fresh, because
+    `auto.ObserveLivenessSince` calls `runtime.ObserveLivenessSince` per backend,
+    which reads through `FreshReadsFor`. No city runs `auto` today, and an
+    activity at most 5 s old is within the rule. `IsAttachedWithError` is
+    implemented here and is always read from the pod: its callers hold a
+    destructive action on it and need no wrapper. It answers `(value, nil)`, as the fallback to
     `IsAttached` did, **including when the probe could not answer**: it never
     returns `ErrRuntimeUnavailable`, which the capability contract
     (`internal/runtime/runtime.go`) asks of "could not tell". So k8s must not
@@ -248,8 +253,11 @@ invariants when touching it:
   - **Exposure is one field, no log line.** `runtime.ExecCountReporter` gives
     cumulative totals; `cmd/gc` adds them to the end-of-pass trace record as
     `runtime_exec_counts` (always, armed trace or not). Read a window as the
-    difference of two passes. A composite (hybrid, auto) is read at its leaves
-    but not copied: through one, the API's calls are counted as `default`.
+    difference of two passes. A composite is read at its leaves; hybrid is
+    copied leaf by leaf (`hybrid.Provider.CallerView`), so the count per class is
+    right behind it; auto is not copied, so its calls are counted as `default`. A
+    router used in a city must implement `runtime.CallerClassViewer` or accept
+    the `default` count.
 - **A page's probes are warmed in parallel, bounded** (`probeWarmConcurrency` 8,
   `probeWarmTimeout` 4 s, `probe_memory.go`). `runtime.WarmSessionProbes(sp,
   names)` groups names by leaf (`ResolveBackend`) and hands each group to a leaf
