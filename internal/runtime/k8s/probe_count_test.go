@@ -149,8 +149,8 @@ func TestSeamBackedProcessAliveExecCount(t *testing.T) {
 		if !sp.ProcessAlive("sess-1", names) {
 			t.Fatal("ProcessAlive(worker) = false with pgrep finding it")
 		}
-		// One has-session for the tmux gate (D-3) plus one pgrep per name.
-		requireExecBound(t, fake, "ProcessAlive(names)", 1+len(names))
+		// The tmux gate (D-3) and the pgrep per name are one probe.
+		requireExecBound(t, fake, "ProcessAlive(names)", 1)
 	})
 }
 
@@ -200,7 +200,7 @@ func TestSeamBackedObserveLivenessExecCount(t *testing.T) {
 		if err != nil || !live.Running || !live.Alive {
 			t.Fatalf("ObserveLivenessWithError = %+v, %v; want running and alive", live, err)
 		}
-		requireExecBound(t, fake, "ObserveLivenessWithError(names)", 1+len(names))
+		requireExecBound(t, fake, "ObserveLivenessWithError(names)", 1)
 	})
 }
 
@@ -229,7 +229,7 @@ func TestSeamBackedStopExecCount(t *testing.T) {
 }
 
 // TestSeamBackedDriveVerbsExecCount: a driving verb is gated on one fresh
-// has-session, not the two the adapter's attach pays.
+// probe of the session, not the two has-session execs the adapter's attach pays.
 func TestSeamBackedDriveVerbsExecCount(t *testing.T) {
 	verbs := map[string]func(runtime.Provider) error{
 		"Nudge":           func(p runtime.Provider) error { return p.Nudge("sess-1", runtime.TextContent("wake up")) },
@@ -244,8 +244,8 @@ func TestSeamBackedDriveVerbsExecCount(t *testing.T) {
 			if err := verb(sp); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
-			if got := fake.execCountBy("tmux", "has-session"); got != 1 {
-				t.Errorf("%s: want 1 has-session (the gate), got %d (%s)", name, got, execSummary(fake))
+			if got := fake.execCountBy("sh", "-s"); got != 1 {
+				t.Errorf("%s: want 1 probe (the gate), got %d (%s)", name, got, execSummary(fake))
 			}
 		})
 	}
@@ -320,9 +320,8 @@ func TestReconcilerLivenessPassExecBound(t *testing.T) {
 				t.Fatalf("%s: ObserveLivenessWithError = %+v, %v", name, live, err)
 			}
 		}
-		// has-session plus one pgrep per name for each session; the single
-		// batched exec comes with the probe batch.
-		requireExecBound(t, fake, "liveness pass with names", n*(1+len(procs)))
+		// One batched probe per session: tmux and the process names together.
+		requireExecBound(t, fake, "liveness pass with names", n)
 	})
 }
 

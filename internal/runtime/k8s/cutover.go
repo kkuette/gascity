@@ -89,14 +89,15 @@ func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
 
 // ProcessAlive keeps the adapter's meaning: tmux is running AND, when names are
 // given, one of them is found. Without names that is IsRunning, where the bare
-// Provider.ProcessAlive answers true without reading the pod; with names the
-// tmux gate stays, since the bare provider's pgrep alone would turn true for a
-// dead tmux.
+// Provider.ProcessAlive answers true without reading the pod. With names the
+// raw provider's one probe reads tmux and the processes together, so the tmux
+// gate (a live process under a dead tmux is not a live session) costs no
+// second exec.
 func (s *seamBackedProvider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		return s.raw.IsRunning(name)
 	}
-	return s.raw.IsRunning(name) && s.raw.ProcessAlive(name, processNames)
+	return s.raw.ProcessAlive(name, processNames)
 }
 
 // Peek captures the last lines of pane output: empty, with no error, when the

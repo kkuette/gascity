@@ -107,8 +107,10 @@ test for the value in the whole marshaled pod, not only in `env`.
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer
-(`informer.go`) instead of a LIST per operation: `ObserveLivenessWithError`,
-`ProcessAlive`, `getPodIdentityMeta`, `findRunningPodObject` and `findPod`.
+(`informer.go`) instead of a LIST per operation: `servingPod` (behind
+`IsRunning`, `IsAttached`, `GetLastActivity`, `ProcessAlive`, `Peek` and
+`ObserveLivenessWithError`), `getPodIdentityMeta`, `findRunningPodObject` and
+`findPod`.
 `Start`, `Stop` and `ListRunning` stay direct; they act on, or attest to the
 completeness of, the API server's answer, so a cache must never stand in for it.
 Keep it that way when adding a call site: a read that gates a destructive action
@@ -143,3 +145,38 @@ or a completeness claim lists directly.
   the reason once to the provider's stderr writer.
 - The `gc-session` label is set unconditionally in `buildPod` and has been since
   `pod.go` was created (`0bea5715ed3`); the informer's label scope relies on it.
+
+## Session probe
+
+One exec answers every question about a session (`probe.go`). Keep these
+invariants when touching it:
+
+- **The pod's status answers a negative before any exec.** `servingPod` returns
+  `podAbsent`, `podNotServing` (no Running pod that is not being deleted) and
+  `containerStopped` (agent container known not running): the five questions
+  (`IsRunning`, `IsAttached`, `GetLastActivity`, `ProcessAlive`, `Peek`) answer
+  their negative with no exec, and `ObserveLivenessWithError` answers
+  `Liveness{}` with a nil error. `podServing` and `podUnknownContainer` (status
+  not filled in yet, which proves nothing) leave the question to the probe.
+  A pod being deleted is not running for `IsRunning`.
+- **One `sh -s` per question, never more.** The script and the process names go
+  on standard input (names quoted by `internal/shellquote`), so no process
+  command line contains a name `pgrep` looks for, and the shell's PID (`$$`) is
+  left out of its answer. Every command's exit code is written after its output
+  and the script always exits 0.
+- **Unknown is never absence.** An exec that did not run, a shell that exited
+  non-zero (126/127), output with a missing or malformed section or without the
+  `end` marker is unknown: the boolean questions answer false or zero, and
+  `ObserveLivenessWithError` answers `ErrRuntimeUnavailable` after
+  `livenessProbeAttempts` tries (a shell that exited non-zero is asked once).
+  A cut inside the process section after tmux answered keeps `Running`.
+- **Values.** `IsAttached` compares the attach output to `"1"` exactly (two
+  clients read as not attached). `ProcessAlive` with names is "tmux alive and
+  one name found": a live process under a dead tmux is not a live session.
+  `GetLastActivity` discounts gc's own keystrokes (`pokes.Discount`); `poke`
+  itself reads the raw activity directly, before and after the send.
+- `probeTmuxLiveness` stays for `Start`'s stale-pod check.
+- `fakeK8sOps` plays the script: it answers `sh -s` by asking its configured
+  answers for each `tmux` and `pgrep` command, so a test that configures
+  `tmux has-session` still works. A test that configures the answer of
+  `sh -s` itself gets exactly that.
