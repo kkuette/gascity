@@ -34,12 +34,17 @@ func tryAcquire(f *os.File, opts Options, nonblocking bool) (*Lock, error) {
 
 // acquireAdvisoryFile takes the sidecar first, so every writer queues on the
 // one lock that survives replacement of the file at path, then f itself. The
-// two waits share the caller's timeout.
+// two waits share the caller's timeout. On a file system whose locks are
+// mandatory (SMB) it takes the sidecar only: a lock on f would fail every read
+// of the file through another handle.
 func acquireAdvisoryFile(f *os.File, path string, opts Options) (*Lock, error) {
 	deadline := time.Now().Add(opts.Timeout)
 	sidecar, err := acquireSidecar(path, opts)
 	if err != nil {
 		return nil, err
+	}
+	if mandatoryByteRangeLocks(f) {
+		return sidecar, nil
 	}
 	if opts.Timeout > 0 {
 		opts.Timeout = max(time.Until(deadline), time.Nanosecond)
