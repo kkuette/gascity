@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -508,13 +507,15 @@ func (r *FileRecorder) lockLocked() (unlock func() error, err error) {
 	}
 }
 
-// lockDataFile takes the data file's own flock on f. On Windows, where
-// byte-range locks are mandatory and would block readers of the log, it takes
-// none and returns a nil lock, and the sidecar alone serializes writers. It is
-// a variable so tests can stand in for an older binary that rotates the log
-// while this recorder waits.
+// lockDataFile takes the data file's own flock on f. Where byte-range locks
+// are mandatory and would block readers of the log (Windows, and an SMB mount
+// on Linux, see filelock.MandatoryByteRangeLocks) it takes none and returns a
+// nil lock, and the sidecar alone serializes writers. On SMB that includes
+// this recorder's own read of the latest seq under the lock, which goes
+// through a second handle. It is a variable so tests can stand in for an
+// older binary that rotates the log while this recorder waits.
 var lockDataFile = func(f *os.File, path string) (*filelock.Lock, error) {
-	if runtime.GOOS == "windows" {
+	if filelock.MandatoryByteRangeLocks(f) {
 		return nil, nil
 	}
 	return filelock.Acquire(f, filelock.Options{
