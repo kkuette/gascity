@@ -33,11 +33,13 @@ func (r plainRouter) RouteFor(string) runtime.Route {
 }
 
 // fallingRouter is a router that, like auto, looks at the other backend when
-// the routed one answers "not running".
+// the routed one answers "not running". Its answer is one no leaf view of these
+// tests gives (running, not alive), so a read that unwraps the router and
+// reads a leaf instead is told from one that asks the router.
 type fallingRouter struct{ plainRouter }
 
 func (fallingRouter) ObserveLivenessSince(string, []string, time.Time) (runtime.Liveness, error) {
-	return runtime.Liveness{}, nil
+	return runtime.Liveness{Running: true, Alive: false}, nil
 }
 
 func TestFreshReadsForFallsBackToSameProvider(t *testing.T) {
@@ -276,7 +278,7 @@ func TestObserveLivenessSinceFallbackReadsThroughFreshView(t *testing.T) {
 
 	router := fallingRouter{plainRouter{Provider: plain, to: leaf, known: true}}
 	got, err = runtime.ObserveLivenessSince(router, "sess-1", nil, since)
-	if err != nil || got.Running {
-		t.Fatalf("FreshLivenessObserver router: got (%+v, %v), want the router's own answer, not unwrapped", got, err)
+	if err != nil || !got.Running || got.Alive {
+		t.Fatalf("FreshLivenessObserver router: got (%+v, %v), want the router's own answer (running, not alive), not unwrapped", got, err)
 	}
 }
