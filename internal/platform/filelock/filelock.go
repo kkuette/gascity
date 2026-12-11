@@ -77,6 +77,15 @@ func Acquire(f *os.File, opts Options) (*Lock, error) {
 	return tryAcquire(f, opts, opts.NonBlocking)
 }
 
+// MandatoryByteRangeLocks reports whether a lock on f is enforced against
+// reads through other handles: always on Windows, and on Linux when f is on
+// an SMB mount (the SMB client sends flock to the server as a byte-range lock
+// over the whole file). Code that must not block readers of a file it writes
+// skips locking the file itself where this holds, and relies on a sidecar.
+func MandatoryByteRangeLocks(f *os.File) bool {
+	return f != nil && mandatoryByteRangeLocks(f)
+}
+
 // AcquireAdvisoryFile serializes writers of the file at path without
 // preventing unlocked readers from reading it. The lock is held on a sidecar,
 // path + ".lock", that nothing renames or replaces, so it identifies the path
@@ -84,7 +93,9 @@ func Acquire(f *os.File, opts Options) (*Lock, error) {
 // one opened before the file at path was renamed away and replaced and one
 // opened after, still exclude each other. Unix also locks f itself, so a
 // process that locks only the data file stays excluded; Windows does not,
-// because byte-range locks there are mandatory and would block readers.
+// because byte-range locks there are mandatory and would block readers, and
+// neither does an SMB mount on Linux, for the same reason
+// ([MandatoryByteRangeLocks]).
 func AcquireAdvisoryFile(f *os.File, path string, opts Options) (*Lock, error) {
 	if f == nil {
 		return nil, fmt.Errorf("locking %s: nil file", opts.label())
