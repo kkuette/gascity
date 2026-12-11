@@ -3,9 +3,11 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +15,9 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	execerr "k8s.io/client-go/util/exec"
+
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // k8sOps abstracts Kubernetes API calls for testability.
@@ -100,7 +105,13 @@ func (r *realK8sOps) execInPod(ctx context.Context, pod, container string, cmd [
 
 // fakeK8sOps is an in-memory test double with spy capabilities.
 // Records all calls for assertions and returns configurable results.
+//
+// The mutex guards calls, pods, execOutput and execErr so tests can drive the
+// provider from several goroutines under -race. Tests that read or write those
+// fields directly do so from a single goroutine, before or after the calls
+// under test. The mutex is never held while execFunc runs.
 type fakeK8sOps struct {
+	mu    sync.Mutex
 	pods  map[string]*corev1.Pod
 	calls []fakeCall
 
@@ -132,11 +143,44 @@ func newFakeK8sOps() *fakeK8sOps {
 }
 
 func (f *fakeK8sOps) record(method, pod string, cmd []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{method: method, pod: pod, cmd: cmd})
+}
+
+// execCount returns how many execInPod calls the fake has recorded.
+func (f *fakeK8sOps) execCount() int {
+	return f.execCountBy()
+}
+
+// execCountBy returns how many recorded execInPod calls run a command whose
+// leading arguments equal prefix. With no prefix it counts every execInPod call.
+func (f *fakeK8sOps) execCountBy(prefix ...string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c.method != "execInPod" || len(c.cmd) < len(prefix) {
+			continue
+		}
+		match := true
+		for i, want := range prefix {
+			if c.cmd[i] != want {
+				match = false
+				break
+			}
+		}
+		if match {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeK8sOps) createPod(_ context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 	f.record("createPod", pod.Name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
@@ -148,6 +192,8 @@ func (f *fakeK8sOps) createPod(_ context.Context, pod *corev1.Pod) (*corev1.Pod,
 
 func (f *fakeK8sOps) getPod(_ context.Context, name string) (*corev1.Pod, error) {
 	f.record("getPod", name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -160,6 +206,8 @@ func (f *fakeK8sOps) getPod(_ context.Context, name string) (*corev1.Pod, error)
 
 func (f *fakeK8sOps) deletePod(_ context.Context, name string, _ int64) error {
 	f.record("deletePod", name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -168,6 +216,8 @@ func (f *fakeK8sOps) deletePod(_ context.Context, name string, _ int64) error {
 }
 
 func (f *fakeK8sOps) listPods(_ context.Context, selector string, fieldSelector string) ([]corev1.Pod, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{method: "listPods", selector: selector})
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -190,23 +240,130 @@ func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []s
 			call.stdin = string(data)
 		}
 	}
+	f.mu.Lock()
 	f.calls = append(f.calls, call)
-	if f.execFunc != nil {
-		return f.execFunc(pod, cmd)
-	}
 	key := execKey(pod, cmd)
-	if err, ok := f.execErr[key]; ok {
+	err, errOK := f.execErr[key]
+	out, outOK := f.execOutput[key]
+	f.mu.Unlock()
+	if isProbeCmd(cmd) {
+		// A test that configured the probe's own answer gets exactly that,
+		// ahead of the dynamic override; otherwise the script is played.
+		switch {
+		case errOK:
+			return "", err
+		case outOK:
+			return out, nil
+		}
+		return f.emulateProbe(pod, call.stdin)
+	}
+	return f.answerExec(pod, cmd)
+}
+
+// answerExec is the configured answer for one command: the dynamic override
+// first, then the per-command error or output, then success with no output.
+func (f *fakeK8sOps) answerExec(pod string, cmd []string) (string, error) {
+	f.mu.Lock()
+	execFunc := f.execFunc
+	key := execKey(pod, cmd)
+	err, errOK := f.execErr[key]
+	out, outOK := f.execOutput[key]
+	f.mu.Unlock()
+	if execFunc != nil {
+		return execFunc(pod, cmd)
+	}
+	if errOK {
 		return "", err
 	}
-	if out, ok := f.execOutput[key]; ok {
+	if outOK {
 		return out, nil
 	}
 	return "", nil
 }
 
+// isProbeCmd reports whether cmd is the session probe's shell.
+func isProbeCmd(cmd []string) bool {
+	return len(cmd) == 2 && cmd[0] == "sh" && cmd[1] == "-s"
+}
+
+// emulateProbe plays the probe script (see probeScript) the way the pod's shell
+// would, by asking the fake about each tmux and pgrep command the script runs
+// and writing the lines the script writes. A test that configured the answer of
+// `sh -s` itself skips this and gets exactly what it configured. A command that
+// fails to run (an error that is not an exit status) fails the whole exec, as a
+// transport failure does; a command that exits non-zero is that command's exit
+// code. As in a real pod, with tmux dead the tmux commands after has-session
+// fail too.
+func (f *fakeK8sOps) emulateProbe(pod, script string) (string, error) {
+	names, ok := probeScriptNames(script)
+	if !ok {
+		return "", fmt.Errorf("fake probe: cannot read process names from the script")
+	}
+	run := func(cmd ...string) (out string, rc int, err error) {
+		out, err = f.answerExec(pod, cmd)
+		if err == nil {
+			return out, 0, nil
+		}
+		var exitErr execerr.ExitError
+		if errors.As(err, &exitErr) && exitErr.Exited() {
+			return out, exitErr.ExitStatus(), nil
+		}
+		return "", 0, err
+	}
+
+	var b strings.Builder
+	_, hasRC, err := run("tmux", "has-session", "-t", tmuxSession)
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintf(&b, "%shas %d\n", probeMarker, hasRC)
+
+	b.WriteString(probeMarker + "win-begin\n")
+	winOut, winRC := "", 1
+	if hasRC == 0 {
+		if winOut, winRC, err = run("tmux", "list-windows", "-t", tmuxSession, "-F", "#{window_activity}"); err != nil {
+			return "", err
+		}
+	}
+	b.WriteString(winOut)
+	fmt.Fprintf(&b, "%swin %d\n", probeMarker, winRC)
+
+	b.WriteString(probeMarker + "att-begin\n")
+	attOut, attRC := "", 1
+	if hasRC == 0 {
+		if attOut, attRC, err = run("tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"); err != nil {
+			return "", err
+		}
+	}
+	b.WriteString(attOut)
+	fmt.Fprintf(&b, "%satt %d\n", probeMarker, attRC)
+
+	for i, n := range names {
+		_, rc, err := run("pgrep", "-f", n)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%sproc %d %d\n", probeMarker, i+1, rc)
+	}
+	b.WriteString(probeMarker + "end\n")
+	return b.String(), nil
+}
+
+// probeScriptNames reads the process names from the script's first line.
+func probeScriptNames(script string) ([]string, bool) {
+	first, _, _ := strings.Cut(script, "\n")
+	rest, ok := strings.CutPrefix(first, "set --")
+	if !ok {
+		return nil, false
+	}
+	return shellquote.Split(rest), true
+}
+
 // setExecResult configures the fake to return specific output for a pod+cmd combo.
 // Clears any conflicting entry in the other map.
 func (f *fakeK8sOps) setExecResult(pod string, cmd []string, output string, err error) { //nolint:unparam // pod varies by caller context
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	key := execKey(pod, cmd)
 	if err != nil {
 		f.execErr[key] = err

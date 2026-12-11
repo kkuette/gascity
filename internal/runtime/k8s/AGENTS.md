@@ -107,8 +107,10 @@ test for the value in the whole marshaled pod, not only in `env`.
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer
-(`informer.go`) instead of a LIST per operation: `ObserveLivenessWithError`,
-`ProcessAlive`, `getPodIdentityMeta`, `findRunningPodObject` and `findPod`.
+(`informer.go`) instead of a LIST per operation: `servingPod` (behind
+`IsRunning`, `IsAttached`, `GetLastActivity`, `ProcessAlive`, `Peek` and
+`ObserveLivenessWithError`), `getPodIdentityMeta`, `findRunningPodObject` and
+`findPod`.
 `Start`, `Stop` and `ListRunning` stay direct; they act on, or attest to the
 completeness of, the API server's answer, so a cache must never stand in for it.
 Keep it that way when adding a call site: a read that gates a destructive action
@@ -143,3 +145,141 @@ or a completeness claim lists directly.
   the reason once to the provider's stderr writer.
 - The `gc-session` label is set unconditionally in `buildPod` and has been since
   `pod.go` was created (`0bea5715ed3`); the informer's label scope relies on it.
+
+## Session probe
+
+One exec answers every question about a session (`probe.go`). Keep these
+invariants when touching it:
+
+- **The pod's status answers a negative before any exec.** `servingPod` returns
+  `podAbsent`, `podNotServing` (no Running pod that is not being deleted) and
+  `containerStopped` (agent container known not running): the five questions
+  (`IsRunning`, `IsAttached`, `GetLastActivity`, `ProcessAlive`, `Peek`) answer
+  their negative with no exec, and `ObserveLivenessWithError` answers
+  `Liveness{}` with a nil error. `podServing` and `podUnknownContainer` (status
+  not filled in yet, which proves nothing) leave the question to the probe.
+  A pod being deleted is not running for `IsRunning`.
+- **One `sh -s` per question, never more.** The script and the process names go
+  on standard input (names quoted by `internal/shellquote`), so no process
+  command line contains a name `pgrep` looks for, and the shell's PID (`$$`) is
+  left out of its answer. Every command's exit code is written after its output
+  and the script always exits 0.
+- **Unknown is never absence.** An exec that did not run, a shell that exited
+  non-zero (126/127), output with a missing or malformed section or without the
+  `end` marker is unknown: the boolean questions answer false or zero, and
+  `ObserveLivenessWithError` answers `ErrRuntimeUnavailable` after
+  `livenessProbeAttempts` tries (a shell that exited non-zero is asked once).
+  A cut inside the process section after tmux answered keeps `Running`.
+- **Values.** `IsAttached` compares the attach output to `"1"` exactly (two
+  clients read as not attached). `ProcessAlive` with names is "tmux alive and
+  one name found": a live process under a dead tmux is not a live session.
+  `GetLastActivity` discounts gc's own keystrokes (`pokes.Discount`); `poke`
+  itself reads the raw activity directly, before and after the send.
+- `probeTmuxLiveness` stays for `Start`'s stale-pod check.
+- **A short memory of "yes", shared by every reader** (`probe_memory.go`). The
+  controller and the API hold the same `*Provider`, so one probe serves both
+  for `probeMemoryTTL` (5 s, counted from the start of the exec). Keep it to:
+  - **Only a complete probe in which tmux was alive is kept** (`has`, `win` and
+    `att` all 0). A "no", an error, a cut output and a process name that was not
+    found are never published and never clear a valid snapshot; they are asked
+    again on every question. A found process name is kept with its own age.
+  - **Key: session + pod UID + agent container ID.** A replaced pod or a
+    restarted container is not served the old answer, with no exec to find out.
+    A pod whose status has no UID or container ID (`podUnknownContainer`) has no
+    key: nothing is read from or written to the memory for it. The pod's status
+    is read before the memory, so a status "no" outranks a remembered "yes".
+  - **Invalidation opens a new generation.** `Start`, `Relaunch`, `Stop`,
+    `Interrupt`, `Nudge`, `SendKeys` and `ClearScrollback` invalidate (`Stop`
+    deletes the entry). A probe publishes only into the generation it started
+    in, and a caller never joins a probe of an earlier generation. `poke` still
+    reads the raw activity directly.
+  - **Callers that act on the answer read fresh** (`askSession(…, fresh)`,
+    `isRunningFresh`): they skip the memory and never join a probe that left
+    before them. The driving-verb gates of `seamBackedProvider` are fresh. A new
+    reader that stops, restarts, drains or quarantines on an answer reads fresh;
+    a remembered "yes" only delays the discovery of a death by up to
+    `probeMemoryTTL`.
+  - **How a caller asks for fresh.** `*Provider` and `seamBackedProvider`
+    implement `runtime.FreshReader`; the caller wraps the one decisional read in
+    `runtime.FreshReadsFor(sp, name)` and calls the same method on the view
+    (`IsRunning`, `IsAttached`, `IsAttachedWithError`, `GetLastActivity`,
+    `ProcessAlive`, `ObserveLivenessWithError`; `freshView`). The view is the
+    provider for every other method and capability, so it is never kept or
+    passed on as the provider. `FreshReadsFor` returns `sp` unchanged for a
+    provider without the capability, an unknown route, or a router that falls
+    through to another backend (auto). Under `auto`, therefore, the decision
+    sites read the short memory (at most `probeMemoryTTL`, 5 s) for activity,
+    attachment and idle; liveness observed for an effect stays fresh, because
+    `auto.ObserveLivenessSince` calls `runtime.ObserveLivenessSince` per backend,
+    which reads through `FreshReadsFor`. No city runs `auto` today, and an
+    activity at most 5 s old is within the rule. `IsAttachedWithError` is
+    implemented here and is always read from the pod: its callers hold a
+    destructive action on it and need no wrapper. It answers `(value, nil)`, as the fallback to
+    `IsAttached` did, **including when the probe could not answer**: it never
+    returns `ErrRuntimeUnavailable`, which the capability contract
+    (`internal/runtime/runtime.go`) asks of "could not tell". So k8s must not
+    declare `CanReportAttachment` until it does, or a failed probe will open a
+    fence. Never route `runtime.FreshActivityProvider` through the view.
+  - **`runtime.ObserveLivenessSince` reads fresh on k8s without k8s
+    implementing `FreshLivenessObserver`.** Its fallback reads
+    `ObserveLivenessWithError(FreshReadsFor(sp, name), …)`, so the v2 "fresh
+    for the effect" readers (nudge delivery, fences, chat, healing, reap) never
+    get the memory. Do not add `ObserveLivenessSince` to k8s: it would make
+    `runtime.FreshReadable` true for k8s and change the fence tiers.
+  - **Concurrent callers share one exec**, hand-made (no `singleflight`). The
+    probe runs detached from its callers, bounded by
+    `livenessObservationTimeout`; each caller waits under its own context and
+    gets "unknown" when it expires, which does not cancel the probe.
+  - **Never keep a route's answer.** The memory is per session; a list built
+    from it has no slow shared mode.
+- **Execs are counted, per question and per class of caller** (`probe_count.go`).
+  Every exec on a probe path goes through `Provider.execInSession`, the one
+  place that counts; the count is under `class.question` (`api.liveness`,
+  `default.peek`, ...), with the questions `liveness`, `activity`,
+  `attachment`, `process`, `peek`, `meta` and `other` (the driving verbs and
+  untagged execs). A probe is counted once, under the question of the caller
+  that started it, never for the callers that joined it or were served from the
+  memory. Keep these invariants:
+  - **The tag travels in the context** (`execContext`), so the probe a caller
+    starts is counted for it although it runs detached. A new probe-path exec
+    calls `execInSession`, not `ops.execInPod`; start-up, staging and relaunch
+    are not questions about a session and stay uncounted.
+  - **The class is the provider view's.** `seamBackedProvider.CallerView(class)`
+    is a copy of the same concrete type (every capability assertion still
+    holds) over the same `raw`, so the memory and the counters are shared; the
+    `FreshReads` view keeps its class. A new method on the seam-backed provider
+    passes `s.class` to the raw `...For(class, ...)` form, never the plain
+    method, or its execs fall under `default`.
+  - **Exposure is one field, no log line.** `runtime.ExecCountReporter` gives
+    cumulative totals; `cmd/gc` adds them to the end-of-pass trace record as
+    `runtime_exec_counts` (always, armed trace or not). Read a window as the
+    difference of two passes. A composite is read at its leaves; hybrid is
+    copied leaf by leaf (`hybrid.Provider.CallerView`), so the count per class is
+    right behind it; auto is not copied, so its calls are counted as `default`. A
+    router used in a city must implement `runtime.CallerClassViewer` or accept
+    the `default` count.
+- **A page's probes are warmed in parallel, bounded** (`probeWarmConcurrency` 8,
+  `probeWarmTimeout` 4 s, `probe_memory.go`). `runtime.WarmSessionProbes(sp,
+  names)` groups names by leaf (`ResolveBackend`) and hands each group to a leaf
+  that implements `runtime.ProbeWarmer`; the others are not asked, so another
+  provider pays no probe more (REQ-012). The k8s warm-up asks the one probe a
+  row's `IsRunning` asks, through the memory like any non-deciding reader (not
+  fresh), only for a session whose pod status says `podServing` with a valid
+  key, and publishes into the memory only. Keep these invariants:
+  - **Where it is called.** Both session list handlers call it once per request,
+    before the runtime overlay (`Manager.EnrichInfos`), which reads every listed
+    active session before the page is cut; the rows read it again after. A
+    warm-up placed after the overlay warms nothing. No route is kept: each
+    request warms what it is about to read.
+  - **What it bounds, and what it does not.** The warm-up phase ends within
+    ceil(N / 8) x 4 s even when every exec blocks. A probe still running when its
+    wait ends is left to finish (10 s, `livenessObservationTimeout`) and
+    publishes if it answers. An error and a dead tmux are never kept, so the
+    session is probed again by the reader of its row: the worst case of a page
+    with several blocked execs is not shown to be shorter than without the
+    warm-up. Do not write a worst case for the page from the warm-up's bound.
+  - A decision still reads fresh: the warm-up never serves or weakens it.
+- `fakeK8sOps` plays the script: it answers `sh -s` by asking its configured
+  answers for each `tmux` and `pgrep` command, so a test that configures
+  `tmux has-session` still works. A test that configures the answer of
+  `sh -s` itself gets exactly that.

@@ -81,7 +81,7 @@ func readLegs(ctx context.Context, leaf runtime.Provider, name string, n needs, 
 		a := activityRead{Reportable: sessionActivityReportable(leaf, name)}
 		if a.Reportable {
 			last, ok := boundedProbe(ctx, func() activityRead {
-				at, err := leaf.GetLastActivity(name)
+				at, err := runtime.FreshReadsFor(leaf, name).GetLastActivity(name) // the fence decides on it: never a remembered answer
 				return activityRead{Last: at, Err: err}
 			})
 			a.Last, a.Err = last.Last, last.Err
@@ -176,7 +176,7 @@ func legacyProvedIdle(ctx context.Context, leaf runtime.Provider, name string, p
 		return false
 	}
 	last, ok := boundedProbe(ctx, func() error {
-		at, err := leaf.GetLastActivity(name)
+		at, err := runtime.FreshReadsFor(leaf, name).GetLastActivity(name) // a proof of idleness never rests on a remembered activity
 		if err == nil && !at.IsZero() && at.After(passNow) {
 			return errors.New("active since the pass")
 		}

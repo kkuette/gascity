@@ -1239,7 +1239,8 @@ func stopForceRequested(forceStopRequested func() bool) bool {
 // reports a failed probe as an error wherever the provider can tell one
 // (runtime.LivenessObserverWithError); elsewhere it is the bool IsRunning.
 func stopProbeRunning(sp runtime.Provider, name string) (bool, error) {
-	obs, err := runtime.ObserveLivenessWithError(sp, name, nil)
+	// The answer gates the stop path ("is it still running?"): read fresh.
+	obs, err := runtime.ObserveLivenessWithError(runtime.FreshReadsFor(sp, name), name, nil)
 	return obs.Running, err
 }
 

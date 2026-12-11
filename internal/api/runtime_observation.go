@@ -88,3 +88,51 @@ func (h providerSessionResponseHandle) Peek(_ context.Context, lines int) (strin
 	}
 	return h.provider.Peek(h.sessionName, lines)
 }
+
+// warmSessionListProbes asks the runtime, once, for the probes the runtime
+// overlay of a session list is about to ask one after another, so a provider
+// that can run them in parallel and bounded does (see [runtime.ProbeWarmer]).
+// The overlay (Manager.EnrichInfos, inside [filterEnrichReadModel]) reads the
+// runtime of every listed session that is persisted active, before the page is
+// cut, and the rows of the page read it again after: both are then answered by
+// the provider's memory. It is called before the overlay, with the sessions the
+// overlay will probe and no others: a closed session, a session the state or
+// template filter drops, and a session that is not persisted active are left
+// out. A provider without the capability gets no call, so no probe is added.
+//
+// It reads nothing for a request that is not made and keeps no route of its
+// own: each request warms what it is about to read.
+func warmSessionListProbes(sp runtime.Provider, listings []session.ListedSession, stateFilter, templateFilter string) {
+	if sp == nil || len(listings) == 0 || !stateFilterAdmitsActive(stateFilter) {
+		return
+	}
+	names := make([]string, 0, len(listings))
+	for _, listing := range listings {
+		info := listing.Info
+		if info.Closed || info.State != session.StateActive {
+			continue
+		}
+		if templateFilter != "" && info.Template != templateFilter {
+			continue
+		}
+		if name := strings.TrimSpace(info.SessionName); name != "" {
+			names = append(names, name)
+		}
+	}
+	runtime.WarmSessionProbes(sp, names)
+}
+
+// stateFilterAdmitsActive reports whether a list's state filter lets an active
+// session through: no filter (the open sessions), "all", or a list naming
+// "active" or "open".
+func stateFilterAdmitsActive(stateFilter string) bool {
+	if stateFilter == "" || stateFilter == "all" {
+		return true
+	}
+	for _, f := range strings.Split(stateFilter, ",") {
+		if f == "active" || f == "open" {
+			return true
+		}
+	}
+	return false
+}

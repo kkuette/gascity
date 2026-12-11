@@ -308,7 +308,7 @@ func attachLeg(ctx context.Context, leaf runtime.Provider, name string, escalate
 	}
 	if caps.CanReportActivity {
 		last, ok := boundedProbe(ctx, func() time.Time {
-			at, err := leaf.GetLastActivity(name)
+			at, err := runtime.FreshReadsFor(leaf, name).GetLastActivity(name) // the quiet window gates a destructive effect: read it fresh
 			if err != nil {
 				return time.Time{}
 			}

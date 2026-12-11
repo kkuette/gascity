@@ -46,12 +46,24 @@ var (
 	_ runtime.SessionObjectKiller             = (*Provider)(nil)
 	_ runtime.TurnEventProvider               = (*Provider)(nil)
 	_ runtime.TurnFenceProvider               = (*Provider)(nil)
+	_ runtime.CallerClassViewer               = (*Provider)(nil)
 )
 
 // New creates a hybrid provider. isRemote returns true for sessions
 // that should be managed by the remote provider.
 func New(local, remote runtime.Provider, isRemote func(string) bool) *Provider {
 	return &Provider{local: local, remote: remote, isRemote: isRemote}
+}
+
+// CallerView implements [runtime.CallerClassViewer]. The copy is the same
+// concrete type over the class views of both leaves, so every capability
+// assertion that holds on the original holds on it, and its route is the same
+// pure function of the name. A leaf that does not count per class is kept as it
+// is ([runtime.CallerView] returns it unchanged). The provider holds no state of
+// its own, so nothing needs sharing: the memory and the counters live in the
+// leaves.
+func (p *Provider) CallerView(class string) runtime.Provider {
+	return New(runtime.CallerView(p.local, class), runtime.CallerView(p.remote, class), p.isRemote)
 }
 
 // RouteFor implements [runtime.Router]. The route is a pure function of the

@@ -2361,11 +2361,16 @@ func (cs *controllerState) RolloutFlags() rollout.Flags { return cs.rolloutFlags
 
 var _ api.RolloutFlagsProvider = (*controllerState)(nil)
 
-// SessionProvider returns the current session provider.
+// SessionProvider returns the current session provider, as the API's view of
+// it: a provider that counts what its probes cost per class of caller hands
+// back a view that counts under the API class, sharing everything else with the
+// provider the reconciler and the lanes hold (see [runtime.CallerView]). Any
+// other provider is returned as it is. Hybrid hands back a copy over the API
+// view of both leaves; auto is returned as it is.
 func (cs *controllerState) SessionProvider() runtime.Provider {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
-	return cs.sp
+	return runtime.CallerView(cs.sp, runtime.CallerClassAPI)
 }
 
 // BeadStore returns the bead store for a rig (by name).

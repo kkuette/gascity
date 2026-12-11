@@ -34,9 +34,12 @@ import (
 
 // Compile-time interface checks.
 var (
-	_ runtime.Provider                  = (*Provider)(nil)
-	_ runtime.ExecProvider              = (*Provider)(nil)
-	_ runtime.LivenessObserverWithError = (*Provider)(nil)
+	_ runtime.Provider                    = (*Provider)(nil)
+	_ runtime.ExecProvider                = (*Provider)(nil)
+	_ runtime.LivenessObserverWithError   = (*Provider)(nil)
+	_ runtime.AttachmentObserverWithError = (*Provider)(nil)
+	_ runtime.FreshReader                 = (*Provider)(nil)
+	_ runtime.ProbeWarmer                 = (*Provider)(nil)
 )
 
 // livenessObservationTimeout bounds the Kubernetes API and pod-exec reads
@@ -75,6 +78,8 @@ type Provider struct {
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
+	probes             probeMemory        // short memory of probe answers that found the session running
+	execs              execCounter        // pod execs run for questions about sessions, per class and question
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -389,6 +394,8 @@ func newProviderWithOps(ops k8sOps) *Provider {
 
 // Start creates a new K8s pod running a tmux session with the agent command.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.probes.invalidate(name)
+	defer p.probes.invalidate(name)
 	if p.image == "" {
 		return fmt.Errorf("starting session %q: GC_K8S_IMAGE is required", name)
 	}
@@ -679,6 +686,8 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 // server itself died (not just the agent), respawn-pane fails and Relaunch
 // returns ErrSessionNotFound so the reconciler reprovisions.
 func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	p.probes.invalidate(name)
+	defer p.probes.invalidate(name)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -768,6 +777,11 @@ func k8sRequiresPostStartLiveness(cfg runtime.Config) bool {
 // genuine Kubernetes NotFound (the pod raced to gone) is treated as idempotent.
 // This mirrors the ssh provider's Stop discrimination.
 func (p *Provider) Stop(name string) error {
+	// Forget before the pods go, and again after: a probe that started in
+	// between finds no entry and publishes nothing, and no reader is served an
+	// answer about a pod this call removed.
+	p.probes.forget(name)
+	defer p.probes.forget(name)
 	ctx := context.Background()
 	label := SanitizeLabel(name)
 
@@ -792,95 +806,84 @@ func (p *Provider) Stop(name string) error {
 
 // Interrupt sends Ctrl-C to the tmux session inside the pod.
 func (p *Provider) Interrupt(name string) error {
-	_ = p.carrier().Interrupt(context.Background(), name) // best-effort
+	return p.interruptFor(runtime.CallerClassDefault, name)
+}
+
+// interruptFor is Interrupt on behalf of a class of caller.
+func (p *Provider) interruptFor(class, name string) error {
+	defer p.probes.invalidate(name)
+	_ = p.carrier().Interrupt(execContext(class, execQuestionOther), name) // best-effort
 	return nil
 }
 
-// IsRunning reports whether the session has a running pod with a live tmux session.
+// IsRunning reports whether the session has a serving pod (Running, not being
+// deleted) with a live tmux session. The pod's status answers a negative
+// without an exec; otherwise one probe asks.
 func (p *Provider) IsRunning(name string) bool {
-	ctx := context.Background()
-	podName, err := p.findRunningPod(ctx, name)
-	if err != nil {
-		return false
-	}
-	// Pod Running + tmux session alive.
-	_, err = p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
-	return err == nil
+	return p.runningFor(runtime.CallerClassDefault, name, false)
+}
+
+// runningFor is IsRunning on behalf of a class of caller; fresh skips the
+// probe memory.
+func (p *Provider) runningFor(class, name string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionLiveness), name, nil, fresh)
+	return ok && r.has == 0
+}
+
+// isRunningFresh is IsRunning read from the pod, never from the probe memory:
+// the answer a caller that acts on it (a verb gated on the session running)
+// needs.
+func (p *Provider) isRunningFresh(name string) bool {
+	return p.runningFor(runtime.CallerClassDefault, name, true)
 }
 
 // ObserveLivenessWithError reports pod and agent-process liveness without
 // collapsing Kubernetes API or pod-exec failures into confirmed absence.
 func (p *Provider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), livenessObservationTimeout)
+	return p.observeLiveness(runtime.CallerClassDefault, name, processNames, false)
+}
+
+// observeLiveness is ObserveLivenessWithError on behalf of a class of caller;
+// fresh skips the probe memory (see [Provider.FreshReads]).
+func (p *Provider) observeLiveness(class, name string, processNames []string, fresh bool) (runtime.Liveness, error) {
+	ctx, cancel := context.WithTimeout(execContext(class, execQuestionLiveness), livenessObservationTimeout)
 	defer cancel()
 
-	label := SanitizeLabel(name)
-	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool {
-		pod := firstRunningPod(pods)
-		if pod == nil {
-			return false
-		}
-		// A cached "agent container not running" status makes probeTmuxLiveness
-		// answer a definitive negative without exec; confirm it directly so a
-		// lagging watch cannot report a live session stopped.
-		if running, known := agentContainerRunning(pod); known && !running {
-			return false
-		}
-		return true
-	})
-	if err != nil {
-		return runtime.Liveness{}, fmt.Errorf("observing k8s session %q: listing pods: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
-	}
-	if len(pods) == 0 {
-		return runtime.Liveness{}, nil
-	}
-	pod := firstRunningPod(pods)
-	if pod == nil {
-		return runtime.Liveness{}, nil
-	}
-
-	alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
-	if !definitive {
-		return runtime.Liveness{}, fmt.Errorf("observing k8s session %q: tmux probe: %w: %w", name, runtime.ErrRuntimeUnavailable, probeErr)
-	}
-	if !alive {
-		return runtime.Liveness{}, nil
-	}
-	if len(processNames) == 0 {
-		return runtime.Liveness{Running: true, Alive: true}, nil
-	}
+	var names []string
 	for _, processName := range processNames {
-		if strings.TrimSpace(processName) == "" {
-			continue
+		if strings.TrimSpace(processName) != "" {
+			names = append(names, processName)
 		}
-		_, err := p.ops.execInPod(ctx, pod.Name, "agent", []string{"pgrep", "-f", processName}, nil)
-		if err == nil {
-			return runtime.Liveness{Running: true, Alive: true}, nil
-		}
-		var exitErr execerr.ExitError
-		if errors.As(err, &exitErr) && exitErr.Exited() {
-			continue
-		}
-		return runtime.Liveness{Running: true}, fmt.Errorf("observing k8s session %q process %q: %w: %w", name, processName, runtime.ErrRuntimeUnavailable, err)
 	}
-	return runtime.Liveness{Running: true}, nil
+	return p.observeSession(ctx, name, names, len(processNames) > 0, fresh)
 }
 
 // IsAttached reports whether a user terminal is connected to the tmux
 // session inside the pod.
 func (p *Provider) IsAttached(name string) bool {
-	ctx := context.Background()
-	podName, err := p.findRunningPod(ctx, name)
-	if err != nil {
-		return false
-	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}, nil)
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(output) == "1"
+	return p.attachedFor(runtime.CallerClassDefault, name, false)
+}
+
+// attachedFor is IsAttached on behalf of a class of caller; fresh skips the
+// probe memory.
+func (p *Provider) attachedFor(class, name string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionAttachment), name, nil, fresh)
+	return ok && r.attached()
+}
+
+// isAttachedFresh is IsAttached read from the pod, never from the probe memory.
+func (p *Provider) isAttachedFresh(name string) bool {
+	return p.attachedFor(runtime.CallerClassDefault, name, true)
+}
+
+// IsAttachedWithError implements [runtime.AttachmentObserverWithError]. The
+// callers of that capability hold a destructive action on the answer, so it
+// is read from the pod, never from the probe memory. The values are the ones
+// the fallback to IsAttached always gave: the error is nil, and a probe that
+// could not answer reads as "not attached" exactly as before. Reporting that
+// failure as an error is a separate change.
+func (p *Provider) IsAttachedWithError(name string) (bool, error) {
+	return p.isAttachedFresh(name), nil
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
@@ -905,38 +908,27 @@ func (p *Provider) Attach(name string) error {
 	return cmd.Run()
 }
 
-// ProcessAlive checks if the named processes are running inside the pod.
+// ProcessAlive checks if the named processes are running inside the pod. With
+// names, the answer is "tmux is alive and one of them is found", both read by
+// the same probe: a live process under a dead tmux is not a live session.
 func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		return true
 	}
-	ctx := context.Background()
-	label := SanitizeLabel(name)
+	return p.processAliveFor(runtime.CallerClassDefault, name, processNames, false)
+}
 
-	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool {
-		return len(pods) > 0 && pods[0].DeletionTimestamp == nil && pods[0].Status.Phase == corev1.PodRunning
-	})
-	if err != nil || len(pods) == 0 {
-		return false
-	}
-	pod := &pods[0]
+// processAliveFor is ProcessAlive with names on behalf of a class of caller;
+// fresh skips the probe memory.
+func (p *Provider) processAliveFor(class, name string, processNames []string, fresh bool) bool {
+	r, ok := p.askSession(execContext(class, execQuestionProcess), name, processNames, fresh)
+	return ok && r.has == 0 && r.found()
+}
 
-	// Check deletionTimestamp — pod in graceful shutdown is not alive.
-	if pod.DeletionTimestamp != nil {
-		return false
-	}
-	if pod.Status.Phase != corev1.PodRunning {
-		return false
-	}
-
-	for _, pname := range processNames {
-		_, err := p.ops.execInPod(ctx, pod.Name, "agent",
-			[]string{"pgrep", "-f", pname}, nil)
-		if err == nil {
-			return true
-		}
-	}
-	return false
+// processAliveFresh is ProcessAlive with names, read from the pod, never from
+// the probe memory.
+func (p *Provider) processAliveFresh(name string, processNames []string) bool {
+	return p.processAliveFor(runtime.CallerClassDefault, name, processNames, true)
 }
 
 // Nudge types a message into the tmux session followed by Enter.
@@ -945,7 +937,12 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 // delivery is a poke whose keystroke echo GetLastActivity discounts (see
 // [Provider.poke]).
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
-	ctx := context.Background()
+	return p.nudgeFor(runtime.CallerClassDefault, name, content)
+}
+
+// nudgeFor is Nudge on behalf of a class of caller.
+func (p *Provider) nudgeFor(class, name string, content []runtime.ContentBlock) error {
+	ctx := execContext(class, execQuestionOther)
 	return p.poke(ctx, name, func() error { return p.carrier().Nudge(ctx, name, content) })
 }
 
@@ -954,7 +951,12 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 // Best-effort on a missing session (contract: no-op), but a genuine
 // transport failure to a live pod is propagated (#4389).
 func (p *Provider) SendKeys(name string, keys ...string) error {
-	ctx := context.Background()
+	return p.sendKeysFor(runtime.CallerClassDefault, name, keys...)
+}
+
+// sendKeysFor is SendKeys on behalf of a class of caller.
+func (p *Provider) sendKeysFor(class, name string, keys ...string) error {
+	ctx := execContext(class, execQuestionOther)
 	if err := p.poke(ctx, name, func() error { return p.carrier().SendKeys(ctx, name, keys...) }); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
 		return err
 	}
@@ -969,6 +971,10 @@ func (p *Provider) SendKeys(name string, keys ...string) error {
 // clock, so the echo is matched there and only the grace runs on the
 // provider's ([runtime.PokeLedger]).
 func (p *Provider) poke(ctx context.Context, name string, send func() error) error {
+	// The keystrokes move the session's activity: what was read before them is
+	// not served after them. A read that started before the invalidation cannot
+	// publish across it.
+	defer p.probes.invalidate(name)
 	commit := p.pokes.Begin(name, p.rawActivity(ctx, name))
 	if err := send(); err != nil {
 		return err
@@ -992,12 +998,12 @@ func (p *Provider) RunLive(_ string, _ runtime.Config) error {
 
 // SetMeta stores a key-value pair in the tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
-	ctx := context.Background()
+	ctx := execContext(runtime.CallerClassDefault, execQuestionMeta)
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
+	_, _ = p.execInSession(ctx, podName,
 		[]string{"tmux", "set-environment", "-t", tmuxSession, key, value}, nil)
 	return nil
 }
@@ -1006,7 +1012,12 @@ func (p *Provider) SetMeta(name, key, value string) error {
 // keys (isPodIdentityKey) are read from the serving pod's spec first, with
 // that pod's tmux environment as the fallback (getPodIdentityMeta).
 func (p *Provider) GetMeta(name, key string) (string, error) {
-	ctx := context.Background()
+	return p.getMetaFor(runtime.CallerClassDefault, name, key)
+}
+
+// getMetaFor is GetMeta on behalf of a class of caller.
+func (p *Provider) getMetaFor(class, name, key string) (string, error) {
+	ctx := execContext(class, execQuestionMeta)
 	if isPodIdentityKey(key) {
 		return p.getPodIdentityMeta(ctx, name, key)
 	}
@@ -1014,7 +1025,7 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 	if err != nil {
 		return "", nil
 	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
+	output, err := p.execInSession(ctx, podName,
 		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
 	if err != nil {
 		return "", nil
@@ -1053,7 +1064,7 @@ func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (st
 	if found && value != "" {
 		return value, nil
 	}
-	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
+	output, err := p.execInSession(ctx, pod.Name,
 		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
@@ -1114,19 +1125,29 @@ func firstRunningPod(pods []corev1.Pod) *corev1.Pod {
 
 // RemoveMeta removes a metadata key from the tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
-	ctx := context.Background()
+	ctx := execContext(runtime.CallerClassDefault, execQuestionMeta)
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
 	}
-	_, _ = p.ops.execInPod(ctx, podName, "agent",
+	_, _ = p.execInSession(ctx, podName,
 		[]string{"tmux", "set-environment", "-t", tmuxSession, "-u", key}, nil)
 	return nil
 }
 
 // Peek captures the last N lines of tmux pane output (best-effort: empty on failure).
 func (p *Provider) Peek(name string, lines int) (string, error) {
-	out, _ := p.carrier().Peek(context.Background(), name, lines) // best-effort
+	return p.peekFor(runtime.CallerClassDefault, name, lines)
+}
+
+// peekFor is Peek on behalf of a class of caller.
+func (p *Provider) peekFor(class, name string, lines int) (string, error) {
+	ctx := execContext(class, execQuestionPeek)
+	pod, verdict, err := p.servingPod(ctx, name)
+	if err != nil || !verdict.canExec() {
+		return "", nil
+	}
+	out, _ := runtime.NewTmuxCarrier(pinnedPod{p: p, pod: pod.Name}, tmuxSession).Peek(ctx, name, lines) // best-effort
 	return out, nil
 }
 
@@ -1173,7 +1194,20 @@ func (p *Provider) ListRunningShared() bool { return true }
 // pinned at creation/attach time for a detached session and does not advance
 // when the agent prints output.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	return p.pokes.Discount(name, p.rawActivity(context.Background(), name), p.clock()), nil
+	return p.activityFor(runtime.CallerClassDefault, name, false)
+}
+
+// activityFor is GetLastActivity on behalf of a class of caller; fresh skips
+// the probe memory.
+func (p *Provider) activityFor(class, name string, fresh bool) (time.Time, error) {
+	r, _ := p.askSession(execContext(class, execQuestionActivity), name, nil, fresh)
+	return p.pokes.Discount(name, r.activity(), p.clock()), nil
+}
+
+// lastActivityFresh is GetLastActivity read from the pod, never from the probe
+// memory.
+func (p *Provider) lastActivityFresh(name string) (time.Time, error) {
+	return p.activityFor(runtime.CallerClassDefault, name, true)
 }
 
 // rawActivity reads the session's raw activity clock, the newest
@@ -1188,7 +1222,13 @@ func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
 func (p *Provider) ClearScrollback(name string) error {
-	_ = p.carrier().ClearScrollback(context.Background(), name) // best-effort
+	return p.clearScrollbackFor(runtime.CallerClassDefault, name)
+}
+
+// clearScrollbackFor is ClearScrollback on behalf of a class of caller.
+func (p *Provider) clearScrollbackFor(class, name string) error {
+	defer p.probes.invalidate(name)
+	_ = p.carrier().ClearScrollback(execContext(class, execQuestionOther), name) // best-effort
 	return nil
 }
 
@@ -1308,7 +1348,25 @@ func (p *Provider) Exec(ctx context.Context, name string, argv []string) ([]byte
 	if err != nil {
 		return nil, -1, fmt.Errorf("k8s exec %q: %w", name, err)
 	}
-	out, err := p.ops.execInPod(ctx, podName, "agent", argv, nil)
+	return p.execInSessionPod(ctx, podName, argv)
+}
+
+// pinnedPod is the exec connection to one pod already resolved, for callers that
+// read the pod's status themselves and must not read it a second time.
+type pinnedPod struct {
+	p   *Provider
+	pod string
+}
+
+// Exec runs argv in the pinned pod; the session name is not consulted.
+func (x pinnedPod) Exec(ctx context.Context, _ string, argv []string) ([]byte, int, error) {
+	return x.p.execInSessionPod(ctx, x.pod, argv)
+}
+
+// execInSessionPod runs argv in podName's "agent" container with the result
+// shape [runtime.ExecProvider] defines.
+func (p *Provider) execInSessionPod(ctx context.Context, podName string, argv []string) ([]byte, int, error) {
+	out, err := p.execInSession(ctx, podName, argv, nil)
 	if err != nil {
 		var exitErr execerr.ExitError
 		if errors.As(err, &exitErr) && exitErr.Exited() {
