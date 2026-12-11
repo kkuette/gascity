@@ -85,8 +85,11 @@ type FreshLivenessObserver interface {
 // ObserveLivenessSince returns a liveness read taken at or after since. A
 // provider without [FreshLivenessObserver] answers from
 // [ObserveLivenessWithError]: acp and subprocess probe their control socket on
-// every call, so that read is already fresh. A provider that caches must
-// implement the capability before v2 reads it.
+// every call, so that read is already fresh. A provider that keeps a short
+// memory of an earlier probe offers [FreshReader] (k8s); the fallback reads
+// through [FreshReadsFor], so the memory never answers a fresh read. A
+// provider that caches in another way must implement the capability before
+// v2 reads it.
 func ObserveLivenessSince(sp Provider, name string, processNames []string, since time.Time) (Liveness, error) {
 	if sp == nil || strings.TrimSpace(name) == "" {
 		return Liveness{}, nil
@@ -95,5 +98,5 @@ func ObserveLivenessSince(sp Provider, name string, processNames []string, since
 		obs, err := observer.ObserveLivenessSince(name, processNames, since)
 		return normalizeLiveness(obs), err
 	}
-	return ObserveLivenessWithError(sp, name, processNames)
+	return ObserveLivenessWithError(FreshReadsFor(sp, name), name, processNames)
 }

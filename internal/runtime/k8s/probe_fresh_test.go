@@ -212,3 +212,41 @@ func TestFreshViewIsOnlyTheSixReads(t *testing.T) {
 		t.Errorf("view Peek = %q, %v; want the provider's capture", got, err)
 	}
 }
+
+// TestObserveLivenessSinceReadsThroughFreshView: runtime.ObserveLivenessSince
+// is the v2 "fresh for the effect" read (nudge delivery, entry and turn
+// fences, chat, healing a sleeping row, ownerless reap). The k8s provider does
+// not implement runtime.FreshLivenessObserver (it would change FreshReadable),
+// so the helper's fallback must read through FreshReadsFor: a remembered "yes"
+// never answers it. Kills: the fallback reading the 5 s memory on k8s.
+func TestObserveLivenessSinceReadsThroughFreshView(t *testing.T) {
+	for _, fx := range newFreshFixtures(t) {
+		t.Run(fx.name, func(t *testing.T) {
+			if _, ok := fx.sp.(runtime.FreshLivenessObserver); ok {
+				t.Fatal("k8s implements FreshLivenessObserver: FreshReadable would turn true for it")
+			}
+			names := []string{"worker"}
+			if l, err := runtime.ObserveLivenessWithError(fx.sp, "sess-1", names); err != nil || !l.Running || !l.Alive {
+				t.Fatalf("setup: ObserveLivenessWithError = (%+v, %v), want running and alive", l, err)
+			}
+			fx.alive["sess-1"] = false
+			fx.clock.Advance(time.Second)
+
+			// The plain read still hears the memory.
+			if l, _ := runtime.ObserveLivenessWithError(fx.sp, "sess-1", names); !l.Running {
+				t.Fatal("setup: the plain read did not hear the memory")
+			}
+			before := probes(fx.fake)
+			got, err := runtime.ObserveLivenessSince(fx.sp, "sess-1", names, fx.clock.Now())
+			if err != nil || got.Running || got.Alive {
+				t.Fatalf("ObserveLivenessSince = (%+v, %v), want not running and not alive from the pod", got, err)
+			}
+			if n := probes(fx.fake) - before; n != 1 {
+				t.Fatalf("ObserveLivenessSince ran %d probes, want 1", n)
+			}
+			if got, err := runtime.ObserveLivenessSince(fx.sp, "sess-1", nil, fx.clock.Now()); err != nil || got.Running {
+				t.Fatalf("ObserveLivenessSince without names = (%+v, %v), want not running", got, err)
+			}
+		})
+	}
+}

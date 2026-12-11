@@ -232,3 +232,51 @@ func TestWarmSessionProbesIsANoOpWithoutTheCapability(t *testing.T) {
 		t.Errorf("a leaf behind an unknown route, or asked for no name, was warmed: %v", leaf.calls)
 	}
 }
+
+// viewLivenessProvider answers its liveness read from its label.
+type viewLivenessProvider struct {
+	*runtime.Fake
+	label string
+}
+
+func (v viewLivenessProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	if v.label == "view" {
+		return runtime.Liveness{Running: false}, nil
+	}
+	return runtime.Liveness{Running: true, Alive: true}, nil
+}
+
+// freshViewLeaf offers a fresh view whose liveness read differs from its own.
+type freshViewLeaf struct{ viewLivenessProvider }
+
+func (l freshViewLeaf) FreshReads() runtime.Provider {
+	return viewLivenessProvider{Fake: l.Fake, label: "view"}
+}
+
+// ObserveLivenessSince falls back to the error-bearing read; a provider that
+// keeps a short memory (FreshReader) is read through its fresh view, a provider
+// without the capability is read as before, and a router that implements
+// FreshLivenessObserver answers for itself, never unwrapped.
+// Kills: the fallback reading a caching provider's memory.
+func TestObserveLivenessSinceFallbackReadsThroughFreshView(t *testing.T) {
+	fake := runtime.NewFake()
+	leaf := freshViewLeaf{viewLivenessProvider{Fake: fake, label: "own"}}
+	since := time.Now()
+
+	got, err := runtime.ObserveLivenessSince(leaf, "sess-1", nil, since)
+	if err != nil || got.Running {
+		t.Fatalf("FreshReader leaf: got (%+v, %v), want the view's not running", got, err)
+	}
+
+	plain := viewLivenessProvider{Fake: fake, label: "own"}
+	got, err = runtime.ObserveLivenessSince(plain, "sess-1", nil, since)
+	if err != nil || !got.Running || !got.Alive {
+		t.Fatalf("provider without the capability: got (%+v, %v), want its own read", got, err)
+	}
+
+	router := fallingRouter{plainRouter{Provider: plain, to: leaf, known: true}}
+	got, err = runtime.ObserveLivenessSince(router, "sess-1", nil, since)
+	if err != nil || got.Running {
+		t.Fatalf("FreshLivenessObserver router: got (%+v, %v), want the router's own answer, not unwrapped", got, err)
+	}
+}

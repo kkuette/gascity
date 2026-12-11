@@ -201,6 +201,10 @@ func (m *probeMemory) sweep(now time.Time) {
 func (p *Provider) probeServing(ctx context.Context, name string, pod *corev1.Pod, names []string, fresh bool) (podProbe, error) {
 	key := podProbeKey(pod)
 	if !key.valid() {
+		// No key, no memory and no detached probe: bound this caller's own
+		// probe here, as runFlight bounds the others.
+		ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
+		defer cancel()
 		return p.probeSession(ctx, pod, names)
 	}
 	now := p.clock()

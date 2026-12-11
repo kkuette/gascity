@@ -210,8 +210,17 @@ invariants when touching it:
     through to another backend (auto). `IsAttachedWithError` is implemented here
     and is always read from the pod: its callers hold a destructive action on it
     and need no wrapper. It answers `(value, nil)`, as the fallback to
-    `IsAttached` did. Never route `runtime.FreshActivityProvider` through the
-    view.
+    `IsAttached` did, **including when the probe could not answer**: it never
+    returns `ErrRuntimeUnavailable`, which the capability contract
+    (`internal/runtime/runtime.go`) asks of "could not tell". So k8s must not
+    declare `CanReportAttachment` until it does, or a failed probe will open a
+    fence. Never route `runtime.FreshActivityProvider` through the view.
+  - **`runtime.ObserveLivenessSince` reads fresh on k8s without k8s
+    implementing `FreshLivenessObserver`.** Its fallback reads
+    `ObserveLivenessWithError(FreshReadsFor(sp, name), …)`, so the v2 "fresh
+    for the effect" readers (nudge delivery, fences, chat, healing, reap) never
+    get the memory. Do not add `ObserveLivenessSince` to k8s: it would make
+    `runtime.FreshReadable` true for k8s and change the fence tiers.
   - **Concurrent callers share one exec**, hand-made (no `singleflight`). The
     probe runs detached from its callers, bounded by
     `livenessObservationTimeout`; each caller waits under its own context and
