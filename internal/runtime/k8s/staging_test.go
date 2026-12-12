@@ -1236,3 +1236,112 @@ func TestStageFilesLeavesStoreFilesToWorkDirAndNonHostedScopes(t *testing.T) {
 		t.Error("staged store files for a session with no hosted identity")
 	}
 }
+
+// zeroReader yields zero bytes forever: a source no test could read to the end.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestFakeExecInPodRejectsStdinOverLimit(t *testing.T) {
+	const limit = 1024
+	exec := func(t *testing.T, stdin io.Reader) (*fakeK8sOps, error) {
+		t.Helper()
+		fake := newFakeK8sOps()
+		fake.stdinLimit = limit
+		_, err := fake.execInPod(context.Background(), "gc-test-pod", "agent", []string{"cat"}, stdin)
+		return fake, err
+	}
+
+	t.Run("exactly the limit passes and is recorded whole", func(t *testing.T) {
+		payload := strings.Repeat("a", limit)
+		fake, err := exec(t, strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("execInPod with %d bytes: %v", limit, err)
+		}
+		if got := fake.calls[len(fake.calls)-1].stdin; got != payload {
+			t.Errorf("recorded stdin has %d bytes, want the %d sent", len(got), limit)
+		}
+	})
+
+	t.Run("one byte over the limit fails with a clear message", func(t *testing.T) {
+		fake, err := exec(t, strings.NewReader(strings.Repeat("a", limit+1)))
+		if err == nil {
+			t.Fatalf("execInPod with %d bytes succeeded, want the stdin limit error", limit+1)
+		}
+		for _, want := range []string{"fake exec stdin exceeded 1024 bytes", "t.TempDir()"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q", err, want)
+			}
+		}
+		if got := len(fake.calls[len(fake.calls)-1].stdin); got > limit {
+			t.Errorf("recorded stdin has %d bytes, want at most the %d limit", got, limit)
+		}
+	})
+
+	t.Run("an endless reader fails in bounded time without answering", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		fake.stdinLimit = limit
+		answered := false
+		fake.execFunc = func(string, []string) (string, error) {
+			answered = true
+			return "", nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := fake.execInPod(context.Background(), "gc-test-pod", "agent", []string{"cat"}, zeroReader{})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "fake exec stdin exceeded") {
+				t.Fatalf("execInPod error = %v, want the stdin limit error", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("execInPod did not return on an endless reader")
+		}
+		if answered {
+			t.Error("the fake answered a command whose stdin was over the limit")
+		}
+	})
+
+	t.Run("no stdin is not limited", func(t *testing.T) {
+		if _, err := exec(t, nil); err != nil {
+			t.Fatalf("execInPod without stdin: %v", err)
+		}
+	})
+}
+
+func TestStartFailsFastWhenTheFakeWouldStreamAnUndeclaredTree(t *testing.T) {
+	const limit = 1024
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "big.bin"), make([]byte, 4*limit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeK8sOps()
+	fake.stdinLimit = limit
+	fake.execFunc = func(_ string, cmd []string) (string, error) {
+		if len(cmd) == 6 && cmd[5] == archiveExtractAck {
+			return archiveExtractAck, nil
+		}
+		return "", nil
+	}
+	p := newProviderWithOps(initRunningOps{fake})
+	p.prebaked = false
+	p.postStartSettle = 0
+	err := p.Start(context.Background(), "gc-test-agent", runtime.Config{
+		Command: "claude",
+		WorkDir: city,
+		Env:     map[string]string{"GC_AGENT": "mayor", "GC_CITY": city},
+	})
+	if err == nil {
+		t.Fatal("Start succeeded although the city streamed more than the fake's stdin limit")
+	}
+	for _, want := range []string{"initializing City in pod", "fake exec stdin exceeded 1024 bytes"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Start error %q does not contain %q", err, want)
+		}
+	}
+}
