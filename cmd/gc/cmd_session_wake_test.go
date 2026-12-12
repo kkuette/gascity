@@ -629,9 +629,10 @@ func TestDoSessionWake_SuspendedRigRejectsWake(t *testing.T) {
 				Agents: []config.Agent{agent},
 				Rigs:   []config.Rig{{Name: "frontend", SuspendedOnStart: tt.rigSuspended}},
 			}
-			cityPath := "/city"
+			// The wake reads the runtime suspension state under the city
+			// path, so the path must be a directory this test owns.
+			cityPath := t.TempDir()
 			if tt.runtimeOverride != nil {
-				cityPath = t.TempDir()
 				st := suspensionstate.State{}
 				suspensionstate.SetRig(&st, "frontend", tt.runtimeOverride)
 				if err := suspensionstate.Save(fsys.OSFS{}, cityPath, st); err != nil {

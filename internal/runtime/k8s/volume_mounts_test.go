@@ -468,8 +468,11 @@ func TestStartWithoutCityVolumeStillStages(t *testing.T) {
 	p.volumeMounts = []runtime.K8sVolumeMount{{Claim: "shared-cache", MountPath: "/cache", ReadOnly: true}}
 	fake.setExecResult(SanitizeName("gc-test-agent"), []string{"tmux", "has-session", "-t", "main"}, "", nil)
 	// work_dir is the city root, so no init container waits to be staged.
+	// The city is a path no machine has, so staging it copies nothing.
+	city := absentHostPath(t, "city")
 	cfg := stagedConfig()
-	cfg.WorkDir = "/city"
+	cfg.WorkDir = city
+	cfg.Env["GC_CITY"] = city
 	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
