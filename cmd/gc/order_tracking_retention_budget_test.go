@@ -714,22 +714,30 @@ func TestOrderTrackingRetentionLiveRootsKeepsAtLeastWhatThePerRootCheckKeeps(t *
 	}
 	seed := []beads.Bead{
 		root("r-stamped"), stamped("s1", "r-stamped", "open"),
-		root("r-parent"), {ID: "s2", Title: "step", Status: "in_progress", Type: "task", ParentID: "r-parent"},
-		root("r-grand"), {ID: "g-mid", Title: "mid", Status: "closed", Type: "task", ParentID: "r-grand"}, {ID: "g-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "g-mid"},
-		root("r-mail"), {ID: "m1", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-mail"}},
+		root("r-parent"),
+		{ID: "s2", Title: "step", Status: "in_progress", Type: "task", ParentID: "r-parent"},
+		root("r-grand"),
+		{ID: "g-mid", Title: "mid", Status: "closed", Type: "task", ParentID: "r-grand"},
+		{ID: "g-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "g-mid"},
+		root("r-mail"),
+		{ID: "m1", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-mail"}},
 		root("r-closed"), stamped("c1", "r-closed", "closed"),
 		root("r-none"),
-		root("r-stamped-chain"), {ID: "sc-mid", Title: "mid", Status: "closed", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-stamped-chain"}},
+		root("r-stamped-chain"),
+		{ID: "sc-mid", Title: "mid", Status: "closed", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-stamped-chain"}},
 		{ID: "sc-leaf", Title: "leaf", Status: "open", Type: "task", ParentID: "sc-mid"},
-		root("r-other"), {ID: "other-step", Title: "step", Status: "open", Type: "task", ParentID: "unrelated-open-parent"},
+		root("r-other"),
+		{ID: "other-step", Title: "step", Status: "open", Type: "task", ParentID: "unrelated-open-parent"},
 		{ID: "unrelated-open-parent", Title: "p", Status: "open", Type: "task"},
 		// Work under a transient bead: the mail is not live work, its open child is.
-		root("r-undermail"), {ID: "m2", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-undermail"}},
+		root("r-undermail"),
+		{ID: "m2", Title: "mail", Status: "open", Type: "message", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "r-undermail"}},
 		{ID: "e2", Title: "step", Status: "open", Type: "task", ParentID: "m2"},
 		// A graph.v2 shape: a stamped dependent of the root (a blocks edge), closed,
 		// with an open step linked to it by ParentID and carrying no stamp itself.
 		{ID: "r-graph", Title: "order:x", Status: "closed", Type: "task", Labels: []string{labelOrderTracking}, Metadata: map[string]string{beadmeta.StepRefMetadataKey: "root"}},
-		stamped("d1", "r-graph", "closed"), {ID: "e1", Title: "step", Status: "open", Type: "task", ParentID: "d1"},
+		stamped("d1", "r-graph", "closed"),
+		{ID: "e1", Title: "step", Status: "open", Type: "task", ParentID: "d1"},
 	}
 	deps := []beads.Dep{{IssueID: "d1", DependsOnID: "r-graph", Type: "blocks"}}
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, deps)}
