@@ -10609,3 +10609,46 @@ func TestPodSessionResumeProbeWakeFailure(t *testing.T) {
 		})
 	}
 }
+
+// Kills a pod session probed in the supervisor's path space because its agent
+// is pinned to session = "tmux", or because GC_SESSION sends the city to
+// k8s (gascity#28, review R1): both still run in a pod, so the keyed transcript
+// the agent wrote under the pod's /workspace on the volume is found, and the
+// committed key is kept and resumed rather than cleared as stale.
+func TestPodSessionResumeProbeFollowsTheRuntimeRoute(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		env    string
+		mutate func(cfg *config.City, tp *TemplateParams)
+	}{
+		{
+			name: "an agent pinned to tmux under a k8s city",
+			mutate: func(_ *config.City, tp *TemplateParams) {
+				tp.SessionOverride = "tmux"
+				tp.EffectiveSessionProvider = "tmux"
+			},
+		},
+		{
+			name: "GC_SESSION=k8s over a tmux city",
+			env:  "k8s",
+			mutate: func(cfg *config.City, tp *TemplateParams) {
+				cfg.Session.Provider = "tmux"
+				tp.EffectiveSessionProvider = "tmux"
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", c.env)
+			city, cfg, tp := podResumeCity(t, "k-1", "")
+			city, cfg, tp = podResumeCity(t, "k-1", "-workspace")
+			c.mutate(cfg, &tp)
+			if _, dir, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); !probeable || dir != "/workspace" {
+				t.Fatalf("launchTranscriptTarget dir %q, probeable %v; want the pod's /workspace, probeable", dir, probeable)
+			}
+			command, meta := preparePodResume(t, city, cfg, tp)
+			if !strings.Contains(command, "--resume k-1") || meta["session_key"] != "k-1" || meta["continuation_reset_pending"] != "" {
+				t.Fatalf("command %q, metadata %v; want the key k-1 kept and resumed", command, meta)
+			}
+		})
+	}
+}

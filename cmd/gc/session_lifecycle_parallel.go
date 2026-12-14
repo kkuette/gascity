@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -3591,15 +3592,29 @@ func launchTranscriptTarget(cfg *config.City, cityPath string, tp TemplateParams
 }
 
 // launchRunsInPod reports whether the launch of tp as sessionName runs in a
-// Kubernetes pod: the effective session provider is k8s, or hybrid and the
-// hybrid rule sends the session name to k8s.
+// Kubernetes pod, by the rule the runtime routes by. The agent's transport must
+// be one that can land in a pod (agentSessionCanLandInPod: a tmux agent is still
+// routed by the city's provider, an explicit acp agent is not). The city's
+// provider is then GC_SESSION when it is set, else [session] provider
+// (sessionProviderContextForCity): k8s runs in a pod, and hybrid runs in one
+// when the hybrid rule sends the session name to k8s (hybridRemoteMatcher).
+//
+// tp.EffectiveSessionProvider, the provider the agent resolved on its own,
+// decides only for a caller whose city names no provider and whose agent pins
+// no transport.
 func launchRunsInPod(cfg *config.City, tp TemplateParams, sessionName string) bool {
 	if cfg == nil {
 		return false
 	}
-	provider := tp.EffectiveSessionProvider
+	envProvider := strings.TrimSpace(os.Getenv("GC_SESSION"))
+	provider := envProvider
 	if provider == "" {
-		provider = effectiveSessionProvider(tp.SessionOverride, cfg.Session.Provider)
+		provider = strings.TrimSpace(cfg.Session.Provider)
+	}
+	if provider == "" && strings.TrimSpace(tp.SessionOverride) == "" {
+		provider = strings.TrimSpace(tp.EffectiveSessionProvider)
+	} else if !agentSessionCanLandInPod(tp.SessionOverride, cfg.Session.Provider, envProvider) {
+		return false
 	}
 	switch provider {
 	case "k8s":
