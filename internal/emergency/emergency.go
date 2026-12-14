@@ -291,9 +291,9 @@ func writeFileAtomic(finalPath string, data []byte, mode os.FileMode) error {
 	return fmt.Errorf("creating temp spool file after retries in %s: %w", dir, lastErr)
 }
 
-// linkTempFile publishes tmpPath as finalPath, refusing an existing record. It
-// hard-links, or copies exclusively on a filesystem that refuses hard links
-// (see fsys.PublishNew).
+// linkTempFile publishes tmpPath as finalPath, refusing an existing record. How
+// it does so, including on a filesystem that refuses hard links, is
+// fsys.PublishNew's business.
 func linkTempFile(tmpPath, finalPath string) error {
 	if err := fsys.PublishNew(tmpPath, finalPath); err != nil {
 		if os.IsExist(err) {

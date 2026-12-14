@@ -684,11 +684,11 @@ func splitFloorBefore(cityPath string, old storageSplitJournal, present bool) (f
 // have changed since. A pin it cannot remove is a warning that names it: the
 // new split goes on, and the snapshot stays until the pin is removed.
 //
-// The aside copy is a hard link (a plain copy on a city directory that refuses
-// hard links, see fsys.PublishNew), and the live journal stays where it is until
-// the caller's next write replaces it atomically: there is never a moment
-// with no live journal, so a run stopped between the two leaves the old one,
-// and its floor record, live.
+// The aside copy is published by fsys.PublishNew (a hard link, or a whole copy
+// on a city directory that refuses hard links), and the live journal stays
+// where it is until the caller's next write replaces it atomically: there is
+// never a moment with no live journal, so a run stopped between the two leaves
+// the old one, and its floor record, live.
 func (r *splitRun) retireJournal(old storageSplitJournal) error {
 	state := "superseded"
 	switch old.Phase {
