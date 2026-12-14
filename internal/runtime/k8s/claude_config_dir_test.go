@@ -383,3 +383,44 @@ func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 		t.Errorf("dynamic user's default directory is not rewritten: %s", got)
 	}
 }
+
+// Pins the controller's mapping of the config dir to the volumes that nest under
+// the city (gascity#28, review R3): only a config dir the city volume holds is
+// the controller's own city, so a writable operator mount inside /workspace
+// holding the config dir is a different volume the controller does not see.
+func TestControllerConversationLocationNestedVolume(t *testing.T) {
+	const city = "/gc/cities/example-city"
+	nested := append(claudeConfigDirMounts(), runtime.K8sVolumeMount{Claim: "shared-data", MountPath: "/workspace/shared"})
+	for _, tc := range []struct {
+		name     string
+		operator map[string]string
+		mounts   []runtime.K8sVolumeMount
+		want     ConversationLocation
+	}{
+		{
+			name:     "config dir on a writable volume nested in the city volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/shared/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace"},
+		},
+		{
+			name:     "config dir on the city volume beside a nested volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: city + "/.claude/projects"},
+		},
+		{
+			name:     "config dir on a sibling directory of a nested volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/shared-other/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: city + "/shared-other/.claude/projects"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ControllerConversationLocation(city, city, nil, tc.operator, tc.mounts)
+			if !ok || got != tc.want {
+				t.Errorf("ControllerConversationLocation = %+v, %v; want %+v, true", got, ok, tc.want)
+			}
+		})
+	}
+}
