@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 )
 
@@ -41,6 +42,12 @@ func copyExclusive(srcPath, newPath string) (err error) {
 	}
 	dst, err := os.OpenFile(newPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			// Return the *PathError untouched: it already names newPath, and
+			// os.IsExist, which does not unwrap, recognizes it as it does the
+			// error of the hard-link path.
+			return err
+		}
 		return fmt.Errorf("publishing %s without a hard link: %w", newPath, err)
 	}
 	defer func() {

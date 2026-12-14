@@ -106,3 +106,33 @@ func TestPublishNewReportsOtherLinkErrors(t *testing.T) {
 		t.Fatalf("a failed publish left a target behind: %v", statErr)
 	}
 }
+
+// os.IsExist does not unwrap, unlike errors.Is: callers that test the result
+// of PublishNew with it (the historical form of the check) must still see an
+// existing target on both paths.
+func TestPublishNewExistingTargetSatisfiesOsIsExist(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		noLink bool
+	}{{"hard link", false}, {"copy fallback", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noLink {
+				refuseHardLinks(t)
+			}
+			dir := t.TempDir()
+			src := writeSource(t, dir, "second\n", 0o644)
+			dst := filepath.Join(dir, "published")
+			if err := os.WriteFile(dst, []byte("first\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := PublishNew(src, dst)
+			if !os.IsExist(err) {
+				t.Fatalf("os.IsExist(%v) = false, want true", err)
+			}
+			if !errors.Is(err, fs.ErrExist) {
+				t.Fatalf("errors.Is(%v, fs.ErrExist) = false, want true", err)
+			}
+		})
+	}
+}
