@@ -484,21 +484,19 @@ func TestProbeCoalescesConcurrentCallers(t *testing.T) {
 		}()
 	}
 	g.waitEntered(t, 1)
-	// Every caller that has reached the probe is waiting behind it: the leader
-	// is in the pod, the rest joined its flight or are about to find its answer.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		p.probes.mu.Lock()
-		e := p.probes.sessions["sess-1"]
-		flights := 0
-		if e != nil {
-			flights = len(e.flights)
-		}
-		p.probes.mu.Unlock()
-		if flights == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	// The leader is in the pod, so its flight is registered: runFlight starts
+	// only after the flight is appended under the lock, and it stays registered
+	// until the gate is released. Every other caller joined it or is about to
+	// find its answer. A second flight here is a coalescing failure, not
+	// something to wait out.
+	p.probes.mu.Lock()
+	flights := 0
+	if e := p.probes.sessions["sess-1"]; e != nil {
+		flights = len(e.flights)
+	}
+	p.probes.mu.Unlock()
+	if flights != 1 {
+		t.Errorf("flights = %d with the leader inside the pod, want 1", flights)
 	}
 	close(g.release)
 	wg.Wait()
