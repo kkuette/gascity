@@ -98,11 +98,11 @@ func execSummary(fake *fakeK8sOps) string {
 	return strings.Join(parts, " | ")
 }
 
-// requireExecBound reports a count above max with the commands that made it.
-func requireExecBound(t *testing.T, fake *fakeK8sOps, what string, max int) {
+// requireExecBound reports a count above limit with the commands that made it.
+func requireExecBound(t *testing.T, fake *fakeK8sOps, what string, limit int) {
 	t.Helper()
-	if got := fake.execCount(); got > max {
-		t.Errorf("%s: want ≤%d exec, got %d (%s)", what, max, got, execSummary(fake))
+	if got := fake.execCount(); got > limit {
+		t.Errorf("%s: want ≤%d exec, got %d (%s)", what, limit, got, execSummary(fake))
 	}
 }
 

@@ -363,7 +363,7 @@ func TestProbeMemoryNeverServesNegative(t *testing.T) {
 	})
 	t.Run("process not found", func(t *testing.T) {
 		p, fake, _, _ := newMemoryProvider("sess-1")
-		fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1), nil)
+		fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n", 1), nil)
 		for i := 1; i <= 3; i++ {
 			if p.ProcessAlive("sess-1", []string{"worker"}) {
 				t.Fatal("ProcessAlive = true with no process found")
@@ -540,7 +540,7 @@ func TestProbeWaiterKeepsOwnDeadline(t *testing.T) {
 	select {
 	case ok := <-leader:
 		if !ok {
-			t.Error("the probe the waiter abandoned was cancelled: the leader read a live session as stopped")
+			t.Error("the probe the waiter abandoned was canceled: the leader read a live session as stopped")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the leader never got its answer")

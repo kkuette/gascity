@@ -227,14 +227,14 @@ func (s *probeParser) body() string {
 	return b.String()
 }
 
-// exitCode parses an exit code field.
-func exitCode(stage string, fields []string, want int) (int, error) {
-	if len(fields) != want {
-		return 0, &probeParseError{stage, fmt.Sprintf("want %d fields, got %d", want, len(fields))}
+// exitCode parses a section's single exit code field.
+func exitCode(stage string, fields []string) (int, error) {
+	if len(fields) != 1 {
+		return 0, &probeParseError{stage, fmt.Sprintf("want 1 fields, got %d", len(fields))}
 	}
-	rc, err := strconv.Atoi(fields[want-1])
+	rc, err := strconv.Atoi(fields[0])
 	if err != nil || rc < 0 || rc > 255 {
-		return 0, &probeParseError{stage, fmt.Sprintf("bad exit code %q", fields[want-1])}
+		return 0, &probeParseError{stage, fmt.Sprintf("bad exit code %q", fields[0])}
 	}
 	return rc, nil
 }
@@ -251,7 +251,7 @@ func parseProbe(out string, nproc int) (podProbe, error) {
 	if err != nil {
 		return r, err
 	}
-	if r.has, err = exitCode("has", f, 1); err != nil {
+	if r.has, err = exitCode("has", f); err != nil {
 		return r, err
 	}
 	r.hasOK = true
@@ -263,7 +263,7 @@ func parseProbe(out string, nproc int) (podProbe, error) {
 	if f, err = s.marker("win", "win"); err != nil {
 		return podProbe{hasOK: true, has: r.has}, err
 	}
-	if r.win, err = exitCode("win", f, 1); err != nil {
+	if r.win, err = exitCode("win", f); err != nil {
 		return podProbe{hasOK: true, has: r.has}, err
 	}
 
@@ -274,7 +274,7 @@ func parseProbe(out string, nproc int) (podProbe, error) {
 	if f, err = s.marker("att", "att"); err != nil {
 		return podProbe{hasOK: true, has: r.has}, err
 	}
-	if r.att, err = exitCode("att", f, 1); err != nil {
+	if r.att, err = exitCode("att", f); err != nil {
 		return podProbe{hasOK: true, has: r.has}, err
 	}
 
@@ -287,7 +287,7 @@ func parseProbe(out string, nproc int) (podProbe, error) {
 		if len(f) != 2 || f[0] != strconv.Itoa(i) {
 			return partial, &probeParseError{"proc", fmt.Sprintf("want proc %d, got %q", i, strings.Join(f, " "))}
 		}
-		rc, perr := exitCode("proc", f[1:], 1)
+		rc, perr := exitCode("proc", f[1:])
 		if perr != nil {
 			return partial, perr
 		}
