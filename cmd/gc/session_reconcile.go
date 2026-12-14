@@ -31,6 +31,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/telemetry"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 type wakeEvaluation struct {
@@ -618,6 +619,14 @@ func healExpiredTimersInfo(info sessionpkg.Info, sessFront *sessionpkg.Store, cl
 // launchTranscriptRoots of the row's template.
 // rec records a committed manual conversation's resume-failed reset.
 func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, cityPath string, clk clock.Clock, peek func(lines int) (string, error), transcriptRoots []string, rec events.Recorder) (sessionpkg.Info, bool) {
+	return checkStabilityAt(info, cfg, alive, dt, sessFront, cityPath, clk, peek, wakeProbeTarget{roots: transcriptRoots}, rec)
+}
+
+// checkStabilityAt is checkStability with the wake failure's probe target:
+// the roots and dir the row's conversation is probed at, in the path space
+// the agent writes in (wakeProbeTargetFor). checkStability is its form for
+// the supervisor's own path space.
+func checkStabilityAt(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, cityPath string, clk clock.Clock, peek func(lines int) (string, error), target wakeProbeTarget, rec events.Recorder) (sessionpkg.Info, bool) {
 	if next, handled, err := checkRateLimitStability(info, cfg, alive, dt, sessFront, clk, peek); handled || err != nil {
 		return next, true
 	}
@@ -630,7 +639,7 @@ func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drai
 	}
 	defer release()
 	// A rapid crash of a resume launch is resume-shaped.
-	info = recordWakeFailure(info, transcriptRoots, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), resumeFailure{counted: info.ResumeLaunch == "true"}, rec)
+	info = recordWakeFailureAt(info, target, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), resumeFailure{counted: info.ResumeLaunch == "true"}, rec)
 	info = clearLastWokeAt(info, sessFront)
 	return info, true
 }
@@ -788,30 +797,60 @@ func sessionHasProviderTerminalErrorInfo(info sessionpkg.Info) bool {
 		strings.TrimSpace(info.HealthReason) != ""
 }
 
-// recordWakeFailure increments wake_attempts and quarantines if threshold
-// exceeded. It returns the snapshot Info advanced by every write it made
-// (front-door migration Step 6d, write-returns-Info):
-//   - the ConversationResetPatch when the failure resets the conversation
-//   - the WakeFailureAccrualPatch (quarantine or single-counter increment)
-//
-// A quarantined accrual whose persist failed leaves the snapshot un-advanced for
-// that write (ApplyPatchInfo folds only on success), so the returned Info matches
-// what the raw bead carries. agentIdentity is the start-path-joinable agent label
-// for gc.agent.quarantines.total.
+// wakeProbeTarget is where a wake failure looks for the conversation its
+// row's session key points at (launchTranscriptTarget): the roots and the
+// work dir of the keyed probe, in the path space the agent writes in. The zero
+// value (roots nil or the supervisor's roots, dir empty) is the supervisor's
+// own path space: the row's work dir, as before pod sessions were told apart.
+type wakeProbeTarget struct {
+	roots []string
+	// dir is the work dir the probe's project name derives from; empty means
+	// the row's own work_dir.
+	dir string
+	// unprobeable: the keyed transcript cannot be located from the controller
+	// (a pod whose agent writes where the controller cannot read). Its
+	// presence is unknown, never absent.
+	unprobeable bool
+}
+
+// wakeProbeTargetFor is the wake failure probe target of row, a launch of tp:
+// the target of launchTranscriptTarget for the row's work dir. A launch that
+// does not run in a pod, or a row with no work dir, gets the roots of
+// launchTranscriptRoots and the row's own work dir.
+func wakeProbeTargetFor(cfg *config.City, cityPath string, tp TemplateParams, row sessionpkg.Info) wakeProbeTarget {
+	workDir := strings.TrimSpace(row.WorkDir)
+	if workDir == "" {
+		return wakeProbeTarget{roots: launchTranscriptRoots(cfg, tp)}
+	}
+	roots, dir, probeable := launchTranscriptTarget(cfg, cityPath, tp, row.SessionName, workDir)
+	return wakeProbeTarget{roots: roots, dir: dir, unprobeable: !probeable}
+}
+
 // wakeFailureKeepsConversation reports whether a wake failure should leave
 // session_key / started_config_hash alone because the conversation the key
-// points at is provably still on disk. Only a probeable provider with a present
-// keyed transcript qualifies; everything else (no key, no work dir, provider we
-// cannot probe, transcript gone) returns false, and the wake failure resets
-// the conversation unless recordWakeFailure retains a committed manual one
-// (SESSION-LIFE-MANUAL-LOSS). searchPaths is launchTranscriptRoots.
-func wakeFailureKeepsConversation(info sessionpkg.Info, searchPaths []string) bool {
+// points at is still there. A probeable provider with a present keyed
+// transcript qualifies. So does a keyed provider whose transcript the
+// controller cannot locate (target.unprobeable): the key is not provably
+// gone, the start paths (launchTranscriptTarget) keep it, and the resume
+// backstop (resumeBackstop) resets it if the resume really is lost.
+// Everything else (no key, no work dir, provider we cannot probe, transcript
+// gone) returns false, and the wake failure resets the conversation unless
+// recordWakeFailure retains a committed manual one (SESSION-LIFE-MANUAL-LOSS).
+// target is wakeProbeTargetFor.
+func wakeFailureKeepsConversation(info sessionpkg.Info, target wakeProbeTarget) bool {
 	sessionKey := strings.TrimSpace(info.SessionKey)
 	workDir := strings.TrimSpace(info.WorkDir)
+	if target.dir != "" {
+		workDir = target.dir
+	}
 	if sessionKey == "" || workDir == "" {
 		return false
 	}
-	present, probeable := staleResumeKeyProbe(searchPaths, sessionTranscriptProvider(nil, info), workDir, sessionKey)
+	provider := sessionTranscriptProvider(nil, info)
+	if target.unprobeable {
+		return workertranscript.ProviderHasKeyedTranscript(provider)
+	}
+	present, probeable := staleResumeKeyProbe(target.roots, provider, workDir, sessionKey)
 	return probeable && present
 }
 
@@ -877,7 +916,23 @@ func resumeFailuresPatch(info sessionpkg.Info, count int) sessionpkg.MetadataPat
 	return sessionpkg.MetadataPatch{"resume_failures": want}
 }
 
+// recordWakeFailure is recordWakeFailureAt probing in the supervisor's own
+// path space, with transcriptRoots as the probe roots.
 func recordWakeFailure(info sessionpkg.Info, transcriptRoots []string, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string, rf resumeFailure, rec events.Recorder) sessionpkg.Info {
+	return recordWakeFailureAt(info, wakeProbeTarget{roots: transcriptRoots}, sessFront, clk, agentIdentity, rf, rec)
+}
+
+// recordWakeFailureAt increments wake_attempts and quarantines if threshold
+// exceeded. It returns the snapshot Info advanced by every write it made
+// (front-door migration Step 6d, write-returns-Info):
+//   - the ConversationResetPatch when the failure resets the conversation
+//   - the WakeFailureAccrualPatch (quarantine or single-counter increment)
+//
+// A quarantined accrual whose persist failed leaves the snapshot un-advanced for
+// that write (ApplyPatchInfo folds only on success), so the returned Info matches
+// what the raw bead carries. agentIdentity is the start-path-joinable agent label
+// for gc.agent.quarantines.total.
+func recordWakeFailureAt(info sessionpkg.Info, target wakeProbeTarget, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string, rf resumeFailure, rec events.Recorder) sessionpkg.Info {
 	// Parse the raw wake_attempts mirror (not the pre-parsed info.WakeAttempts,
 	// which zeroes on strconv.ErrRange) so an out-of-range counter yields the
 	// same clamped value the old strconv.Atoi(session.Metadata[...]) path did —
@@ -918,7 +973,7 @@ func recordWakeFailure(info sessionpkg.Info, transcriptRoots []string, sessFront
 	if info.SessionKey != "" || info.StartedConfigHash != "" {
 		failures, _ := strconv.Atoi(info.ResumeFailures)
 		manual := sessionpkg.HasStartedManualConversation(info)
-		kept := manual || wakeFailureKeepsConversation(info, transcriptRoots)
+		kept := manual || wakeFailureKeepsConversation(info, target)
 		backstop, count := resumeBackstop(failures, kept, rf)
 		patch := resumeFailuresPatch(info, count)
 		if !kept || backstop {

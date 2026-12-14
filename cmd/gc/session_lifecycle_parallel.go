@@ -321,6 +321,10 @@ type preparedStart struct {
 	// transcriptRoots is launchTranscriptRoots of the launch the start was
 	// prepared for, for commitStartFailure's conversation probe.
 	transcriptRoots []string
+	// wakeProbe is where a failed start's conversation probe looks
+	// (wakeProbeTargetFor); nil reads transcriptRoots in the supervisor's own
+	// path space.
+	wakeProbe *wakeProbeTarget
 	// resumed reports that the launch resumes the session's own conversation
 	// (sessionCommandResumes), for the resume backstop: its commit records it
 	// (resume_launch) and a failed start reads it.
@@ -1502,6 +1506,7 @@ func buildPreparedStartWithTranscript(
 	if agentCfg.WorkDir != "" {
 		probeRoots, probeDir, probeReadable = launchTranscriptTarget(cfg, cityPath, tp, candidate.info.SessionName, agentCfg.WorkDir)
 	}
+	wakeProbe := wakeProbeTargetFor(cfg, cityPath, tp, candidate.info)
 	conversationReset, resumed := false, false
 	if transcript != nil {
 		transcriptState = *transcript
@@ -1685,6 +1690,7 @@ func buildPreparedStartWithTranscript(
 		promptDelivered:        promptDelivered,
 		promptHash:             promptHash,
 		transcriptRoots:        transcriptRoots,
+		wakeProbe:              &wakeProbe,
 		conversationReset:      conversationReset,
 		resumed:                resumed,
 	}, candidate.info, nil
@@ -4442,7 +4448,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
-	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
+	_ = recordWakeFailureAt(result.prepared.candidate.info, result.prepared.wakeTarget(), sessFront, clk, tp.DisplayName(), rf, rec)
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
@@ -6769,4 +6775,14 @@ func stopSessionsBounded(
 	stdout, stderr io.Writer,
 ) int {
 	return stopTargetsBounded(stopTargetsForNames(names, cfg, store, stderr), cfg, store, sp, rec, actor, stdout, stderr)
+}
+
+// wakeTarget is where a failed start of p probes its conversation: the target
+// the start was prepared with, or p's transcript roots in the supervisor's own
+// path space when it carries none.
+func (p *preparedStart) wakeTarget() wakeProbeTarget {
+	if p.wakeProbe != nil {
+		return *p.wakeProbe
+	}
+	return wakeProbeTarget{roots: p.transcriptRoots}
 }
