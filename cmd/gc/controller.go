@@ -155,10 +155,13 @@ func startControllerSocket(
 		return nil, fmt.Errorf("starting controller socket: invalid hosting mode %q", hostingMode)
 	}
 	sockPath := controllerSocketPath(cityPath)
-	// The controller socket lives inside the city's own .gc directory, which
-	// the city owns and this call does not re-own: MkdirAll's mode applies
-	// only when .gc has to be created. Reachability of the socket therefore
-	// follows the city directory on every platform.
+	// By default the controller socket lives inside the city's own .gc
+	// directory, which the city owns and this call does not re-own: MkdirAll's
+	// mode applies only when .gc has to be created. Reachability of the socket
+	// then follows the city directory. When GC_LOCAL_SOCKET_DIR is set the
+	// socket is under GC_LOCAL_SOCKET_DIR/<namespace> instead: that directory
+	// is created with mode 0700 if it is missing and is not re-verified when
+	// it exists, so access to the socket follows that directory.
 	lis, err := localsocket.Listen(sockPath, localsocket.Options{DirMode: 0o700, SocketMode: 0o600})
 	if err != nil {
 		return nil, fmt.Errorf("listening on controller socket: %w", err)
