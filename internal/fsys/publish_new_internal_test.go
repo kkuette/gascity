@@ -85,6 +85,9 @@ func TestPublishNewCopiesWhenTheFilesystemRefusesHardLinks(t *testing.T) {
 	if _, err := os.Stat(src); err != nil {
 		t.Fatalf("source must stay for the caller to remove: %v", err)
 	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.publish-*")); len(left) != 0 {
+		t.Fatalf("temporaries left behind: %v", left)
+	}
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(dst)
 		if err != nil {

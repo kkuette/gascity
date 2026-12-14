@@ -24,6 +24,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/pidutil",
+        "//internal/platform/filelock",
     ] + select({
         "@rules_go//go/platform:aix": [
             "@org_golang_x_sys//unix",
@@ -73,6 +74,7 @@ go_test(
         "executable_windows_test.go",
         "fake_test.go",
         "publish_new_internal_test.go",
+        "publish_new_unix_internal_test.go",
         "read_regular_unix_internal_test.go",
         "read_regular_windows_internal_test.go",
         "remove_all_test.go",
