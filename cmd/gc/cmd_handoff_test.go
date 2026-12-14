@@ -12,6 +12,7 @@ import (
 	"regexp"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1574,4 +1575,108 @@ func handoffCommandSource(t *testing.T) string {
 		t.Fatalf("ReadFile(%q): %v", path, err)
 	}
 	return string(data)
+}
+
+// fakeControllerRecordingPokes serves cityPath's controller socket, answers
+// every command with ok and returns what it was asked, in order.
+func fakeControllerRecordingPokes(t *testing.T, cityPath string) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var lines []string
+	startFakeUnixSocket(t, controllerSocketPath(cityPath), func(line string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, line)
+		return "ok\n"
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), lines...)
+	}
+}
+
+// TestHandoffFindsItsRowByIDWhenTheRuntimeNamesItApart: in a container the
+// runtime's session name (GC_TMUX_SESSION) is the tmux session inside it
+// ("main"), not the session row's name. The row is found by GC_SESSION_ID,
+// the controller is poked by the row's name, and the runtime hint stays on the
+// runtime's own name.
+func TestHandoffFindsItsRowByIDWhenTheRuntimeNamesItApart(t *testing.T) {
+	fixture := newExplicitRestartFixture(t)
+	t.Setenv("GC_TMUX_SESSION", "main")
+	pokes := fakeControllerRecordingPokes(t, fixture.cityPath)
+
+	var stdout, stderr bytes.Buffer
+	if code := handoffForTest([]string{"context cycle", "resume from the brief"}, "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("gc handoff = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	assertExplicitRestartPersisted(t, fixture)
+	if got := len(listOpenMessagesBothTiers(t, fixture.store)); got != 1 {
+		t.Fatalf("open messages = %d, want 1", got)
+	}
+	var lines []string
+	for _, line := range pokes() {
+		if strings.HasPrefix(line, "poke") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], fixture.sessionKey) || strings.Contains(lines[0], `"main"`) {
+		t.Fatalf("controller commands = %q, want one poke keyed on the row name %q and never on \"main\"", lines, fixture.sessionKey)
+	}
+	if hint, err := fixture.provider.GetMeta("main", "GC_RESTART_REQUESTED"); err != nil || hint == "" {
+		t.Fatalf("runtime hint on the runtime's own name = %q, %v; want it set", hint, err)
+	}
+	if got := withoutOpJournalConfigWarning(stderr.String()); got != "" {
+		t.Fatalf("stderr = %q, want empty", got)
+	}
+}
+
+// TestHandoffStaleSessionIDNeverRestartsTheWrongRow: a GC_SESSION_ID that
+// names another incarnation's row is fenced by GC_INSTANCE_TOKEN. The handoff
+// is refused as stale, before any mail, and neither row records a restart.
+func TestHandoffStaleSessionIDNeverRestartsTheWrongRow(t *testing.T) {
+	fixture := newExplicitRestartFixture(t)
+	other, err := fixture.store.Create(beads.Bead{
+		Title:  "another incarnation's row",
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession, "template:worker"},
+		Metadata: map[string]string{
+			"template": "worker", "session_name": "test-city--worker-old", "alias": "worker-old",
+			"state": "awake", "generation": "1", "instance_token": "tok-another-incarnation",
+		},
+	})
+	if err != nil {
+		t.Fatalf("seeding the other row: %v", err)
+	}
+	t.Setenv("GC_TMUX_SESSION", "main")
+	t.Setenv("GC_SESSION_ID", other.ID)
+	pokes := fakeControllerRecordingPokes(t, fixture.cityPath)
+
+	var stdout, stderr bytes.Buffer
+	if code := handoffForTest([]string{"context cycle"}, "", false, &stdout, &stderr); code != 1 {
+		t.Fatalf("gc handoff = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "restart not recorded: this process does not run in session") {
+		t.Fatalf("stderr = %q, want the stale-incarnation refusal", stderr.String())
+	}
+	for _, id := range []string{fixture.sessionID, other.ID} {
+		row, err := fixture.store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if row.Metadata["restart_requested"] != "" || row.Metadata["continuation_reset_pending"] != "" {
+			t.Fatalf("row %s = %v, want no restart recorded", id, row.Metadata)
+		}
+	}
+	if got := len(listOpenMessagesBothTiers(t, fixture.store)); got != 0 {
+		t.Fatalf("open messages = %d, want no mail for a refused request", got)
+	}
+	for _, line := range pokes() {
+		if strings.HasPrefix(line, "poke") {
+			t.Fatalf("controller poked %q, want no poke for a refused request", line)
+		}
+	}
+	if hint, _ := fixture.provider.GetMeta("main", "GC_RESTART_REQUESTED"); hint != "" {
+		t.Fatalf("runtime hint = %q, want unset", hint)
+	}
 }
