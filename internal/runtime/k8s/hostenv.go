@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -104,4 +105,42 @@ func podClaudeConfigDir(operatorEnv map[string]string, linuxUsername string, mou
 		}
 	}
 	return claudeConfigDir(linuxUsername)
+}
+
+// ConversationLocation is where a pod session's agent runs and where its keyed
+// transcripts land, in the pod's and in the controller's path space.
+type ConversationLocation struct {
+	// AgentWorkDir is the pod path the entry command changes into, so the
+	// directory the agent's project name derives from.
+	AgentWorkDir string
+	// ProjectsRoot is the controller-side <config dir>/projects the agent
+	// writes its transcripts under. It is empty when the controller cannot see
+	// that directory: the config dir is pod-local, or on a volume the
+	// controller does not mount.
+	ProjectsRoot string
+}
+
+// ControllerConversationLocation answers, for a launch of a pod session whose
+// controller city is ctrlCity, where the agent runs and where its transcripts
+// are, as the controller sees them. ok is false when the pod holds no city
+// volume or ctrlCity is empty: the controller then has no mapping to offer and
+// the caller keeps whatever it did before.
+//
+// It reuses projectedPodWorkDirForCity and podClaudeConfigDir, the functions
+// buildPod uses, so the pod spec and the controller's probe cannot disagree.
+// The city volume mounted at /workspace is the controller's own city, so a
+// config dir below /workspace translates exactly to the same place under
+// ctrlCity. env is the launch environment (LINUX_USERNAME), operatorEnv the
+// operator-declared one (CLAUDE_CONFIG_DIR), mounts the resolved volume mounts.
+func ControllerConversationLocation(ctrlCity, workDir string, env, operatorEnv map[string]string, mounts []runtime.K8sVolumeMount) (ConversationLocation, bool) {
+	ctrlCity = strings.TrimSpace(ctrlCity)
+	if ctrlCity == "" || !hasCityVolume(mounts) {
+		return ConversationLocation{}, false
+	}
+	loc := ConversationLocation{AgentWorkDir: projectedPodWorkDirForCity(ctrlCity, workDir)}
+	dir := podClaudeConfigDir(operatorEnv, env["LINUX_USERNAME"], mounts)
+	if strings.HasPrefix(dir, podWorkspaceRoot+"/") {
+		loc.ProjectsRoot = filepath.Join(ctrlCity, strings.TrimPrefix(dir, podWorkspaceRoot), "projects")
+	}
+	return loc, true
 }

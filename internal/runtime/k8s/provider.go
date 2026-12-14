@@ -241,16 +241,30 @@ func resolveVolumeMounts(configured []runtime.K8sVolumeMount, secretMounts []run
 	return append([]runtime.K8sVolumeMount(nil), mounts...), nil
 }
 
-// cityVolume reports whether a volume mount holds the city at /workspace. Such
-// a pod sees the controller's own city directory, so nothing is copied into it
-// and nothing pod-specific is written over it.
-func (p *Provider) cityVolume() bool {
-	for _, m := range p.volumeMounts {
+// ResolveVolumeMounts returns the volume mounts a provider built from the same
+// configuration uses: GC_K8S_VOLUME_MOUNTS when set, else configured, validated
+// either way. Callers outside the package that must reason about the pod's
+// volumes (ControllerConversationLocation) use it so that the environment is
+// read in one place only.
+func ResolveVolumeMounts(configured []runtime.K8sVolumeMount, secretMounts []runtime.K8sSecretMount) ([]runtime.K8sVolumeMount, error) {
+	return resolveVolumeMounts(configured, secretMounts)
+}
+
+// hasCityVolume reports whether a volume mount holds the city at /workspace.
+func hasCityVolume(mounts []runtime.K8sVolumeMount) bool {
+	for _, m := range mounts {
 		if m.MountPath == podWorkspaceRoot {
 			return true
 		}
 	}
 	return false
+}
+
+// cityVolume reports whether a volume mount holds the city at /workspace. Such
+// a pod sees the controller's own city directory, so nothing is copied into it
+// and nothing pod-specific is written over it.
+func (p *Provider) cityVolume() bool {
+	return hasCityVolume(p.volumeMounts)
 }
 
 // cityInPlace reports whether the city is already in the pod when it starts:
