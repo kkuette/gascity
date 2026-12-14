@@ -1723,3 +1723,66 @@ func TestLostCommitUnconfirmedStop(t *testing.T) {
 		t.Fatalf("settlement %+v, want commit-lost with the unconfirmed stop's error", s)
 	}
 }
+
+// podPathSpaces returns the two directories of a pod session's layout: the
+// supervisor's city (a /gc/cities/<ville>-shaped path) and the directory the
+// agent runs in (the pod's /workspace-shaped path). With samePath the pod runs
+// in the city itself, the layout the default path of a bare-metal city has.
+func podPathSpaces(t *testing.T, samePath bool) (city, podDir string) {
+	t.Helper()
+	root := t.TempDir()
+	city = filepath.Join(root, "gc", "cities", "ville")
+	podDir = filepath.Join(root, "workspace")
+	if samePath {
+		podDir = city
+	}
+	for _, dir := range []string{city, podDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return city, podDir
+}
+
+// Characterizes the v2 PreWake on a pod layout (gascity#28, WI-1): a session
+// of a k8s city whose supervisor dir differs from the pod dir mints its
+// session_key, records it on the row and launches with --session-id <key>,
+// exactly as a session whose two dirs are the same path. Green on the base:
+// nothing on the mint-and-record path reads a directory, so the key is
+// recorded whichever path space the agent will run in.
+func TestPodSessionRecordsSessionKeyAcrossPathSpacesV2PreWake(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		samePath bool
+	}{
+		{"supervisor dir differs from the pod dir", false},
+		{"same path on both sides", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, podDir := podPathSpaces(t, c.samePath)
+			k, leaf := launchKit(t, "asleep")
+			k.p.Clock.(*fakePlannerClock).auto = true // the stale-key wait
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg.Session.Provider = "k8s"
+			row := k.p.World.Census.Rows[k.it.Key]
+			tp := TemplateParams{
+				TemplateName: "worker", Command: "agent", WorkDir: podDir,
+				ResolvedProvider: &config.ResolvedProvider{Name: "claude", SessionIDFlag: "--session-id"},
+			}
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			if s := k.runKind(); s.Outcome != settledLanded {
+				t.Fatalf("settlement %+v, want landed", s)
+			}
+			key := k.meta("session_key")
+			if key == "" {
+				t.Fatal("session_key is empty after the first start, want a minted key")
+			}
+			if len(leaf.cfgs) != 1 || !strings.HasSuffix(leaf.cfgs[0].Command, "--session-id "+key) {
+				t.Fatalf("launch configs %+v, want one command ending in --session-id %s", leaf.cfgs, key)
+			}
+			if k.meta("continuation_reset_pending") != "" {
+				t.Fatalf("continuation_reset_pending = %q, want none on a first start", k.meta("continuation_reset_pending"))
+			}
+		})
+	}
+}

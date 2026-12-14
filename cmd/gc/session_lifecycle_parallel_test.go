@@ -10209,3 +10209,71 @@ func TestRunPreparedStartCandidateStabilityWaitHonoursControllerCancel(t *testin
 		t.Fatalf("result = {outcome:%q err:%v}, want a canceled start, not a success", result.outcome, result.err)
 	}
 }
+
+// Characterizes the legacy start on a pod layout (gascity#28, WI-1): a k8s
+// session whose supervisor dir (a /gc/cities/<ville>-shaped city) differs
+// from the pod dir the agent runs in mints its session_key, records it on the
+// row and launches with --session-id <key>, as a session whose two dirs are
+// the same path does. Green on the base: the mint and the record read no
+// directory.
+func TestPodSessionRecordsSessionKeyAcrossPathSpacesLegacyStart(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		samePath bool
+	}{
+		{"supervisor dir differs from the pod dir", false},
+		{"same path on both sides", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, podDir := podPathSpaces(t, c.samePath)
+			store := beads.NewMemStore()
+			created, err := store.Create(beads.Bead{
+				Title:  "wendy",
+				Type:   sessionBeadType,
+				Labels: []string{sessionBeadLabel, "agent:wendy"},
+				Metadata: map[string]string{
+					"template":     "wendy",
+					"session_name": "wendy",
+					"wake_mode":    "fresh",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.City{Session: config.SessionConfig{Provider: "k8s"}}
+			prepared, err := prepareStartCandidateForCity(startCandidate{
+				info: sessiontest.SeedBead(t, created),
+				tp: TemplateParams{
+					TemplateName: "wendy",
+					SessionName:  "wendy",
+					Command:      "aimux run claude --",
+					WorkDir:      podDir,
+					ResolvedProvider: &config.ResolvedProvider{
+						Name:          "claude",
+						ResumeFlag:    "--resume",
+						ResumeStyle:   "flag",
+						SessionIDFlag: "--session-id",
+					},
+				},
+				order: 0,
+			}, city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+			if err != nil {
+				t.Fatalf("prepareStartCandidateForCity: %v", err)
+			}
+			stored, err := store.Get(created.ID)
+			if err != nil {
+				t.Fatalf("store.Get: %v", err)
+			}
+			key := stored.Metadata["session_key"]
+			if key == "" {
+				t.Fatal("session_key is empty after the start, want a minted key")
+			}
+			if !strings.Contains(prepared.cfg.Command, "--session-id "+key) {
+				t.Fatalf("prepared.cfg.Command = %q, want --session-id %s", prepared.cfg.Command, key)
+			}
+			if stored.Metadata["continuation_reset_pending"] != "" {
+				t.Fatalf("continuation_reset_pending = %q, want none on a first start", stored.Metadata["continuation_reset_pending"])
+			}
+		})
+	}
+}
