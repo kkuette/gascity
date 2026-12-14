@@ -211,7 +211,7 @@ func (s *retentionLatencyStore) DeleteBatch(ids []string) error {
 	s.roundTrip()
 	s.markDelete()
 	for _, id := range ids {
-		if err := s.MemStore.Delete(id); err != nil {
+		if err := s.Delete(id); err != nil {
 			return err
 		}
 	}
@@ -253,9 +253,9 @@ func BenchmarkOrderTrackingRetentionBacklog(b *testing.B) {
 				var deleted int
 				var err error
 				if tc.limit > 0 {
-					deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, tc.limit)
+					deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, tc.limit)
 				} else {
-					deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
+					deleted, err = sweepClosedOrderTrackingRetention(store, now, policy)
 				}
 				elapsed := time.Since(store.start)
 				b.StopTimer()

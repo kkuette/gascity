@@ -564,14 +564,16 @@ func formatLegacyL2L3MismatchError(l2, l3 string) error {
 }
 
 // managedDoltOpenDatabase returns the shared pooled *sql.DB for a managed
-// Dolt database. The handle is owned by internal/doltpool — callers must
-// NOT Close it. The previous per-call sql.Open+Close pattern here was the
-// 2,618-TIME_WAIT hotspot (city-scale plan item 1.2).
-func managedDoltOpenDatabase(host, port, user, database string) (*sql.DB, error) {
-	return managedDoltOpenDatabaseAs(host, port, user, managedDoltPassword(), database)
+// Dolt database, opened as root with the process's GC_DOLT_PASSWORD. The
+// handle is owned by internal/doltpool — callers must NOT Close it. The
+// previous per-call sql.Open+Close pattern here was the 2,618-TIME_WAIT
+// hotspot (city-scale plan item 1.2). A caller that resolved another account
+// uses managedDoltOpenDatabaseAs.
+func managedDoltOpenDatabase(host, port, database string) (*sql.DB, error) {
+	return managedDoltOpenDatabaseAs(host, port, "root", managedDoltPassword(), database)
 }
 
-// managedDoltOpenDatabaseAs is managedDoltOpenDatabase with an explicit
+// managedDoltOpenDatabaseAs opens the pooled handle as an explicit user and
 // password, for callers that resolved the account through doltauth. An empty
 // user falls back to root: that is the account of a managed local Dolt, where
 // nothing is configured.
@@ -592,12 +594,8 @@ func managedDoltOpenDatabaseAs(host, port, user, password, database string) (*sq
 	return doltpool.Open(host, port, user, password, database)
 }
 
-func managedDoltOpenDatabaseSocket(socket, user, database string) (*sql.DB, error) {
-	return managedDoltOpenDatabaseSocketAs(socket, user, managedDoltPassword(), database)
-}
-
-// managedDoltOpenDatabaseSocketAs is managedDoltOpenDatabaseSocket with an
-// explicit password.
+// managedDoltOpenDatabaseSocketAs opens the pooled handle over a unix socket as
+// an explicit user and password. An empty user falls back to root.
 func managedDoltOpenDatabaseSocketAs(socket, user, password, database string) (*sql.DB, error) {
 	socket = strings.TrimSpace(socket)
 	if socket == "" {

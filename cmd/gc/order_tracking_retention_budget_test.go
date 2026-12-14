@@ -223,7 +223,7 @@ func (s *retentionProbeStore) DepList(id, direction string) ([]beads.Dep, error)
 func (s *retentionProbeStore) DeleteBatch(ids []string) error {
 	s.batches = append(s.batches, slices.Clone(ids))
 	for _, id := range ids {
-		if err := s.MemStore.Delete(id); err != nil && !errors.Is(err, beads.ErrNotFound) {
+		if err := s.Delete(id); err != nil && !errors.Is(err, beads.ErrNotFound) {
 			return err
 		}
 	}
@@ -242,35 +242,35 @@ func (s *retentionProbeStore) calls() int {
 // controller's pass do.
 
 // pruneClosedOrderTrackingRetention reads store's closed history and prunes it.
-func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, budget orderTrackingRetentionBudget) (orderTrackingRetentionPrune, error) {
+func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, budget orderTrackingRetentionBudget) (orderTrackingRetentionPrune, error) {
 	if store == nil {
 		return orderTrackingRetentionPrune{}, fmt.Errorf("bead store unavailable")
 	}
 	if policy.deleteAfterClose <= 0 {
 		return orderTrackingRetentionPrune{}, nil
 	}
-	_, runs, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, onlyOrders)
+	_, runs, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, nil)
 	if err != nil {
 		return orderTrackingRetentionPrune{}, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 	del := func(ids []string) error { return deleteWorkflowBeadsBatchGuarded(store, ids) }
-	return pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, onlyOrders, runs[0], budget)
+	return pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, nil, runs[0], budget)
 }
 
 // sweepClosedOrderTrackingRetention prunes every expired closed order-tracking
 // bead of store, with no cap and no time budget.
-func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (int, error) {
-	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, onlyOrders, orderTrackingRetentionBudget{})
+func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy) (int, error) {
+	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, orderTrackingRetentionBudget{})
 	return prune.deleted, err
 }
 
 // sweepClosedOrderTrackingRetentionBounded is sweepClosedOrderTrackingRetention
 // stopping once limit deletions have occurred, with a nil error.
-func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) {
+func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, limit int) (int, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, onlyOrders, orderTrackingRetentionBudget{limit: limit})
+	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, orderTrackingRetentionBudget{limit: limit})
 	return prune.deleted, err
 }
 
@@ -375,7 +375,7 @@ func TestPruneClosedOrderTrackingRetentionDeletesWhatTheRuleSelects(t *testing.T
 				want = want[:limit]
 			}
 
-			prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: limit})
+			prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, orderTrackingRetentionBudget{limit: limit})
 			if err != nil {
 				t.Fatalf("prune: %v", err)
 			}
@@ -436,7 +436,7 @@ func TestPruneClosedOrderTrackingRetentionCostsRoundTripsPerBatchNotPerCandidate
 	for _, candidates := range []int{40, 3 * orderTrackingRetentionBatch, 5*orderTrackingRetentionBatch + 17} {
 		seed, ids, _ := seedRetentionBacklog(now, []string{"alpha"}, candidates+minClosedOrderTrackingRetained, func(i int) bool { return i%50 == 7 })
 		store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-		prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+		prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, orderTrackingRetentionBudget{})
 		if err != nil {
 			t.Fatalf("%d candidates: prune: %v", candidates, err)
 		}
@@ -491,7 +491,7 @@ func TestPruneClosedOrderTrackingRetentionKeepsWhatEarlierBatchesDeletedAtDeadli
 			return deadline.Add(-time.Minute)
 		},
 	}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, budget)
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, budget)
 	if err != nil {
 		t.Fatalf("prune: %v", err)
 	}
@@ -533,7 +533,7 @@ func TestPruneClosedOrderTrackingRetentionDeadlineInsideAScreenStillDeletesTheBa
 			return deadline.Add(-time.Minute)
 		},
 	}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, budget)
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, budget)
 	if err != nil {
 		t.Fatalf("prune: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestPruneClosedOrderTrackingRetentionExpiredDeadlineExaminesNothing(t *test
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 5+minClosedOrderTrackingRetained, func(int) bool { return false })
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{deadline: time.Now().Add(-time.Second)})
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, orderTrackingRetentionBudget{deadline: time.Now().Add(-time.Second)})
 	if err != nil {
 		t.Fatalf("prune: %v", err)
 	}
@@ -577,12 +577,12 @@ func TestPruneClosedOrderTrackingRetentionACandidateGoneBetweenListAndDeleteDoes
 	gone := []string{candidates[0], candidates[orderTrackingRetentionBatch+3], candidates[len(candidates)-1]}
 	store.afterHistoryRead = func() {
 		for _, id := range gone {
-			if err := store.MemStore.Delete(id); err != nil {
+			if err := store.Delete(id); err != nil {
 				t.Errorf("Delete(%s): %v", id, err)
 			}
 		}
 	}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, orderTrackingRetentionBudget{})
 	if err != nil {
 		t.Fatalf("prune: %v, want nil when candidates vanished", err)
 	}
@@ -607,7 +607,7 @@ func TestPruneClosedOrderTrackingRetentionExamineBoundCountsKeptCandidates(t *te
 	}
 	store := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
 	const examine = orderTrackingRetentionBatch + 44
-	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{limit: 100, examine: examine})
+	prune, err := pruneClosedOrderTrackingRetention(store, now, retentionTestPolicy, orderTrackingRetentionBudget{limit: 100, examine: examine})
 	if err != nil {
 		t.Fatalf("prune: %v", err)
 	}
@@ -685,7 +685,7 @@ func TestPruneClosedOrderTrackingRetentionFailsClosedWhenTheScreenCannotRead(t *
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	seed, candidates, _ := seedRetentionBacklog(now, []string{"alpha"}, 5+minClosedOrderTrackingRetained, func(int) bool { return false })
 	probe := &retentionProbeStore{MemStore: beads.NewMemStoreFrom(1000, seed, nil)}
-	prune, err := pruneClosedOrderTrackingRetention(&openListFailsStore{probe}, now, retentionTestPolicy, nil, orderTrackingRetentionBudget{})
+	prune, err := pruneClosedOrderTrackingRetention(&openListFailsStore{probe}, now, retentionTestPolicy, orderTrackingRetentionBudget{})
 	if err == nil || !strings.Contains(err.Error(), "store unreachable") {
 		t.Fatalf("err = %v, want the read error", err)
 	}
@@ -803,7 +803,7 @@ func TestOrderTrackingRetentionLiveRootsReadsNoAncestorOfATransientBead(t *testi
 	if got := store.getCalls.Load(); got != 0 {
 		t.Fatalf("Get calls = %d, want none for the ancestors of notification beads", got)
 	}
-	if _, err := store.MemStore.Create(beads.Bead{ID: "step-1", Title: "step", Status: "open", Type: "task", ParentID: "gone-parent-3"}); err != nil {
+	if _, err := store.Create(beads.Bead{ID: "step-1", Title: "step", Status: "open", Type: "task", ParentID: "gone-parent-3"}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	if _, err := orderTrackingRetentionLiveRoots(store, []string{"r-1"}); err != nil {

@@ -58,6 +58,13 @@ type memoryReadingView struct {
 	p *memoryReadingProvider
 }
 
+// Both doubles answer liveness through the optional interface; production
+// reaches them by a dynamic assertion, so the compiler is told here.
+var (
+	_ runtime.LivenessObserverWithError = (*memoryReadingProvider)(nil)
+	_ runtime.LivenessObserverWithError = memoryReadingView{}
+)
+
 func (v memoryReadingView) GetLastActivity(string) (time.Time, error) {
 	v.p.freshReads.Add(1)
 	return v.p.now.Add(-time.Hour), nil

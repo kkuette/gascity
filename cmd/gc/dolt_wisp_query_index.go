@@ -70,7 +70,7 @@ func applyWispQueryIndexesToDB(ctx context.Context, port, database string, stder
 	// doltpool caches the handle by key and never evicts, so after this ran
 	// (once per city on the first controller tick, against "hq") every later
 	// pooled query on that key failed with "sql: database is closed".
-	db, err := managedDoltOpenDatabase("127.0.0.1", port, "root", database)
+	db, err := managedDoltOpenDatabase("127.0.0.1", port, database)
 	if err != nil {
 		return fmt.Errorf("open dolt connection: %w", err)
 	}

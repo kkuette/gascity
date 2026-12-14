@@ -148,7 +148,7 @@ func managedDoltCommitDirtyTables(port, database string) error {
 // managedDoltCommitDirtyTablesDirect is managedDoltCommitDirtyTables over the
 // pooled driver connection.
 func managedDoltCommitDirtyTablesDirect(port, database string) error {
-	db, err := managedDoltOpenDatabase("", port, "root", database)
+	db, err := managedDoltOpenDatabase("", port, database)
 	if err != nil {
 		return err
 	}
@@ -186,7 +186,7 @@ func managedDoltDirtyTableCount(port, database string) (int, error) {
 // managedDoltDirtyTableCountDirect is managedDoltDirtyTableCount over the
 // pooled driver connection.
 func managedDoltDirtyTableCountDirect(port, database string) (int, error) {
-	db, err := managedDoltOpenDatabase("", port, "root", database)
+	db, err := managedDoltOpenDatabase("", port, database)
 	if err != nil {
 		return 0, fmt.Errorf("reading dolt_status for Dolt database %q: %w", database, err)
 	}
