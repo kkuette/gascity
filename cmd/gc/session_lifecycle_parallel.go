@@ -3569,6 +3569,15 @@ func launchTranscriptRoots(cfg *config.City, tp TemplateParams) []string {
 // (sessionk8s.ControllerConversationLocation, the one owner of that mapping).
 // When the pod's config dir is not one the controller can see, and the city is
 // not at /workspace on both sides, there is nothing to search.
+//
+// The pod's config dir names where a Claude-family agent writes, so it gives
+// roots only to such a provider (workertranscript.KeyedProbeHonorsRoots): the
+// keyed probe of any other family searches the supervisor's default roots,
+// where a pod's transcript is never found. A pod session of such a provider
+// with a keyed transcript is not probeable, never absent, so its key is kept
+// and the resume backstop resets a conversation that is really lost. The
+// provider is the one tp resolves to (sessionTranscriptProvider); a city at
+// /workspace on both sides is probed in the supervisor's roots, whatever it is.
 func launchTranscriptTarget(cfg *config.City, cityPath string, tp TemplateParams, sessionName, workDir string) (roots []string, dir string, probeable bool) {
 	roots, dir, probeable = launchTranscriptRoots(cfg, tp), workDir, true
 	if !launchRunsInPod(cfg, tp, sessionName) {
@@ -3580,13 +3589,16 @@ func launchTranscriptTarget(cfg *config.City, cityPath string, tp TemplateParams
 		return roots, dir, false
 	}
 	loc, ok := sessionk8s.ControllerConversationLocation(cityPath, workDir, tp.Env, tp.OperatorEnv, mounts)
+	provider := sessionTranscriptProvider(tp.ResolvedProvider, sessionpkg.Info{})
 	switch {
 	case !ok:
 		return roots, dir, probeable
-	case loc.ProjectsRoot != "":
+	case loc.ProjectsRoot != "" && workertranscript.KeyedProbeHonorsRoots(provider):
 		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
 	case samePath(cityPath, "/workspace"):
 		return roots, loc.AgentWorkDir, true
+	case loc.ProjectsRoot != "" && !workertranscript.ProviderHasKeyedTranscript(provider):
+		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
 	}
 	return nil, "", false
 }

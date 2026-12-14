@@ -10652,3 +10652,102 @@ func TestPodSessionResumeProbeFollowsTheRuntimeRoute(t *testing.T) {
 		})
 	}
 }
+
+// Pins the Claude-only scope of the pod's projects root (gascity#28, review
+// R2): the root the operator's CLAUDE_CONFIG_DIR names is where a Claude-family
+// agent writes. Every other keyed provider is probed in the supervisor's own
+// default roots, where a pod's transcript is never found, so the controller
+// cannot tell it present or absent: not probeable, key kept. A provider with no
+// keyed transcript is unchanged, and a city at /workspace on both sides is
+// probed in the supervisor's roots whatever the provider.
+func TestLaunchTranscriptTargetByTranscriptProvider(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	city := "/gc/cities/ville"
+	cfg := &config.City{Session: config.SessionConfig{Provider: "k8s", K8s: config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}}}}
+	for _, c := range []struct {
+		name      string
+		command   string
+		cityPath  string
+		workDir   string
+		wantRoots []string // nil: the roots launchTranscriptRoots gives
+		wantDir   string
+		wantOK    bool
+	}{
+		{name: "claude", command: "claude", cityPath: city, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "copilot", command: "copilot", cityPath: city, workDir: city},
+		{name: "pi", command: "pi", cityPath: city, workDir: city},
+		{name: "kiro", command: "kiro", cityPath: city, workDir: city},
+		{name: "a provider with no keyed transcript", command: "codex", cityPath: city, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "copilot, city at /workspace on both sides", command: "copilot", cityPath: "/workspace", workDir: "/workspace/pods/role", wantDir: "/workspace/pods/role", wantOK: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tp := TemplateParams{
+				SessionName: "worker", OperatorEnv: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+				EffectiveSessionProvider: "k8s",
+				ResolvedProvider:         &config.ResolvedProvider{Name: c.command, Command: c.command},
+			}
+			roots, dir, ok := launchTranscriptTarget(cfg, c.cityPath, tp, "worker", c.workDir)
+			wantRoots := c.wantRoots
+			if wantRoots == nil && c.wantOK {
+				wantRoots = launchTranscriptRoots(cfg, tp)
+			}
+			if ok != c.wantOK || dir != c.wantDir || !reflect.DeepEqual(roots, wantRoots) {
+				t.Fatalf("launchTranscriptTarget = (%v, %q, %v), want (%v, %q, %v)", roots, dir, ok, wantRoots, c.wantDir, c.wantOK)
+			}
+		})
+	}
+}
+
+// Kills a non-Claude keyed provider of a pod session losing its conversation on
+// every pod replacement (gascity#28, review R2): the operator's declared config
+// dir on the volume makes the controller probe its supervisor-side default
+// roots, find nothing, and clear the key. The probe cannot see the pod, so the
+// key is kept and resumed, at every entrance: the legacy start, and the wake
+// failure of a rapid crash, a failed start and the v2 failure read share the
+// target (wakeProbeTargetFor).
+func TestPodSessionResumeProbeNonClaudeKeyedProvider(t *testing.T) {
+	for _, command := range []string{"copilot", "pi"} {
+		t.Run(command, func(t *testing.T) {
+			city, _, _ := podResumeCity(t, "k-1", "")
+			city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+			tp.ResolvedProvider = &config.ResolvedProvider{Name: command, Command: command, SessionIDFlag: "--session-id", ResumeFlag: "--resume", ResumeStyle: "flag"}
+
+			t.Run("start", func(t *testing.T) {
+				cmd, meta := preparePodResume(t, city, cfg, tp)
+				if !strings.Contains(cmd, "--resume k-1") || meta["session_key"] != "k-1" || meta["continuation_reset_pending"] != "" {
+					t.Fatalf("command %q, metadata %v; want the key k-1 kept and resumed", cmd, meta)
+				}
+			})
+
+			t.Run("rapid crash", func(t *testing.T) {
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: map[string]string{
+					"template": "worker", "session_name": "worker", "state": "asleep", "provider": command,
+					"session_key": "k-1", "started_config_hash": "h-1", "work_dir": city, "wake_attempts": "0",
+					"last_woke_at": now.Add(-10 * time.Second).Format(time.RFC3339),
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := sessiontest.SeedBead(t, created)
+				target := wakeProbeTargetFor(cfg, city, tp, info)
+				if !target.unprobeable || !wakeFailureKeepsConversation(info, target) {
+					t.Fatalf("wake probe target %+v; want not probeable, and the conversation kept", target)
+				}
+				if _, stab := checkStabilityAt(info, cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), &clock.Fake{Time: now}, nil, target, nil); !stab {
+					t.Fatal("rapid exit not recorded")
+				}
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.Metadata["session_key"] != "k-1" || stored.Metadata["started_config_hash"] != "h-1" || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("metadata %v; want the key and hash kept and the attempt accrued", stored.Metadata)
+				}
+			})
+		})
+	}
+}
