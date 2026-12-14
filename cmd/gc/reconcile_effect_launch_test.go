@@ -1786,3 +1786,70 @@ func TestPodSessionRecordsSessionKeyAcrossPathSpacesV2PreWake(t *testing.T) {
 		})
 	}
 }
+
+// podResumeCity builds the layout of a named pod session whose conversation
+// survives the pod (gascity#28, WI-3): a /gc/cities/<ville>-shaped controller
+// city, the city volume mounted at /workspace, an operator-declared
+// CLAUDE_CONFIG_DIR on that volume, and the keyed transcript the agent wrote
+// there under the project name its pod working dir (/workspace) gives, or
+// under slug when it is not "-workspace" (a name derived elsewhere), or nowhere
+// when slug is empty. It returns the city and the config whose [session.k8s]
+// mounts the volume, and the template params of the session.
+func podResumeCity(t *testing.T, key, slug string) (string, *config.City, TemplateParams) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	city := filepath.Join(t.TempDir(), "gc", "cities", "ville")
+	projects := filepath.Join(city, ".claude", "projects")
+	if slug != "" {
+		projects = filepath.Join(projects, slug)
+	}
+	if err := os.MkdirAll(projects, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if slug != "" {
+		if err := os.WriteFile(filepath.Join(projects, key+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.City{Session: config.SessionConfig{
+		Provider: "k8s",
+		K8s:      config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}},
+	}}
+	tp := TemplateParams{
+		TemplateName: "worker", SessionName: "worker", Command: "agent", WorkDir: city,
+		OperatorEnv:              map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+		EffectiveSessionProvider: "k8s",
+		ResolvedProvider:         claudeResumeProvider(),
+	}
+	return city, cfg, tp
+}
+
+// Kills a v2 resume probe that looks for a pod session's transcript in the
+// supervisor's path space (gascity#28, WI-3, AC-003): a committed key whose
+// transcript sits where the pod's agent wrote it (the operator's config dir on
+// the city volume, under the project of the pod's /workspace) is kept and
+// resumed, not cleared as stale for a project name derived from the
+// supervisor's /gc/cities/<ville>.
+func TestPodSessionResumeProbeV2PreWake(t *testing.T) {
+	city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+	k, leaf := launchKit(t, "asleep", "session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5")
+	k.p.Clock.(*fakePlannerClock).auto = true
+	k.p.World.CityPath = city
+	k.p.World.Env.Cfg = cfg
+	row := k.p.World.Census.Rows[k.it.Key]
+	k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+	if s := k.runKind(); s.Outcome != settledLanded || len(leaf.cfgs) != 1 {
+		t.Fatalf("settlement %+v, want one landed launch", s)
+	}
+	if got := k.meta("session_key"); got != "k-1" {
+		t.Errorf("session_key = %q, want the committed key k-1 kept", got)
+	}
+	if !strings.Contains(leaf.cfgs[0].Command, "--resume k-1") {
+		t.Errorf("launch command %q, want it to resume k-1", leaf.cfgs[0].Command)
+	}
+	if k.meta("continuation_reset_pending") != "" || k.meta("continuation_epoch") != "5" {
+		t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
+	}
+}

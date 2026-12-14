@@ -1415,13 +1415,22 @@ func newHybridProvider(sc config.SessionConfig, cityName, cityPath string) (runt
 	if err != nil {
 		return nil, fmt.Errorf("hybrid: k8s backend: %w", err)
 	}
+	return sessionhybrid.New(local, remote, hybridRemoteMatcher(sc)), nil
+}
+
+// hybridRemoteMatcher is the rule the hybrid provider routes by: a session goes
+// to k8s when its name contains the pattern (sc.RemoteMatch, overridden by
+// GC_HYBRID_REMOTE_MATCH when set), and to local tmux otherwise or with no
+// pattern. newHybridProvider and launchTranscriptTarget both use it, so the
+// controller's reading of where a session runs is the provider's own.
+func hybridRemoteMatcher(sc config.SessionConfig) func(name string) bool {
 	pattern := sc.RemoteMatch
 	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
 		pattern = v
 	}
-	return sessionhybrid.New(local, remote, func(name string) bool {
+	return func(name string) bool {
 		return pattern != "" && strings.Contains(name, pattern)
-	}), nil
+	}
 }
 
 func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Provider, error) {

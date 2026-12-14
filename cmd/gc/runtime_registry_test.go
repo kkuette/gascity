@@ -749,3 +749,41 @@ func TestRuntimeRegistryExecRuntimesCarryTheSetupBudget(t *testing.T) {
 		})
 	}
 }
+
+// Pins the rule the controller reads to know where a session runs to the rule
+// the hybrid provider routes by (gascity#28, WI-3): both come from
+// hybridRemoteMatcher, so the pattern, its GC_HYBRID_REMOTE_MATCH override and
+// the empty pattern give launchRunsInPod and the provider's route the same
+// answer for every name.
+func TestLaunchRunsInPodFollowsTheHybridRoute(t *testing.T) {
+	oldConstructor := newSeamBackedK8sProvider
+	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
+	newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, []runtime.K8sVolumeMount, string) (runtime.Provider, error) {
+		return runtime.NewFake(), nil
+	}
+	for _, c := range []struct{ name, pattern, env string }{
+		{"the configured pattern", "remote", ""},
+		{"the environment overrides the pattern", "remote", "worker"},
+		{"no pattern routes everything local", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_HYBRID_REMOTE_MATCH", c.env)
+			sc := config.SessionConfig{Provider: "hybrid", RemoteMatch: c.pattern}
+			provider, err := newHybridProvider(sc, "city", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			router, ok := provider.(runtime.Router)
+			if !ok {
+				t.Fatalf("hybrid provider type %T does not expose routing", provider)
+			}
+			cfg := &config.City{Session: sc}
+			for _, name := range []string{"worker", "worker-remote", "remote-1", "mayor", ""} {
+				want := router.RouteFor(name).Label == "remote"
+				if got := launchRunsInPod(cfg, TemplateParams{EffectiveSessionProvider: "hybrid"}, name); got != want {
+					t.Errorf("session %q: launchRunsInPod = %v, but the hybrid provider routes it remote = %v", name, got, want)
+				}
+			}
+		})
+	}
+}
