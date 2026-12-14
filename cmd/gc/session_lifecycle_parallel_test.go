@@ -10639,8 +10639,7 @@ func TestPodSessionResumeProbeFollowsTheRuntimeRoute(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("GC_SESSION", c.env)
-			city, cfg, tp := podResumeCity(t, "k-1", "")
-			city, cfg, tp = podResumeCity(t, "k-1", "-workspace")
+			city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
 			c.mutate(cfg, &tp)
 			if _, dir, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); !probeable || dir != "/workspace" {
 				t.Fatalf("launchTranscriptTarget dir %q, probeable %v; want the pod's /workspace, probeable", dir, probeable)
@@ -10710,7 +10709,6 @@ func TestLaunchTranscriptTargetByTranscriptProvider(t *testing.T) {
 func TestPodSessionResumeProbeNonClaudeKeyedProvider(t *testing.T) {
 	for _, command := range []string{"copilot", "pi"} {
 		t.Run(command, func(t *testing.T) {
-			city, _, _ := podResumeCity(t, "k-1", "")
 			city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
 			tp.ResolvedProvider = &config.ResolvedProvider{Name: command, Command: command, SessionIDFlag: "--session-id", ResumeFlag: "--resume", ResumeStyle: "flag"}
 
