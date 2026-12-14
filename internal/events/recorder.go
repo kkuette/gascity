@@ -591,7 +591,8 @@ func lockSidecarFile(f *os.File) (*filelock.Lock, error) {
 
 // lockRecorderFile takes, for a writer outside a FileRecorder holding its own
 // handle f on the log at path, the same locks lockLocked takes: the sidecar
-// (path + ".lock") and, on Unix, f itself, waiting at most recordFlockTimeout.
+// (path + ".lock") and f itself where locks are advisory (not on Windows nor an
+// SMB mount), waiting at most recordFlockTimeout.
 func lockRecorderFile(f *os.File, path string) (*filelock.Lock, error) {
 	return filelock.AcquireAdvisoryFile(f, path, filelock.Options{
 		Mode:        filelock.Exclusive,
