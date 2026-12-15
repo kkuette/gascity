@@ -2348,6 +2348,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/fsys/publish_new_unix_internal_test.go"
+resource = "fixed_sleep"
+calls = 1
+
+[[count]]
 path = "internal/genshell/genshell_concurrency_windows_test.go"
 resource = "fixed_sleep"
 calls = 1
