@@ -198,11 +198,13 @@ func claudeConfigDirPod(t *testing.T, inherited string, operator map[string]stri
 
 // credentialCopyTarget is the entrypoint's visible-entry copy into dir: every
 // file written from the Secret is 0600, the pod-local default is rewritten at
-// every start, and a declared directory seeds only the files it lacks.
+// every start, and a declared directory replaces .credentials.json, seeds the
+// files it lacks, and keeps the files it has, logging each kept file whose
+// content differs from the Secret.
 func credentialCopyTarget(dir string, declared bool) string {
 	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null; `
 	if declared {
-		body = `if [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `fi; `
+		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
 	}
 	return `d='` + dir + `'; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; ` + body + `done;`
 }
@@ -236,7 +238,15 @@ func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
 			t.Errorf("entrypoint still contains %q:\n%s", unwanted, entrypoint)
 		}
 	}
-	for _, wanted := range []string{"/tmp/claude-secret/*", "/tmp/claude-secret/.[!.]*", `cp -fL "$f"`, "chmod 0600"} {
+	for _, wanted := range []string{
+		"/tmp/claude-secret/*",
+		"/tmp/claude-secret/.[!.]*",
+		`cp -fL "$f"`,
+		"chmod 0600",
+		`[ "$n" = .credentials.json ]`,
+		`cmp -s "$d/$n" "$f"`,
+		"gc: kept existing %s in %s (differs from Secret)",
+	} {
 		if !strings.Contains(entrypoint, wanted) {
 			t.Errorf("entrypoint lacks %q:\n%s", wanted, entrypoint)
 		}
@@ -287,6 +297,9 @@ func TestPodWritesTheDirectoryTheResumeProbeReads(t *testing.T) {
 // the directory on disk and the command's stdout and stderr.
 func runCredCopy(t *testing.T, cfg runtime.Config, dir string, seed func(secret, claude string)) (secret, claude, stdout, stderr string) {
 	t.Helper()
+	if _, err := exec.LookPath("cmp"); err != nil {
+		t.Skipf("credential copy test needs cmp on PATH: %v", err)
+	}
 	base := t.TempDir()
 	secret = secretVolumeFixture(t)
 	claude = filepath.Join(base, "claude")
@@ -381,8 +394,31 @@ func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
 		t.Errorf(".credentials.json mode = %#o, want 0600", info.Mode().Perm())
 	}
 	assertNoSecretInternals(t, claude)
-	if strings.Contains(stderr, "gc: kept existing") {
-		t.Errorf("unexpected kept-existing line on stderr: %q", stderr)
+	wantLines := map[string]bool{}
+	for _, name := range []string{"CLAUDE.md", "settings.json", ".claude.json"} {
+		wantLines["gc: kept existing "+name+" in "+claude+" (differs from Secret)"] = true
+	}
+	if !strings.HasSuffix(stderr, "\n") {
+		t.Fatalf("stderr = %q, want newline-terminated lines", stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	if len(lines) != len(wantLines) {
+		t.Errorf("stderr has %d lines, want %d:\n%s", len(lines), len(wantLines), stderr)
+	}
+	seen := map[string]bool{}
+	for _, line := range lines {
+		if !wantLines[line] {
+			t.Errorf("unexpected stderr line %q", line)
+		}
+		if seen[line] {
+			t.Errorf("duplicate stderr line %q", line)
+		}
+		seen[line] = true
+	}
+	for line := range wantLines {
+		if !seen[line] {
+			t.Errorf("missing stderr line %q", line)
+		}
 	}
 	if stdout != "" {
 		t.Errorf("stdout = %q, want empty", stdout)
@@ -462,7 +498,7 @@ func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 			t.Errorf("dynamic user's default directory copy lacks %q: %s", wanted, got)
 		}
 	}
-	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", `[ ! -e "$d/$n" ]`} {
+	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", `[ ! -e "$d/$n" ]`, `[ "$n" = .credentials.json ]`, "cmp -s"} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("dynamic user's default directory copy contains %q: %s", unwanted, got)
 		}

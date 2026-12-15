@@ -48,7 +48,7 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 				if err := os.WriteFile(tool, []byte(credentialCopyTool4a), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				for _, name := range []string{"cp", "mkdir", "git", "id", "useradd", "chmod", "chown", "sleep", "base64", "su", "cmp"} {
+				for _, name := range []string{"cp", "mkdir", "git", "id", "useradd", "chmod", "chown", "sleep", "base64", "su", "cmp", "grep"} {
 					if err := os.Symlink(tool, filepath.Join(bin, name)); err != nil {
 						t.Fatal(err)
 					}
@@ -202,7 +202,20 @@ case "${0##*/}" in
     printf 'invalid-chmod\n' >> "$COPY_TEST_LOG"
     exit 64
     ;;
-  cmp) exit 1 ;;
+  cmp)
+    if [ "$#" -eq 3 ] && [ "$1" = -s ] && [ "$2" = "$COPY_TEST_DEST" ] && [ "$3" = "$COPY_TEST_SOURCE/.credentials.json" ]; then
+      exit 1
+    fi
+    printf 'invalid-cmp\n' >> "$COPY_TEST_LOG"
+    exit 64
+    ;;
+  grep)
+    if [ "$#" -eq 2 ] && [ "$1" = -Fxq ] && [ "$2" = '*' ]; then
+      exit 1
+    fi
+    printf 'invalid-grep\n' >> "$COPY_TEST_LOG"
+    exit 64
+    ;;
   id|useradd|chown|sleep) exit 0 ;;
   *) exit 62 ;;
 esac

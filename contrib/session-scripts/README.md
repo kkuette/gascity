@@ -224,17 +224,18 @@ environment declared for an agent (`[workspace].env`, `[providers.*].env` or
 writable volume, the Pod receives that path as is: it pins the variable to it,
 creates the directory, and copies the credentials and the work-directory trust
 record there. A resumed session then finds its transcript on the volume. The
-copy never overwrites a file the directory already holds (`cp -n`): the agent's
-own `CLAUDE.md`, `settings.json` and `.claude.json` survive every Pod start, and
-only a missing file is seeded, so a first start on an empty directory gets the
-whole Secret. The cost is that a credential renewed in the `claude-credentials`
-Secret does not replace the file already on the volume: delete that file there
-(for example `.credentials.json`) to have the next start seed the new one. The
-default pod-local directory is rewritten from the Secret at every start, as
-before. An unset, relative or `~` value, a path outside every volume (or on a
-`read_only` one), or a value that only the controller inherited keeps the
-default, and so does a pod that uses `LINUX_USERNAME`, whose `su -` login clears
-the variable.
+copy carries only the visible entries of the `claude-credentials` Secret and
+sets every file it writes to `0600`. In that declared directory
+`.credentials.json` always follows the Secret and is replaced at every Pod
+start; a missing file is seeded from the Secret; every other file the directory
+already holds (the agent's own `CLAUDE.md`, `settings.json`, `.claude.json`) is
+kept untouched in content and mode. Each kept file whose content differs from
+the Secret writes one line on stderr naming the file and the directory, never
+its content. The default pod-local directory is rewritten from the Secret at
+every start, as before. An unset, relative or `~` value, a path outside every
+volume (or on a `read_only` one), or a value that only the controller
+inherited keeps the default, and so does a pod that uses `LINUX_USERNAME`,
+whose `su -` login clears the variable.
 
 ```toml
 [session.k8s]
