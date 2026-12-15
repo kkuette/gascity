@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,18 +20,6 @@ const credCopySecretWitness = "TEMOIN-SECRET-123"
 // ..data links to it, and each visible key is a symlink through ..data.
 func secretVolumeFixture(t *testing.T) string {
 	t.Helper()
-	return secretVolumeFixtureWithCredentials(t, true)
-}
-
-// secretVolumeFixtureWithoutCredentials is secretVolumeFixture for a Secret
-// that omits .credentials.json.
-func secretVolumeFixtureWithoutCredentials(t *testing.T) string {
-	t.Helper()
-	return secretVolumeFixtureWithCredentials(t, false)
-}
-
-func secretVolumeFixtureWithCredentials(t *testing.T, credentials bool) string {
-	t.Helper()
 	secret := filepath.Join(t.TempDir(), "secret")
 	const stamp = "..2026_01_01_00_00_00.123456789"
 	dataDir := filepath.Join(secret, stamp)
@@ -38,12 +27,10 @@ func secretVolumeFixtureWithCredentials(t *testing.T, credentials bool) string {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"settings.json": `{"from":"secret"}`,
-		".claude.json":  `{"from":"secret"}`,
-		"CLAUDE.md":     "from the secret\n" + credCopySecretWitness + "\n",
-	}
-	if credentials {
-		files[".credentials.json"] = `{"token":"from-secret"}`
+		"settings.json":     `{"from":"secret"}`,
+		".claude.json":      `{"from":"secret"}`,
+		"CLAUDE.md":         "from the secret\n" + credCopySecretWitness + "\n",
+		".credentials.json": `{"token":"from-secret"}`,
 	}
 	for name, content := range files {
 		path := filepath.Join(dataDir, name)
@@ -90,14 +77,11 @@ type credCopyExecution struct {
 // mount and the destination directory to scratch trees, and runs it under
 // /bin/sh with a fresh HOME and umask 022. seed, when non-nil, prepares the
 // temporary source, destination and home before the command runs.
-func runCredCopyScript(t *testing.T, cfg runtime.Config, dir, destOverride string, seed func(secret, dest, home string)) credCopyExecution {
+func runCredCopyScript(t *testing.T, cfg runtime.Config, dir string, seed func(secret, dest, home string)) credCopyExecution {
 	t.Helper()
 	secret := secretVolumeFixture(t)
 	base := t.TempDir()
-	dest := destOverride
-	if dest == "" {
-		dest = filepath.Join(base, "claude")
-	}
+	dest := filepath.Join(base, "claude")
 	home := filepath.Join(base, "home")
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
@@ -128,7 +112,7 @@ type credCopyHome struct {
 	Home   string
 }
 
-func newCredCopyHome(t *testing.T, dir string) credCopyHome {
+func newCredCopyHome(t *testing.T) credCopyHome {
 	t.Helper()
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
@@ -176,7 +160,8 @@ func (h credCopyHome) gitConfigGlobal(t *testing.T, path, key string) []string {
 	cmd.Env = h.env(path)
 	out, err := cmd.Output()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 			return nil
 		}
 		t.Fatalf("git config --global --get-all %s: %v", key, err)
@@ -216,7 +201,7 @@ func TestCredCopySkipsSecretInternalsAndSets0600(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := runtime.Config{Command: "/bin/bash"}
 			seeded := map[string]string{}
-			res := runCredCopyScript(t, cfg, tc.dir, "", func(_, dest, _ string) {
+			res := runCredCopyScript(t, cfg, tc.dir, func(_, dest, _ string) {
 				if !tc.prefilled {
 					return
 				}
@@ -344,7 +329,7 @@ func TestCredCopyAlwaysReplacesCredentialsInDeclaredDir(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := runtime.Config{Command: "/bin/bash"}
-			res := runCredCopyScript(t, cfg, declaredDir, "", func(_, dest, _ string) {
+			res := runCredCopyScript(t, cfg, declaredDir, func(_, dest, _ string) {
 				if err := os.MkdirAll(dest, 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -382,7 +367,7 @@ func TestCredCopyKeepsExistingCredentialsWhenSecretOmitsIt(t *testing.T) {
 	const declaredDir = "/workspace/.claude-state/worker"
 	const stale = `{"token":"stale"}`
 	cfg := runtime.Config{Command: "/bin/bash"}
-	res := runCredCopyScript(t, cfg, declaredDir, "", func(secret, dest, _ string) {
+	res := runCredCopyScript(t, cfg, declaredDir, func(secret, dest, _ string) {
 		if err := os.Remove(filepath.Join(secret, ".credentials.json")); err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +421,7 @@ func TestCredCopyKeepsDeclaredAgentFilesAndLogsDifferences(t *testing.T) {
 		"state.json":    {content: `{"same":true}`, mode: 0o640},
 		"notes.txt":     {content: "local notes\n", mode: 0o640},
 	}
-	res := runCredCopyScript(t, cfg, declaredDir, "", func(secret, dest, _ string) {
+	res := runCredCopyScript(t, cfg, declaredDir, func(secret, dest, _ string) {
 		if err := os.WriteFile(filepath.Join(secret, "state.json"), []byte(`{"same":true}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -512,7 +497,7 @@ func TestCredCopyKeepsDeclaredAgentFilesAndLogsDifferences(t *testing.T) {
 	credCopyAssertNoSecretInternals(t, res.Dest)
 
 	t.Run("kept mode preserved", func(t *testing.T) {
-		res := runCredCopyScript(t, cfg, declaredDir, "", func(_, dest, _ string) {
+		res := runCredCopyScript(t, cfg, declaredDir, func(_, dest, _ string) {
 			if err := os.MkdirAll(dest, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -545,7 +530,7 @@ func TestCredCopyLogsKeptFileWhenCompareFails(t *testing.T) {
 	credCopyRequireTools(t, "cmp")
 	const declaredDir = "/workspace/.claude-state/worker"
 	cfg := runtime.Config{Command: "/bin/bash"}
-	res := runCredCopyScript(t, cfg, declaredDir, "", func(_, dest, _ string) {
+	res := runCredCopyScript(t, cfg, declaredDir, func(_, dest, _ string) {
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -587,7 +572,7 @@ func TestCredCopyLogsKeptFileWhenCompareFails(t *testing.T) {
 // never logs a kept-file line (AC-4).
 func TestCredCopyEphemeralNeverLogs(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash"}
-	res := runCredCopyScript(t, cfg, podLocalClaudeDir, "", func(_, dest, _ string) {
+	res := runCredCopyScript(t, cfg, podLocalClaudeDir, func(_, dest, _ string) {
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -621,7 +606,7 @@ func TestCredCopyAddsSafeDirectoryOnce(t *testing.T) {
 	credCopyRequireTools(t, "git", "grep")
 	cfg := runtime.Config{Command: "/bin/bash"}
 	path := os.Getenv("PATH")
-	h := newCredCopyHome(t, podLocalClaudeDir)
+	h := newCredCopyHome(t)
 	for run := 1; run <= 2; run++ {
 		res := h.run(t, cfg, podLocalClaudeDir, path, "")
 		if res.Err != nil {
@@ -662,7 +647,7 @@ func TestCredCopyPreservesOtherSafeDirectoryValues(t *testing.T) {
 	credCopyRequireTools(t, "git", "grep")
 	cfg := runtime.Config{Command: "/bin/bash"}
 	path := os.Getenv("PATH")
-	h := newCredCopyHome(t, podLocalClaudeDir)
+	h := newCredCopyHome(t)
 	h.addGitSafeDirectory(t, path, "/workspace")
 	for run := 1; run <= 2; run++ {
 		res := h.run(t, cfg, podLocalClaudeDir, path, "")
@@ -697,7 +682,7 @@ func TestCredCopyPreservesOtherSafeDirectoryValues(t *testing.T) {
 func TestCredCopyIgnoresGitErrorsSilently(t *testing.T) {
 	credCopyRequireTools(t, "grep")
 	cfg := runtime.Config{Command: "/bin/bash"}
-	h := newCredCopyHome(t, podLocalClaudeDir)
+	h := newCredCopyHome(t)
 	fakeBin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
