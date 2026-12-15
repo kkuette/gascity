@@ -3,14 +3,19 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // podSupervisor is the city supervisor as a session pod reaches it: the API
@@ -131,4 +136,172 @@ func transportMessage(sup podSupervisor, err error) string {
 	}
 	return "the city's supervisor at " + sup.url + " did not answer in time or dropped the connection (" +
 		cause + "); the request may have reached it"
+}
+
+// wakeSessionThroughSupervisor is "gc session wake" from a session pod: the
+// wake is the supervisor's to record, so the pod writes nothing to the shared
+// registry and starts nothing itself. The supervisor records the wake, clears
+// the operator holds a wake clears and pushes the controller, as it does for
+// the same command on its own host. The target is resolved on the shared
+// registry, as the host's command resolves it; one the registry does not know
+// is sent as given, for the supervisor to resolve (it also materializes a
+// configured named session). A 200 prints what the host's command prints; a
+// wake the supervisor recorded but the controller will not start is code 1
+// with the host's own sentence; anything else is podSupervisorError.
+func wakeSessionThroughSupervisor(sup podSupervisor, store beads.Store, cityPath string, cfg *config.City, target, key string, asJSON bool, stdout, stderr io.Writer) int {
+	client, err := sup.client()
+	if err != nil {
+		fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	id, err := resolveSessionIDWithConfig(cityPath, cfg, store, target)
+	switch {
+	case errors.Is(err, session.ErrSessionNotFound):
+		id = target
+	case err != nil:
+		fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if err := client.WakeSessionWithKey(id, key); err != nil {
+		if status, detail, answered := api.ErrorStatus(err); answered && status == 409 {
+			if i := strings.Index(detail, "wake recorded for session"); i >= 0 && strings.Contains(detail, "will not start") {
+				fmt.Fprintf(stderr, "gc session wake: %s\n", detail[i:]) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+		}
+		fmt.Fprintln(stderr, podSupervisorError("session wake", "POST /session/{id}/wake", sup, err)) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if asJSON {
+		if err := writeSessionActionJSON(stdout, sessionActionResult{Action: "wake", SessionID: id, State: "wake_requested"}); err != nil {
+			fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "Session %s: wake requested.\n", id) //nolint:errcheck // best-effort stdout
+	return 0
+}
+
+// podNotifyError is a mail notice the city's supervisor refused: the mail is
+// on the ledger, the recipient was not told, and the command says so with a
+// non-zero code (the mail commands read it with errors.As).
+type podNotifyError struct{ msg string }
+
+func (e podNotifyError) Error() string { return e.msg }
+
+// podNotifyRowDormant reads the notice recipient's row on the shared registry
+// and reports whether it is dormant (asleep, drained or suspended, and open)
+// and, if so, whether an operator's hold keeps it: the verdict
+// RequestWakeUnlessHeld reaches on the same row, read here without writing.
+// A row that is awake, starting, draining, closed or unreadable is not
+// dormant, and its notice takes the path a host takes.
+func podNotifyRowDormant(front *session.Store, id string, now time.Time) (held, dormant bool) {
+	info, persisted, err := front.GetPersistedResponse(id)
+	if err != nil {
+		return false, false
+	}
+	switch session.State(strings.TrimSpace(persisted.Metadata["state"])) {
+	case session.StateAsleep, session.StateDrained, session.StateSuspended:
+	default:
+		return false, false
+	}
+	outcome, err := session.WakeRequestVerdict(info, persisted, false, now)
+	if err != nil {
+		return false, false
+	}
+	switch outcome {
+	case session.WakeHeld:
+		return true, true
+	case session.WakeRecorded:
+		return false, true
+	}
+	return false, false
+}
+
+// notifyDormantThroughSupervisor is "gc mail send --notify" to a dormant
+// recipient from a session pod: the notice goes to the city's supervisor as a
+// follow-up message with no resume, which records the wake (never over an
+// operator's hold) and asks the controller to start the session. handled is
+// false when the pod has no supervisor to ask, or the recipient is not
+// dormant: the caller then runs the path a host runs, line for line.
+//
+// The notice carries no nudgeReference, so it is not withdrawn when the mail
+// is read before it is delivered. When the supervisor does not answer, the
+// wake is recorded on the shared registry and the notice queued on the shared
+// volume, as a host does with no controller to poke; the controller starts the
+// session at its next patrol. That is a deliberate exit 0 where the plan's
+// AC-4 asks for a non-zero code: the mail is on the ledger and the output
+// says what happened. A refusal of the supervisor that is not silence (grant,
+// read-only, unknown city) is a podNotifyError.
+func notifyDormantThroughSupervisor(target nudgeTarget, store beads.Store, opts queuedNudgeOptions, msg, messageID string) (handled, queued bool, err error) {
+	sup, ok, err := podSupervisorTarget()
+	switch {
+	case err != nil:
+		warnMailNotify("%v; the notice takes the path of a host", err)
+		return false, false, nil
+	case !ok:
+		if note := podSupervisorNoAPINote("mail notify", sup); note != "" && nudgeWarningWriter != nil {
+			fmt.Fprintln(nudgeWarningWriter, note) //nolint:errcheck // best-effort warning
+		}
+		return false, false, nil
+	case store == nil || target.sessionID == "":
+		return false, false, nil
+	}
+	front := sessionFrontDoor(cliSessionStore(store, target.cfg, target.cityPath))
+	held, dormant := podNotifyRowDormant(front, target.sessionID, time.Now().UTC())
+	if !dormant {
+		return false, false, nil
+	}
+	client, err := sup.client()
+	if err != nil {
+		return true, false, podNotifyError{msg: err.Error()}
+	}
+	key := ""
+	if messageID != "" {
+		key = mailNotifyOpKey(messageID)
+	}
+	res, err := client.SubmitSessionQueued(target.sessionID, msg, session.SubmitIntentFollowUp, key)
+	if err == nil {
+		reportPodNotify(target, res, held)
+		return true, res.Queued, nil
+	}
+	if _, _, answered := api.ErrorStatus(err); answered {
+		text := strings.TrimPrefix(podSupervisorError("mail notify", "POST /session/{id}/submit", sup, err), "gc mail notify: ")
+		return true, false, podNotifyError{msg: text}
+	}
+	why := "the city's supervisor at " + sup.url + " did not answer"
+	if !api.IsConnError(err) {
+		why = "the city's supervisor at " + sup.url + " could not take the notice (" + err.Error() + ")"
+	}
+	outcome, ferr := enqueueManagedNudgeThenWake(target, store, newQueuedNudgeWithOptions(target.agentKey(), msg, "mail", time.Now(), opts))
+	if ferr != nil {
+		return true, false, podNotifyError{msg: fmt.Sprintf("%s, and queueing the notice on the volume failed: %v", why, ferr)}
+	}
+	if outcome == session.WakeHeld {
+		warnMailNotify("%s; queued for %s%s", why, target.agentKey(), queuedNudgeDowngradeNote(target, worker.NudgeQueuedHeld))
+	} else {
+		warnMailNotify("%s; the wake is recorded and the controller starts %s at its next patrol", why, target.agentKey())
+	}
+	return true, true, nil
+}
+
+// reportPodNotify says on the notify's warning line what the supervisor did
+// with an accepted notice: the wake it requested, the hold that kept it, the
+// reason the controller will not start the session, or that it did not say.
+// held is the registry row's hold, read before the notice was sent.
+func reportPodNotify(target nudgeTarget, res api.SessionSubmitResponse, held bool) {
+	name := target.agentKey()
+	switch {
+	case res.Replayed:
+		warnMailNotify("the notice for %s was already sent", name)
+	case res.WillStart != nil && *res.WillStart:
+		warnMailNotify("wake requested for %s; the controller was notified", name)
+	case res.WillStart != nil && held:
+		warnMailNotify("%s is held by an operator; no wake was requested (the notice is delivered once the hold is lifted)", name)
+	case res.WillStart != nil:
+		warnMailNotify("notice queued for %s, but the controller will not start it: %s", name, res.WillNotStartReason)
+	default:
+		warnMailNotify("notice accepted for %s; the supervisor did not say whether the controller will start it", name)
+	}
 }

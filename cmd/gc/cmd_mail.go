@@ -129,6 +129,18 @@ func appendNotifyOp(ids []string, opID string) []string {
 	return append(ids, opID)
 }
 
+// mailNotifyExitCode is the exit code a failed notice gives its command: 1 for
+// a notice the city's supervisor refused (podNotifyError), 0 for any other,
+// which the command reports on stderr and leaves at the code of the mail it
+// sent.
+func mailNotifyExitCode(err error) int {
+	var refused podNotifyError
+	if errors.As(err, &refused) {
+		return 1
+	}
+	return 0
+}
+
 // newMailNudgeFunc notifies a mail recipient from sender, passing the mail
 // message id as the notice's cause (sendMailNotify). Under require a notice
 // the op journal cannot record is refused before the recipient resolves, so
@@ -2372,10 +2384,12 @@ func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[s
 
 	// Nudge recipient if requested and recipient is not human.
 	notified := false
+	notifyExit := 0
 	var notifyOps []string
 	if nudgeFn != nil && to != "human" {
 		if opID, err := nudgeFn(to, m.ID); err != nil {
 			fmt.Fprintf(stderr, "gc mail send: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
+			notifyExit = mailNotifyExitCode(err)
 		} else {
 			notified = true
 			notifyOps = appendNotifyOp(notifyOps, opID)
@@ -2383,9 +2397,9 @@ func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[s
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps})
+		return max(notifyExit, writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps}))
 	}
-	return 0
+	return notifyExit
 }
 
 // doMailSendAll broadcasts a message to all live session mailboxes (excluding the
@@ -2426,6 +2440,7 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 	var sent []mailMessageSummary
 	var notifyOps []string
 	notified := false
+	notifyExit := 0
 	for _, to := range recipients {
 		m, err := mp.Send(sender, to, subject, body)
 		if err != nil {
@@ -2447,6 +2462,7 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 		if nudgeFn != nil {
 			if opID, err := nudgeFn(to, m.ID); err != nil {
 				fmt.Fprintf(stderr, "gc mail send --all: nudge %s failed: %v\n", to, err) //nolint:errcheck // best-effort stderr
+				notifyExit = max(notifyExit, mailNotifyExitCode(err))
 			} else {
 				notified = true
 				notifyOps = appendNotifyOp(notifyOps, opID)
@@ -2454,9 +2470,9 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 		}
 	}
 	if jsonOut {
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", Messages: sent, Count: intRef(len(sent)), Notified: notified, NotifyOpIDs: notifyOps})
+		return max(notifyExit, writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", Messages: sent, Count: intRef(len(sent)), Notified: notified, NotifyOpIDs: notifyOps}))
 	}
-	return 0
+	return notifyExit
 }
 
 // cmdMailInbox is the CLI entry point for checking the inbox.
@@ -2785,10 +2801,12 @@ func doMailReplyJSON(mp mail.Provider, rec events.Recorder, id, sender, subject,
 	}
 
 	notified := false
+	notifyExit := 0
 	var notifyOps []string
 	if nudgeFn != nil && reply.To != "human" {
 		if opID, err := nudgeFn(reply.To, reply.ID); err != nil {
 			fmt.Fprintf(stderr, "gc mail reply: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
+			notifyExit = mailNotifyExitCode(err)
 		} else {
 			notified = true
 			notifyOps = appendNotifyOp(notifyOps, opID)
@@ -2796,9 +2814,9 @@ func doMailReplyJSON(mp mail.Provider, rec events.Recorder, id, sender, subject,
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(reply)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps})
+		return max(notifyExit, writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps}))
 	}
-	return 0
+	return notifyExit
 }
 
 // cmdMailMarkRead marks a message as read.

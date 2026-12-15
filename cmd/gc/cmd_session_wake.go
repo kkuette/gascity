@@ -96,6 +96,17 @@ func cmdSessionWake(args []string, key string, stdout, stderr io.Writer, asJSON 
 
 	cityPath, cityErr := resolveCity()
 	cfg, cfgErr := cliCityConfig(cityPath, cityErr, stderr)
+	sup, viaSupervisor, podErr := podSupervisorTarget()
+	switch {
+	case podErr != nil:
+		fmt.Fprintf(stderr, "gc session wake: %v\n", podErr) //nolint:errcheck // best-effort stderr
+		return 1
+	case viaSupervisor:
+		return wakeSessionThroughSupervisor(sup, store, cityPath, cfg, args[0], key, asJSON, stdout, stderr)
+	}
+	if note := podSupervisorNoAPINote("session wake", sup); note != "" {
+		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+	}
 	return doSessionWake(args[0], stdout, stderr, asJSON, sessionWakeDeps{
 		opKey:        key,
 		cfgErr:       cfgErr,

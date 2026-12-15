@@ -2111,6 +2111,7 @@ go_test(
         "phase2_reporting_test.go",
         "planner_notice_test.go",
         "pod_supervisor_test.go",
+        "pod_supervisor_wake_test.go",
         "polecat_report_formula_test.go",
         "pool_alias_assignment_test.go",
         "pool_demand_class_binding_test.go",
