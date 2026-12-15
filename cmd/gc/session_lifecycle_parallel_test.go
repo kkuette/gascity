@@ -11050,6 +11050,37 @@ func TestProbeLaunchTranscriptRule(t *testing.T) {
 		})
 	}
 
+	t.Run("a root that cannot be looked at is not absent", func(t *testing.T) {
+		// A symlink that points at itself fails to stat with an error that is
+		// not "does not exist", whoever runs the test.
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutAbsent, "")
+		target := launchTranscriptLocation(cfg, city, tp, "worker", "/workspace")
+		if len(target.declared) != 1 {
+			t.Fatalf("target %+v, want one declared root", target)
+		}
+		loop := target.declared[0]
+		if err := os.MkdirAll(filepath.Dir(loop), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Base(loop), loop); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		present, probeable, _ := probeLaunchTranscript(target, "claude", "k-1")
+		if present || probeable {
+			t.Fatalf("probeLaunchTranscript = (%v, %v), want not probeable: the declared root could not be looked at", present, probeable)
+		}
+		// With the transcript under the root that can be read, present wins.
+		if err := os.MkdirAll(filepath.Join(target.roots[0], "-workspace"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target.roots[0], "-workspace", "k-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if present, probeable, _ := probeLaunchTranscript(target, "claude", "k-1"); !present || !probeable {
+			t.Fatalf("probeLaunchTranscript = (%v, %v), want present: the readable root holds it", present, probeable)
+		}
+	})
+
 	t.Run("an unprobeable target is not probed", func(t *testing.T) {
 		present, probeable, consulted := probeLaunchTranscript(launchProbeTarget{}, "claude", "k-1")
 		if present || probeable || consulted != nil {

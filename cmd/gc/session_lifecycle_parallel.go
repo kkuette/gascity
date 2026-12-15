@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
@@ -3654,7 +3656,10 @@ func launchTranscriptLocation(cfg *config.City, cityPath string, tp TemplatePara
 // controller reads it, and present wins. Every consulted root is probed in the
 // pod's path space (t.dir), never the row's work dir, because the pod writes
 // under the project of its own work dir. Only a consulted root that exists and
-// holds no such transcript reads absent.
+// holds no such transcript reads absent, and only when every root could be
+// looked at: a root whose stat fails for a reason other than "does not exist"
+// (permissions, a symlink loop) says nothing, so without a present answer the
+// transcript is not probeable.
 func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (present, probeable bool, consulted []string) {
 	switch {
 	case !t.probeable:
@@ -3665,15 +3670,25 @@ func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (pr
 		present, probeable = staleResumeKeyProbe(t.roots, provider, t.dir, sessionKey)
 		return present, probeable, t.roots
 	}
+	unreadable := false
 	for _, root := range append(slices.Clone(t.roots), t.declared...) {
-		if isDir(root) && !slices.Contains(consulted, root) {
-			consulted = append(consulted, root)
+		fi, err := os.Stat(root)
+		switch {
+		case err == nil && fi.IsDir():
+			if !slices.Contains(consulted, root) {
+				consulted = append(consulted, root)
+			}
+		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+			unreadable = true // a root the controller could not look at says nothing
 		}
 	}
 	if len(consulted) == 0 {
 		return false, false, nil
 	}
 	present, probeable = staleResumeKeyProbe(consulted, provider, t.dir, sessionKey)
+	if !present && unreadable {
+		return false, false, consulted
+	}
 	return present, probeable, consulted
 }
 
@@ -3682,12 +3697,6 @@ func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (pr
 // and found no transcript for key. The roots are the supervisor's own paths.
 func staleKeyReset(key string, roots []string, dir string) string {
 	return fmt.Sprintf("resume key %s judged stale: no transcript under [%s] for work dir %s; starting a fresh conversation", key, strings.Join(roots, ", "), dir)
-}
-
-// isDir reports whether path is an existing directory.
-func isDir(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && fi.IsDir()
 }
 
 // podPathOnController is where the controller reads a path as the pod names
