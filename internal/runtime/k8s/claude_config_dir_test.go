@@ -200,13 +200,14 @@ func claudeConfigDirPod(t *testing.T, inherited string, operator map[string]stri
 // file written from the Secret is 0600, the pod-local default is rewritten at
 // every start, and a declared directory replaces .credentials.json, seeds the
 // files it lacks, and keeps the files it has, logging each kept file whose
-// content differs from the Secret.
+// content differs from the Secret. After the loop one line names the visible
+// Secret files other than .credentials.json, without their content.
 func credentialCopyTarget(dir string, declared bool) string {
 	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null; `
 	if declared {
 		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
 	}
-	return `d='` + dir + `'; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; ` + body + `done;`
+	return `x=; d='` + dir + `'; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; [ "$n" = .credentials.json ] || x="${x:+$x, }$n"; ` + body + `done; [ -n "$x" ] && printf 'gc: claude-credentials Secret carries extra files: %s\n' "$x" >&2;`
 }
 
 func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
@@ -244,8 +245,10 @@ func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
 		`cp -fL "$f"`,
 		"chmod 0600",
 		`[ "$n" = .credentials.json ]`,
+		`x="${x:+$x, }$n"`,
 		`cmp -s "$d/$n" "$f"`,
 		"gc: kept existing %s in %s (differs from Secret)",
+		"gc: claude-credentials Secret carries extra files: %s",
 	} {
 		if !strings.Contains(entrypoint, wanted) {
 			t.Errorf("entrypoint lacks %q:\n%s", wanted, entrypoint)
@@ -394,7 +397,9 @@ func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
 		t.Errorf(".credentials.json mode = %#o, want 0600", info.Mode().Perm())
 	}
 	assertNoSecretInternals(t, claude)
-	wantLines := map[string]bool{}
+	wantLines := map[string]bool{
+		"gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json": true,
+	}
 	for _, name := range []string{"CLAUDE.md", "settings.json", ".claude.json"} {
 		wantLines["gc: kept existing "+name+" in "+claude+" (differs from Secret)"] = true
 	}
@@ -441,8 +446,8 @@ func TestCredCopySeedsAnEmptyDeclaredClaudeConfigDir(t *testing.T) {
 		}
 	}
 	assertNoSecretInternals(t, claude)
-	if strings.Contains(stderr, "gc: kept existing") {
-		t.Errorf("unexpected kept-existing line on stderr: %q", stderr)
+	if want := "gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json\n"; stderr != want {
+		t.Errorf("stderr = %q, want exactly %q", stderr, want)
 	}
 	if stdout != "" {
 		t.Errorf("stdout = %q, want empty", stdout)
@@ -480,8 +485,8 @@ func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
 		}
 	}
 	assertNoSecretInternals(t, claude)
-	if strings.Contains(stderr, "gc: kept existing") {
-		t.Errorf("unexpected kept-existing line on stderr: %q", stderr)
+	if want := "gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json\n"; stderr != want {
+		t.Errorf("stderr = %q, want exactly %q", stderr, want)
 	}
 	if stdout != "" {
 		t.Errorf("stdout = %q, want empty", stdout)
@@ -493,12 +498,21 @@ func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
 func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
 	got := podCredCopy(cfg, claudeConfigDir("dev"))
-	for _, wanted := range []string{"/tmp/claude-secret/*", "/tmp/claude-secret/.[!.]*", `cp -fL "$f" "$d/$n"`, "chmod 0600", `chown 'dev' "$d/$n"`} {
+	for _, wanted := range []string{
+		"x=; d=",
+		"/tmp/claude-secret/*",
+		"/tmp/claude-secret/.[!.]*",
+		`[ "$n" = .credentials.json ] || x="${x:+$x, }$n"`,
+		`cp -fL "$f" "$d/$n"`,
+		"chmod 0600",
+		`chown 'dev' "$d/$n"`,
+		`[ -n "$x" ] && printf 'gc: claude-credentials Secret carries extra files: %s\n' "$x" >&2`,
+	} {
 		if !strings.Contains(got, wanted) {
 			t.Errorf("dynamic user's default directory copy lacks %q: %s", wanted, got)
 		}
 	}
-	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", `[ ! -e "$d/$n" ]`, `[ "$n" = .credentials.json ]`, "cmp -s"} {
+	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", `if [ "$n" = .credentials.json ]; then`, `[ ! -e "$d/$n" ]`, "cmp -s"} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("dynamic user's default directory copy contains %q: %s", unwanted, got)
 		}

@@ -15,22 +15,45 @@ import (
 
 const credCopySecretWitness = "TEMOIN-SECRET-123"
 
+// credCopyExtraFilesLine is the single stderr line a start emits when the
+// Secret carries visible files other than .credentials.json, in the shell
+// glob's enumeration order: * sorted, then .[!.]* sorted (REQ-6).
+const credCopyExtraFilesLine = "gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json\n"
+
 // secretVolumeFixture builds a directory shaped like a Kubernetes Secret
 // volume mount: a hidden ..<timestamp> directory holds the real files in 0644,
 // ..data links to it, and each visible key is a symlink through ..data.
 func secretVolumeFixture(t *testing.T) string {
+	t.Helper()
+	files := map[string]string{
+		"settings.json":     `{"from":"secret"}`,
+		".claude.json":      `{"from":"secret"}`,
+		"CLAUDE.md":         "from the secret\n" + credCopySecretWitness + "\n",
+		".credentials.json": `{"token":"from-secret"}`,
+	}
+	return secretVolumeFromFiles(t, files)
+}
+
+// secretReducedFixture is a Secret volume that carries only .credentials.json
+// (plus the ..data/..<timestamp> internals): the Secret shape the tools now
+// create.
+func secretReducedFixture(t *testing.T) string {
+	t.Helper()
+	return secretVolumeFromFiles(t, map[string]string{
+		".credentials.json": `{"token":"from-secret"}`,
+	})
+}
+
+// secretVolumeFromFiles writes files into a fresh Secret volume tree: a hidden
+// ..<timestamp> directory holding them in 0644, ..data linking to it, and each
+// visible key a symlink through ..data.
+func secretVolumeFromFiles(t *testing.T, files map[string]string) string {
 	t.Helper()
 	secret := filepath.Join(t.TempDir(), "secret")
 	const stamp = "..2026_01_01_00_00_00.123456789"
 	dataDir := filepath.Join(secret, stamp)
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
-	}
-	files := map[string]string{
-		"settings.json":     `{"from":"secret"}`,
-		".claude.json":      `{"from":"secret"}`,
-		"CLAUDE.md":         "from the secret\n" + credCopySecretWitness + "\n",
-		".credentials.json": `{"token":"from-secret"}`,
 	}
 	for name, content := range files {
 		path := filepath.Join(dataDir, name)
@@ -136,13 +159,14 @@ func (h credCopyHome) env(path string) []string {
 	}
 }
 
-// run executes podCredCopy's script for dir once against this HOME, with the
-// Secret mount and destination remapped to the scratch tree. suffix is
-// appended verbatim inside the same sh -c; the emitted script already ends
-// with a separator, so the caller passes the next command itself.
-func (h credCopyHome) run(t *testing.T, cfg runtime.Config, dir, path, suffix string) credCopyExecution {
+// run executes podCredCopy's script for the pod-local Claude directory
+// (`podLocalClaudeDir`) once against this HOME, with the Secret mount and
+// destination remapped to the scratch tree. suffix is appended verbatim inside
+// the same sh -c; the emitted script already ends with a separator, so the
+// caller passes the next command itself.
+func (h credCopyHome) run(t *testing.T, cfg runtime.Config, path, suffix string) credCopyExecution {
 	t.Helper()
-	script := strings.NewReplacer("/tmp/claude-secret", h.Source, dir, h.Dest).Replace(podCredCopy(cfg, dir)) + suffix
+	script := strings.NewReplacer("/tmp/claude-secret", h.Source, podLocalClaudeDir, h.Dest).Replace(podCredCopy(cfg, podLocalClaudeDir)) + suffix
 	cmd := exec.Command("/bin/sh", "-c", "umask 022; "+script)
 	cmd.Env = h.env(path)
 	var stdout, stderr bytes.Buffer
@@ -276,9 +300,9 @@ func TestCredCopySkipsSecretInternalsAndSets0600(t *testing.T) {
 			if len(seen) != 4 {
 				t.Errorf("destination has %d visible entries, want 4: %v", len(seen), seen)
 			}
-			wantStderr := ""
+			wantStderr := credCopyExtraFilesLine
 			if tc.declared && tc.prefilled {
-				wantStderr = fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest)
+				wantStderr = fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest) + credCopyExtraFilesLine
 			}
 			if res.Stderr != wantStderr {
 				t.Errorf("stderr = %q, want %q", res.Stderr, wantStderr)
@@ -312,6 +336,210 @@ func credCopyAssertMode(t *testing.T, path string, want os.FileMode) {
 	}
 	if info.Mode().Perm() != want {
 		t.Errorf("%s mode = %#o, want %#o", path, info.Mode().Perm(), want)
+	}
+}
+
+// TestCredCopyWarnsExtraSecretFilesOnce runs the emitted copy against a
+// Secret that still carries files beyond .credentials.json: the copy or keep
+// rules of the base are unchanged, stdout stays empty, the Secret content
+// never reaches the output, and stderr carries exactly one line naming every
+// extra visible file (REQ-6, AC-5).
+func TestCredCopyWarnsExtraSecretFilesOnce(t *testing.T) {
+	credCopyRequireTools(t, "cmp")
+	const declaredDir = "/workspace/.claude-state/worker"
+	const witness = "WITNESS-EXTRA-FILE-456"
+	const secrets = `{"witness":"` + witness + `"}`
+	cfg := runtime.Config{Command: "/bin/bash"}
+
+	writeSecretFile := func(t *testing.T, secret, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(secret, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSecretCopied := func(t *testing.T, res credCopyExecution, keys ...string) {
+		t.Helper()
+		for _, key := range keys {
+			path := filepath.Join(res.Dest, key)
+			if got, want := credCopyReadFile(t, path), credCopyReadFile(t, filepath.Join(res.Source, key)); got != want {
+				t.Errorf("%s = %q, want the Secret's %q", key, got, want)
+			}
+			credCopyAssertMode(t, path, 0o600)
+		}
+	}
+	assertNoWitness := func(t *testing.T, res credCopyExecution) {
+		t.Helper()
+		if res.Stdout != "" {
+			t.Errorf("stdout = %q, want empty", res.Stdout)
+		}
+		for _, out := range []string{res.Stdout, res.Stderr} {
+			for _, secretText := range []string{witness, credCopySecretWitness} {
+				if strings.Contains(out, secretText) {
+					t.Errorf("Secret content %q leaked to the output: %q", secretText, out)
+				}
+			}
+		}
+	}
+
+	t.Run("ephemeral", func(t *testing.T) {
+		res := runCredCopyScript(t, cfg, podLocalClaudeDir, func(secret, _, _ string) {
+			writeSecretFile(t, secret, "settings.json", secrets)
+			writeSecretFile(t, secret, ".claude.json", secrets)
+		})
+		if res.Err != nil {
+			t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
+		}
+		if res.Stderr != credCopyExtraFilesLine {
+			t.Errorf("stderr = %q, want exactly %q", res.Stderr, credCopyExtraFilesLine)
+		}
+		assertNoWitness(t, res)
+		assertSecretCopied(t, res, ".credentials.json", "settings.json", ".claude.json", "CLAUDE.md")
+		credCopyAssertNoSecretInternals(t, res.Dest)
+	})
+
+	t.Run("declared empty", func(t *testing.T) {
+		res := runCredCopyScript(t, cfg, declaredDir, func(secret, _, _ string) {
+			writeSecretFile(t, secret, "settings.json", secrets)
+			writeSecretFile(t, secret, ".claude.json", secrets)
+		})
+		if res.Err != nil {
+			t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
+		}
+		if res.Stderr != credCopyExtraFilesLine {
+			t.Errorf("stderr = %q, want exactly %q", res.Stderr, credCopyExtraFilesLine)
+		}
+		assertNoWitness(t, res)
+		assertSecretCopied(t, res, ".credentials.json", "settings.json", ".claude.json", "CLAUDE.md")
+		credCopyAssertNoSecretInternals(t, res.Dest)
+	})
+
+	t.Run("declared prefilled", func(t *testing.T) {
+		const localClaude = `{"mine":true}`
+		res := runCredCopyScript(t, cfg, declaredDir, func(secret, dest, _ string) {
+			writeSecretFile(t, secret, "settings.json", secrets)
+			writeSecretFile(t, secret, ".claude.json", secrets)
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dest, ".claude.json")
+			if err := os.WriteFile(path, []byte(localClaude), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if res.Err != nil {
+			t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
+		}
+		wantStderr := fmt.Sprintf("gc: kept existing .claude.json in %s (differs from Secret)\n", res.Dest) + credCopyExtraFilesLine
+		if res.Stderr != wantStderr {
+			t.Errorf("stderr = %q, want exactly %q", res.Stderr, wantStderr)
+		}
+		assertNoWitness(t, res)
+		kept := filepath.Join(res.Dest, ".claude.json")
+		if got := credCopyReadFile(t, kept); got != localClaude {
+			t.Errorf(".claude.json = %q, want the kept %q", got, localClaude)
+		}
+		credCopyAssertMode(t, kept, 0o640)
+		assertSecretCopied(t, res, ".credentials.json", "settings.json", "CLAUDE.md")
+		credCopyAssertNoSecretInternals(t, res.Dest)
+	})
+}
+
+// A Secret reduced to .credentials.json (plus the volume internals) produces
+// no warning line on an ephemeral or an empty declared directory, and an
+// absent or empty Secret stays silent and never fails the entry (REQ-6, AC-5).
+func TestCredCopyReducedSecretNoWarning(t *testing.T) {
+	credCopyRequireTools(t, "cmp")
+	const declaredDir = "/workspace/.claude-state/worker"
+	cfg := runtime.Config{Command: "/bin/bash"}
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{name: "ephemeral", dir: podLocalClaudeDir},
+		{name: "declared empty", dir: declaredDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			secret := secretReducedFixture(t)
+			dest := filepath.Join(base, "claude")
+			home := filepath.Join(base, "home")
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script := strings.NewReplacer("/tmp/claude-secret", secret, tc.dir, dest).Replace(podCredCopy(cfg, tc.dir))
+			cmd := exec.Command("/bin/sh", "-c", "umask 022; "+script)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"PATH=" + os.Getenv("PATH"),
+				"GIT_CONFIG_GLOBAL=" + filepath.Join(home, ".gitconfig"),
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+			}
+			if stderr.String() != "" {
+				t.Errorf("stderr = %q, want empty", stderr.String())
+			}
+			if stdout.String() != "" {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			path := filepath.Join(dest, ".credentials.json")
+			if got, want := credCopyReadFile(t, path), credCopyReadFile(t, filepath.Join(secret, ".credentials.json")); got != want {
+				t.Errorf(".credentials.json = %q, want the Secret's %q", got, want)
+			}
+			credCopyAssertMode(t, path, 0o600)
+			credCopyAssertNoSecretInternals(t, dest)
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		build func(t *testing.T) string
+	}{
+		{name: "absent secret", build: func(t *testing.T) string { return filepath.Join(t.TempDir(), "absent") }},
+		{name: "empty secret", build: func(t *testing.T) string { return t.TempDir() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCredCopyHome(t)
+			h.Source = tc.build(t)
+			res := h.run(t, cfg, os.Getenv("PATH"), "")
+			if res.Err != nil {
+				t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
+			}
+			if res.Stderr != "" {
+				t.Errorf("stderr = %q, want empty", res.Stderr)
+			}
+			if res.Stdout != "" {
+				t.Errorf("stdout = %q, want empty", res.Stdout)
+			}
+		})
+	}
+}
+
+// The extra-files line is emitted once at every start, not only the first
+// (REQ-6).
+func TestCredCopyWarnsEveryStart(t *testing.T) {
+	credCopyRequireTools(t, "git", "grep")
+	cfg := runtime.Config{Command: "/bin/bash"}
+	path := os.Getenv("PATH")
+	h := newCredCopyHome(t)
+	for run := 1; run <= 2; run++ {
+		res := h.run(t, cfg, path, "")
+		if res.Err != nil {
+			t.Fatalf("run %d failed: %v\nstdout: %s\nstderr: %s", run, res.Err, res.Stdout, res.Stderr)
+		}
+		if res.Stderr != credCopyExtraFilesLine {
+			t.Errorf("run %d stderr = %q, want exactly %q", run, res.Stderr, credCopyExtraFilesLine)
+		}
+		if res.Stdout != "" {
+			t.Errorf("run %d stdout = %q, want empty", run, res.Stdout)
+		}
 	}
 }
 
@@ -349,8 +577,8 @@ func TestCredCopyAlwaysReplacesCredentialsInDeclaredDir(t *testing.T) {
 				t.Errorf(".credentials.json = %q, want the Secret's %q", got, want)
 			}
 			credCopyAssertMode(t, path, 0o600)
-			if strings.Contains(res.Stderr, "gc: kept existing") {
-				t.Errorf("unexpected kept-existing line on stderr: %q", res.Stderr)
+			if res.Stderr != credCopyExtraFilesLine {
+				t.Errorf("stderr = %q, want exactly %q", res.Stderr, credCopyExtraFilesLine)
 			}
 			if res.Stdout != "" {
 				t.Errorf("stdout = %q, want empty", res.Stdout)
@@ -395,8 +623,8 @@ func TestCredCopyKeepsExistingCredentialsWhenSecretOmitsIt(t *testing.T) {
 			t.Errorf("%s = %q, want the Secret's %q", name, got, want)
 		}
 	}
-	if res.Stderr != "" {
-		t.Errorf("stderr = %q, want empty", res.Stderr)
+	if res.Stderr != credCopyExtraFilesLine {
+		t.Errorf("stderr = %q, want exactly %q", res.Stderr, credCopyExtraFilesLine)
 	}
 	if res.Stdout != "" {
 		t.Errorf("stdout = %q, want empty", res.Stdout)
@@ -460,9 +688,10 @@ func TestCredCopyKeepsDeclaredAgentFilesAndLogsDifferences(t *testing.T) {
 	}
 	credCopyAssertMode(t, filepath.Join(res.Dest, "missing.json"), 0o600)
 	wantLines := map[string]bool{
-		fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)", res.Dest): true,
-		fmt.Sprintf("gc: kept existing .claude.json in %s (differs from Secret)", res.Dest):  true,
-		fmt.Sprintf("gc: kept existing CLAUDE.md in %s (differs from Secret)", res.Dest):     true,
+		fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)", res.Dest):                                  true,
+		fmt.Sprintf("gc: kept existing .claude.json in %s (differs from Secret)", res.Dest):                                   true,
+		fmt.Sprintf("gc: kept existing CLAUDE.md in %s (differs from Secret)", res.Dest):                                      true,
+		"gc: claude-credentials Secret carries extra files: CLAUDE.md, missing.json, settings.json, state.json, .claude.json": true,
 	}
 	if !strings.HasSuffix(res.Stderr, "\n") {
 		t.Fatalf("stderr = %q, want newline-terminated lines", res.Stderr)
@@ -517,7 +746,7 @@ func TestCredCopyKeepsDeclaredAgentFilesAndLogsDifferences(t *testing.T) {
 			t.Errorf("settings.json = %q, want the kept local copy", got)
 		}
 		credCopyAssertMode(t, path, 0o640)
-		if want := fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest); res.Stderr != want {
+		if want := fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest) + credCopyExtraFilesLine; res.Stderr != want {
 			t.Errorf("stderr = %q, want %q", res.Stderr, want)
 		}
 	})
@@ -549,7 +778,7 @@ func TestCredCopyLogsKeptFileWhenCompareFails(t *testing.T) {
 	if info.Mode()&os.ModeSymlink == 0 {
 		t.Errorf("broken symlink was replaced: mode = %v", info.Mode())
 	}
-	if want := fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest); res.Stderr != want {
+	if want := fmt.Sprintf("gc: kept existing settings.json in %s (differs from Secret)\n", res.Dest) + credCopyExtraFilesLine; res.Stderr != want {
 		t.Errorf("stderr = %q, want exactly %q", res.Stderr, want)
 	}
 	if res.Stdout != "" {
@@ -569,7 +798,7 @@ func TestCredCopyLogsKeptFileWhenCompareFails(t *testing.T) {
 }
 
 // The ephemeral pod-local directory is rewritten from the Secret in 0600 and
-// never logs a kept-file line (AC-4).
+// never logs a kept-file line; the extra-files line is the only output (AC-4).
 func TestCredCopyEphemeralNeverLogs(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash"}
 	res := runCredCopyScript(t, cfg, podLocalClaudeDir, func(_, dest, _ string) {
@@ -592,8 +821,8 @@ func TestCredCopyEphemeralNeverLogs(t *testing.T) {
 		t.Errorf("settings.json = %q, want the Secret's %q", got, want)
 	}
 	credCopyAssertMode(t, path, 0o600)
-	if res.Stderr != "" {
-		t.Errorf("stderr = %q, want empty", res.Stderr)
+	if res.Stderr != credCopyExtraFilesLine {
+		t.Errorf("stderr = %q, want exactly %q", res.Stderr, credCopyExtraFilesLine)
 	}
 	if res.Stdout != "" {
 		t.Errorf("stdout = %q, want empty", res.Stdout)
@@ -607,8 +836,9 @@ func TestCredCopyAddsSafeDirectoryOnce(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash"}
 	path := os.Getenv("PATH")
 	h := newCredCopyHome(t)
+	h.Source = secretReducedFixture(t)
 	for run := 1; run <= 2; run++ {
-		res := h.run(t, cfg, podLocalClaudeDir, path, "")
+		res := h.run(t, cfg, path, "")
 		if res.Err != nil {
 			t.Fatalf("run %d failed: %v\nstdout: %s\nstderr: %s", run, res.Err, res.Stdout, res.Stderr)
 		}
@@ -648,9 +878,10 @@ func TestCredCopyPreservesOtherSafeDirectoryValues(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash"}
 	path := os.Getenv("PATH")
 	h := newCredCopyHome(t)
+	h.Source = secretReducedFixture(t)
 	h.addGitSafeDirectory(t, path, "/workspace")
 	for run := 1; run <= 2; run++ {
-		res := h.run(t, cfg, podLocalClaudeDir, path, "")
+		res := h.run(t, cfg, path, "")
 		if res.Err != nil {
 			t.Fatalf("run %d failed: %v\nstdout: %s\nstderr: %s", run, res.Err, res.Stdout, res.Stderr)
 		}
@@ -688,7 +919,7 @@ func TestCredCopyIgnoresGitErrorsSilently(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
-	res := h.run(t, cfg, podLocalClaudeDir, path, "echo continued")
+	res := h.run(t, cfg, path, "echo continued")
 	if res.Err != nil {
 		t.Fatalf("credential copy failed with a failing git: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
 	}
@@ -700,8 +931,8 @@ func TestCredCopyIgnoresGitErrorsSilently(t *testing.T) {
 	if res.Stdout != "continued\n" {
 		t.Errorf("stdout = %q, want only the continued marker", res.Stdout)
 	}
-	if res.Stderr != "" {
-		t.Errorf("stderr = %q, want empty (git and grep errors silenced)", res.Stderr)
+	if res.Stderr != credCopyExtraFilesLine {
+		t.Errorf("stderr = %q, want exactly %q (git and grep errors still silenced)", res.Stderr, credCopyExtraFilesLine)
 	}
 	for _, out := range []string{res.Stdout, res.Stderr} {
 		if strings.Contains(out, credCopySecretWitness) {
@@ -784,8 +1015,8 @@ func TestCredCopyHandsDynamicUsersFilesToTheUser(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 	}
-	if stdout.Len() != 0 || stderr.Len() != 0 {
-		t.Errorf("output: stdout=%q stderr=%q, want empty", stdout.String(), stderr.String())
+	if stdout.Len() != 0 || stderr.String() != credCopyExtraFilesLine {
+		t.Errorf("output: stdout=%q stderr=%q, want stdout empty and stderr %q", stdout.String(), stderr.String(), credCopyExtraFilesLine)
 	}
 	data, err := os.ReadFile(trace)
 	if err != nil {

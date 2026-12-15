@@ -486,8 +486,7 @@ deploy() {
       creds=$(cat "$CLAUDE_CREDENTIALS_JSON")
     fi
     printf '%s' "$creds" \
-      | bounded "$T_APPLY" kubectl -n "$NAMESPACE" create secret generic claude-credentials --from-file=.credentials.json=/dev/stdin \
-        --from-literal=.claude.json='{"hasCompletedOnboarding":true,"theme":"dark","bypassPermissionsModeAccepted":true}' >/dev/null
+      | bounded "$T_APPLY" kubectl -n "$NAMESPACE" create secret generic claude-credentials --from-file=.credentials.json=/dev/stdin >/dev/null
   fi
 }
 
