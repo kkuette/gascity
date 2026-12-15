@@ -179,20 +179,25 @@ func (c *OrderFiringCurrentCheck) run(ctx *CheckContext) *CheckResult {
 		result.Message = fmt.Sprintf("scan orders: %v", err)
 		return result
 	}
-	// An order its scope's backend rules out is never dispatched, so it never
-	// fires. It is reported as inapplicable, never counted as stale.
+	// An order its scope rules out (backend mismatch or external Dolt backups)
+	// is never dispatched, so it never fires. It is reported as inapplicable,
+	// never counted as stale.
 	var inapplicableDetails []string
-	if c.inapplicable != nil {
-		applicable := allOrders[:0:0]
-		for _, order := range allOrders {
+	applicable := allOrders[:0:0]
+	for _, order := range allOrders {
+		if c.inapplicable != nil {
 			if backend, ok := c.inapplicable(order); ok {
 				inapplicableDetails = append(inapplicableDetails, fmt.Sprintf("%s: inapplicable (backend %s)", orderDisplayName(order), backend))
 				continue
 			}
-			applicable = append(applicable, order)
 		}
-		allOrders = applicable
+		if orderDoltBackupExternalInapplicable(order, c.cfg) {
+			inapplicableDetails = append(inapplicableDetails, fmt.Sprintf("%s: inapplicable (dolt backup external)", orderDisplayName(order)))
+			continue
+		}
+		applicable = append(applicable, order)
 	}
+	allOrders = applicable
 	defer func() { result.Details = append(result.Details, inapplicableDetails...) }()
 
 	eventPath := filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl")

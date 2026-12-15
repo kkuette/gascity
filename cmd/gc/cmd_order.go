@@ -451,9 +451,9 @@ func doOrderList(aa []orders.Order, stdout io.Writer) int {
 }
 
 // doOrderListForCity prints a table of orders. When cityPath is set, an order
-// whose requires_backend rules out its scope's backend is marked
-// "inapplicable (backend <name>)" in a trailing STATUS column; the column is
-// shown only when some order is inapplicable.
+// that is inapplicable on its scope (requires_backend or
+// requires_managed_dolt_backup) is marked "inapplicable (…)" in a trailing
+// STATUS column; the column is shown only when some order is inapplicable.
 func doOrderListForCity(cityPath string, cfg *config.City, aa []orders.Order, stdout io.Writer) int {
 	if len(aa) == 0 {
 		fmt.Fprintln(stdout, "No orders found.") //nolint:errcheck // best-effort stdout
@@ -464,8 +464,8 @@ func doOrderListForCity(cityPath string, cfg *config.City, aa []orders.Order, st
 	hasStatus := false
 	if cityPath != "" {
 		for i, a := range aa {
-			if backend, inapplicable := orderInapplicableBackend(cityPath, cfg, a); inapplicable {
-				status[i] = orderInapplicableLabel(backend)
+			if inapp, inapplicable := orderInapplicabilityFor(cityPath, cfg, a); inapplicable {
+				status[i] = inapp.Label
 				hasStatus = true
 			}
 		}
@@ -578,18 +578,20 @@ type orderJSON struct {
 	Env          map[string]string `json:"env,omitempty"`
 	// RequiresBackend is the order's requires_backend declaration.
 	RequiresBackend []string `json:"requires_backend,omitempty"`
-	// Inapplicable is set ("backend <name>") when the order's scope uses a
-	// backend its requires_backend rules out: the dispatcher does not run it
-	// there.
+	// RequiresManagedDoltBackup is the order's requires_managed_dolt_backup
+	// declaration.
+	RequiresManagedDoltBackup bool `json:"requires_managed_dolt_backup,omitempty"`
+	// Inapplicable is set ("backend <name>" or "dolt backup external") when the
+	// order is inapplicable on its scope: the dispatcher does not run it there.
 	Inapplicable string `json:"inapplicable,omitempty"`
 }
 
 // orderToJSONForCity is orderToJSON plus the order's applicability to its
-// scope's backend.
+// scope's backend and Dolt backup setting.
 func orderToJSONForCity(cityPath string, cfg *config.City, a orders.Order) orderJSON {
 	row := orderToJSON(a)
-	if backend, inapplicable := orderInapplicableBackend(cityPath, cfg, a); inapplicable {
-		row.Inapplicable = "backend " + backend
+	if inapp, inapplicable := orderInapplicabilityFor(cityPath, cfg, a); inapplicable {
+		row.Inapplicable = inapp.StatusKey
 	}
 	return row
 }
@@ -664,7 +666,8 @@ func orderToJSON(a orders.Order) orderJSON {
 		FormulaLayer: a.FormulaLayer,
 		Env:          a.Env,
 
-		RequiresBackend: a.RequiresBackend,
+		RequiresBackend:           a.RequiresBackend,
+		RequiresManagedDoltBackup: a.RequiresManagedDoltBackup,
 	}
 }
 
@@ -757,10 +760,11 @@ func doOrderShow(aa []orders.Order, name, rig string, stdout, stderr io.Writer) 
 
 // --- gc order run ---
 
-// cmdOrderRun is gc order run. An order whose requires_backend
-// rules out its scope's backend is refused unless force is set: a Dolt
-// cleanup run by hand on an http city would otherwise act on whatever Dolt
-// server the city's config still names.
+// cmdOrderRun is gc order run. An order that is inapplicable on its scope
+// (requires_backend rules out its scope's backend, or it requires
+// gc-managed Dolt backups and the city declares them external) is refused
+// unless force is set: a Dolt cleanup run by hand on an http city would
+// otherwise act on whatever Dolt server the city's config still names.
 func cmdOrderRun(name, rig string, jsonOutput, force bool, vars map[string]string, stdout, stderr io.Writer) int {
 	cityPath, cfg, aa, code := loadOrdersWithCity(stderr, "gc order run")
 	if code != 0 {
@@ -771,12 +775,12 @@ func cmdOrderRun(name, rig string, jsonOutput, force bool, vars map[string]strin
 		fmt.Fprintf(stderr, "gc order run: order %q not found\n", name) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if backend, inapplicable := orderInapplicableBackend(cityPath, cfg, a); inapplicable {
+	if inapp, inapplicable := orderInapplicabilityFor(cityPath, cfg, a); inapplicable {
 		if !force {
-			fmt.Fprintf(stderr, "gc order run: %s; refusing to run it (pass --force to run it anyway)\n", orderInapplicableReason(a, backend)) //nolint:errcheck // best-effort stderr
+			fmt.Fprintf(stderr, "gc order run: %s; refusing to run it (pass --force to run it anyway)\n", inapp.Reason) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		fmt.Fprintf(stderr, "gc order run: warning: %s; running it anyway because of --force\n", orderInapplicableReason(a, backend)) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc order run: warning: %s; running it anyway because of --force\n", inapp.Reason) //nolint:errcheck // best-effort stderr
 	}
 	if err := orders.ValidateRequiredParams(a, vars); err != nil {
 		fmt.Fprintf(stderr, "gc order run: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1205,8 +1209,8 @@ type orderCheckJSONRow struct {
 	Trigger    string `json:"trigger"`
 	Due        bool   `json:"due"`
 	Reason     string `json:"reason"`
-	// Inapplicable is set ("backend <name>") when the order's requires_backend
-	// rules out its scope's backend. Such an order is never due: the
+	// Inapplicable is set ("backend <name>" or "dolt backup external") when the
+	// order is inapplicable on its scope. Such an order is never due: the
 	// dispatcher does not run it there.
 	Inapplicable string `json:"inapplicable,omitempty"`
 }
@@ -1379,14 +1383,14 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			if backend, inapplicable := orderCheckInapplicable(cityPath, cfg, a); inapplicable {
+			if inapp, inapplicable := orderCheckInapplicable(cityPath, cfg, a); inapplicable {
 				result.Orders = append(result.Orders, orderCheckJSONRow{
 					Name:         a.Name,
 					Rig:          a.Rig,
 					ScopedName:   a.ScopedName(),
 					Trigger:      a.Trigger,
-					Reason:       orderInapplicableLabel(backend),
-					Inapplicable: "backend " + backend,
+					Reason:       inapp.Label,
+					Inapplicable: inapp.StatusKey,
 				})
 				continue
 			}
@@ -1484,15 +1488,15 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			fmt.Fprintf(stderr, "gc order check: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		if backend, inapplicable := orderCheckInapplicable(cityPath, cfg, a); inapplicable {
+		if inapp, inapplicable := orderCheckInapplicable(cityPath, cfg, a); inapplicable {
 			if hasRig {
 				rig := a.Rig
 				if rig == "" {
 					rig = "-"
 				}
-				fmt.Fprintf(stdout, "%-20s %-12s %-15s %-5s %s\n", a.Name, a.Trigger, rig, "-", orderInapplicableLabel(backend)) //nolint:errcheck
+				fmt.Fprintf(stdout, "%-20s %-12s %-15s %-5s %s\n", a.Name, a.Trigger, rig, "-", inapp.Label) //nolint:errcheck
 			} else {
-				fmt.Fprintf(stdout, "%-20s %-12s %-5s %s\n", a.Name, a.Trigger, "-", orderInapplicableLabel(backend)) //nolint:errcheck
+				fmt.Fprintf(stdout, "%-20s %-12s %-5s %s\n", a.Name, a.Trigger, "-", inapp.Label) //nolint:errcheck
 			}
 			continue
 		}
@@ -1581,11 +1585,11 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 // orderCheckInapplicable reports whether gc order check should show a as
 // inapplicable rather than evaluate its trigger. Without a city path (the
 // unscoped test seams) every order is evaluated.
-func orderCheckInapplicable(cityPath string, cfg *config.City, a orders.Order) (string, bool) {
+func orderCheckInapplicable(cityPath string, cfg *config.City, a orders.Order) (orderInapplicability, bool) {
 	if cityPath == "" {
-		return "", false
+		return orderInapplicability{}, false
 	}
-	return orderInapplicableBackend(cityPath, cfg, a)
+	return orderInapplicabilityFor(cityPath, cfg, a)
 }
 
 func validateOrderCheckPreflight(a orders.Order) error {

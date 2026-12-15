@@ -91,3 +91,50 @@ func orderInapplicableReason(a orders.Order, backend string) string {
 	return fmt.Sprintf("order %q is %s: it requires backend %s, and its scope uses %s",
 		a.ScopedName(), orderInapplicableLabel(backend), strings.Join(a.RequiresBackend, " or "), backend)
 }
+
+// orderInapplicability describes why an order does not apply: either its
+// scope's backend is ruled out by requires_backend, or it requires
+// gc-managed Dolt backups and the city declares them external.
+type orderInapplicability struct {
+	StatusKey      string // "backend http" or "dolt backup external"
+	Label          string // "inapplicable (" + StatusKey + ")"
+	Reason         string // one-line explanation for refusals/events
+	Backend        string // non-empty only for the backend cause
+	BackupExternal bool   // true only for the [dolt] backup = "external" cause
+}
+
+// orderBackendInapplicability builds the inapplicability for an order whose
+// requires_backend rules out backend.
+func orderBackendInapplicability(a orders.Order, backend string) orderInapplicability {
+	return orderInapplicability{
+		StatusKey: "backend " + backend,
+		Label:     orderInapplicableLabel(backend),
+		Reason:    orderInapplicableReason(a, backend),
+		Backend:   backend,
+	}
+}
+
+// orderDoltBackupInapplicability reports whether order a requires gc-managed
+// Dolt backups while the city declares them external ([dolt] backup =
+// "external"). A nil cfg means managed.
+func orderDoltBackupInapplicability(a orders.Order, cfg *config.City) (orderInapplicability, bool) {
+	if !a.RequiresManagedDoltBackup || cfg == nil || !cfg.Dolt.BackupsExternal() {
+		return orderInapplicability{}, false
+	}
+	return orderInapplicability{
+		StatusKey:      "dolt backup external",
+		Label:          "inapplicable (dolt backup external)",
+		Reason:         fmt.Sprintf("order %q is inapplicable (dolt backup external): it requires gc-managed Dolt backups, and city config sets [dolt] backup = \"external\"", a.ScopedName()),
+		BackupExternal: true,
+	}, true
+}
+
+// orderInapplicabilityFor reports whether order a is inapplicable on its
+// scope, in precedence order: requires_backend first (existing behavior and
+// label unchanged), then requires_managed_dolt_backup against [dolt] backup.
+func orderInapplicabilityFor(cityPath string, cfg *config.City, a orders.Order) (orderInapplicability, bool) {
+	if backend, ok := orderInapplicableBackend(cityPath, cfg, a); ok {
+		return orderBackendInapplicability(a, backend), true
+	}
+	return orderDoltBackupInapplicability(a, cfg)
+}
