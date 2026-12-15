@@ -23,9 +23,7 @@ import (
 // TestPodClaudeTrustBeforeLaunch owns the real shell/provider-config boundary
 // for ga-61pa5gih.6. Only the assigned pod workspace may become trusted.
 func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
-	run := func(f podTrustFixture, args []string, dir string, requireTrust bool) (string, error) {
-		return runPodTrustFixture(f, args, dir, requireTrust)
-	}
+	run := runPodTrustFixture
 	for _, tc := range []struct {
 		name, rel                  string
 		prebaked, custom, existing bool
