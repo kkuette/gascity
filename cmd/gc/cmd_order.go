@@ -128,8 +128,9 @@ Use --rig to disambiguate same-name orders in different rigs.
 Use --var key=value (repeatable) to pass args to the order: formula orders
 receive them as formula vars, exec orders as environment variables. A param
 declared required in [order.params] must be supplied or the run fails.
-An order whose requires_backend does not name its scope's backend is
-refused; --force runs it anyway.`,
+An order that is inapplicable on its scope (its requires_backend rules out
+the scope's backend, or it sets requires_managed_dolt_backup and city.toml
+sets [dolt] backup = "external") is refused; --force runs it anyway.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			vars, ok := parseOrderRunVarFlags(varFlags, stderr)
@@ -146,7 +147,7 @@ refused; --force runs it anyway.`,
 	cmd.Flags().StringVar(&rig, "rig", "", "rig name to disambiguate same-name orders")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output (formula orders only; rejected for exec orders)")
 	cmd.Flags().StringArrayVar(&varFlags, "var", nil, "order arg as key=value (repeatable): formula var / exec env")
-	cmd.Flags().BoolVar(&force, "force", false, "run an order even when its requires_backend rules out its scope's backend")
+	cmd.Flags().BoolVar(&force, "force", false, "run an order even when it is inapplicable on its scope (requires_backend or requires_managed_dolt_backup)")
 	_ = cmd.RegisterFlagCompletionFunc("rig", completeRigFlagNames)
 	return cmd
 }
