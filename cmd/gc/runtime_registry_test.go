@@ -615,6 +615,66 @@ func TestK8sPodIdentityChangedOnFSGroupChangePolicy(t *testing.T) {
 	}
 }
 
+// The supervisor API address is captured when the provider is built, so a
+// reload that changes [session.k8s] api_url must rebuild it, say why, and not
+// carry the old leg over (gascity#36, L2).
+func TestK8sSupervisorAPIURLChanged(t *testing.T) {
+	city := func(url string) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{APIURL: url}}}
+	}
+	const a, b = "http://supervisor.test:8372", "http://supervisor-b.test:8372"
+	for _, tc := range []struct {
+		name           string
+		oldCfg, newCfg *config.City
+		provider       string
+		want           bool
+	}{
+		{name: "nil configs", provider: "k8s", want: false},
+		{name: "unchanged", oldCfg: city(a), newCfg: city(a), provider: "k8s", want: false},
+		{name: "unset stays unset", oldCfg: city(""), newCfg: city(""), provider: "k8s", want: false},
+		{name: "unset to set", oldCfg: city(""), newCfg: city(a), provider: "k8s", want: true},
+		{name: "set to unset", oldCfg: city(a), newCfg: city(""), provider: "k8s", want: true},
+		{name: "value changed under hybrid", oldCfg: city(a), newCfg: city(b), provider: "hybrid", want: true},
+		{name: "changed under tmux", oldCfg: city(a), newCfg: city(b), provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sSupervisorAPIURLChanged(tc.oldCfg, tc.newCfg, tc.provider); got != tc.want {
+				t.Errorf("k8sSupervisorAPIURLChanged = %v, want %v", got, tc.want)
+			}
+			if got := sessionProviderRebuildNeeded(tc.oldCfg, tc.newCfg, tc.provider, tc.provider); got != tc.want {
+				t.Errorf("sessionProviderRebuildNeeded = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := providerSwapSummaryFor(city(a), city(b), "k8s", "k8s", false); !strings.Contains(got, "api url changed") {
+		t.Errorf("providerSwapSummaryFor = %q, want it to say the api url changed", got)
+	}
+	// The summary must not carry the address itself.
+	if got := providerSwapSummaryFor(city(a), city(b), "k8s", "k8s", false); strings.Contains(got, "supervisor") {
+		t.Errorf("providerSwapSummaryFor = %q, must not echo the address", got)
+	}
+}
+
+// Without the key the provider is built exactly as before: the seam gets an
+// empty address, so no pod environment is added (gascity#36, L2, AC-2).
+func TestK8sProviderFromSessionPassesNoAddressWithoutTheKey(t *testing.T) {
+	oldConstructor := newSeamBackedK8sProvider
+	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
+	var got string
+	var calls int
+	newSeamBackedK8sProvider = func(_ sessionk8s.PodSecurityConfig, _ []runtime.K8sSecretEnv, _ []runtime.K8sSecretMount, _ []runtime.K8sVolumeMount, _, apiURL string) (runtime.Provider, error) {
+		calls++
+		got = apiURL
+		return runtime.NewFake(), nil
+	}
+	if _, err := k8sProviderFromSession(config.K8sConfig{}, "city"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || got != "" {
+		t.Errorf("seam calls = %d, address = %q, want one call with no address", calls, got)
+	}
+}
+
 func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	oldConstructor := newSeamBackedK8sProvider
 	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
@@ -622,9 +682,10 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	wantEnv := []runtime.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
 	wantMounts := []runtime.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}}
 	wantVolumes := []runtime.K8sVolumeMount{{Claim: "shared-data", MountPath: "/workspace", SubPath: "cities/c", ReadOnly: false}}
+	const wantAPIURL = "http://supervisor.test:8372"
 	var calls int
 	runAsUser, runAsGroup, fsGroup := int64(12345), int64(2000), int64(1001)
-	newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, volumes []runtime.K8sVolumeMount, cityName string) (runtime.Provider, error) {
+	newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, volumes []runtime.K8sVolumeMount, cityName, apiURL string) (runtime.Provider, error) {
 		calls++
 		if podSecurity.RunAsUser == nil || *podSecurity.RunAsUser != runAsUser ||
 			podSecurity.RunAsGroup == nil || *podSecurity.RunAsGroup != runAsGroup ||
@@ -633,6 +694,9 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 		}
 		if cityName != "city" {
 			t.Errorf("K8s constructor call %d city name = %q, want city", calls, cityName)
+		}
+		if apiURL != wantAPIURL {
+			t.Errorf("K8s constructor call %d supervisor API address = %q, want %q", calls, apiURL, wantAPIURL)
 		}
 		if len(env) != len(wantEnv) || env[0] != wantEnv[0] {
 			t.Errorf("K8s constructor call %d secret env = %#v, want %#v", calls, env, wantEnv)
@@ -650,6 +714,7 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 		SecretEnv:    []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}},
 		SecretMounts: []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}},
 		VolumeMounts: []config.K8sVolumeMount{{Claim: "shared-data", MountPath: "/workspace", SubPath: "cities/c"}},
+		APIURL:       wantAPIURL,
 		RunAsUser:    &runAsUser,
 		RunAsGroup:   &runAsGroup,
 		FSGroup:      &fsGroup,
@@ -758,7 +823,7 @@ func TestRuntimeRegistryExecRuntimesCarryTheSetupBudget(t *testing.T) {
 func TestLaunchRunsInPodFollowsTheHybridRoute(t *testing.T) {
 	oldConstructor := newSeamBackedK8sProvider
 	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
-	newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, []runtime.K8sVolumeMount, string) (runtime.Provider, error) {
+	newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, []runtime.K8sVolumeMount, string, string) (runtime.Provider, error) {
 		return runtime.NewFake(), nil
 	}
 	for _, c := range []struct{ name, pattern, env string }{
