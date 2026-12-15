@@ -249,9 +249,11 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 
 // podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR,
 // configDir, from the mounted credentials, so the copy and the pin agree for any
-// HOME. For a dynamic user the copy runs as root, so when the launcher
-// pre-trusts the work directory it also hands the directory to that user, who
-// must be able to write Claude's state file there.
+// HOME. For a dynamic user the copy runs as root: each file it writes from the
+// Secret is handed to that user in the loop, so the agent can read the
+// credentials, and when the launcher pre-trusts the work directory the whole
+// directory is also handed to that user, who must be able to write Claude's
+// state file there.
 //
 // The Secret volume also carries Kubernetes' own internal entries (..data,
 // ..<timestamp>); the copy walks only the visible keys, which are flat files
@@ -269,7 +271,11 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 func podCredCopy(cfg runtime.Config, configDir string) string {
 	user := cfg.Env["LINUX_USERNAME"]
 	claudeDir := shellquote.Quote(configDir)
-	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null; `
+	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null`
+	if user != "" {
+		body += ` && chown ` + shellquote.Quote(user) + ` "$d/$n" 2>/dev/null`
+	}
+	body += `; `
 	if configDir != claudeConfigDir(user) {
 		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
 	}

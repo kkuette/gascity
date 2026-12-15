@@ -493,7 +493,7 @@ func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
 func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
 	got := podCredCopy(cfg, claudeConfigDir("dev"))
-	for _, wanted := range []string{"/tmp/claude-secret/*", "/tmp/claude-secret/.[!.]*", `cp -fL "$f" "$d/$n"`, "chmod 0600"} {
+	for _, wanted := range []string{"/tmp/claude-secret/*", "/tmp/claude-secret/.[!.]*", `cp -fL "$f" "$d/$n"`, "chmod 0600", `chown 'dev' "$d/$n"`} {
 		if !strings.Contains(got, wanted) {
 			t.Errorf("dynamic user's default directory copy lacks %q: %s", wanted, got)
 		}

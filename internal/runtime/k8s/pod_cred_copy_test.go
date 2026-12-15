@@ -746,6 +746,109 @@ func TestCredCopyAddsSafeDirectoryOnlyWhenMissingInDeclaredDir(t *testing.T) {
 	}
 }
 
+// Under LINUX_USERNAME the entrypoint runs as root, so a dynamic user whose
+// launcher does not pre-trust Claude must still be able to read the
+// credentials the copy writes: every file written from the Secret is chowned
+// to that user immediately after its chmod 0600 (REQ-7, AC-4).
+func TestCredCopyHandsDynamicUsersFilesToTheUser(t *testing.T) {
+	credCopyRequireTools(t, "cmp", "chmod")
+	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
+	dir := claudeConfigDir("dev")
+	if preTrusted := podPreTrustsClaude(cfg); preTrusted {
+		t.Fatal("fixture must not pre-trust Claude")
+	}
+	secret := secretVolumeFixture(t)
+	base := t.TempDir()
+	dest := filepath.Join(base, "claude")
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realChmod, err := exec.LookPath("chmod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(base, "trace")
+	for name, body := range map[string]string{
+		"chmod": "#!/bin/sh\nprintf 'chmod %s\\n' \"$*\" >> \"$CRED_COPY_TRACE\"\nexec \"$REAL_CHMOD\" \"$@\"\n",
+		"chown": "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >> \"$CRED_COPY_TRACE\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(shimDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := strings.NewReplacer("/tmp/claude-secret", secret, dir, dest).Replace(podCredCopy(cfg, dir))
+	if strings.Contains(script, "chown -R") {
+		t.Errorf("command without pre-trust contains the directory-wide chown:\n%s", script)
+	}
+	cmd := exec.Command("/bin/sh", "-c", "umask 022; "+script)
+	cmd.Env = []string{
+		"HOME=" + home,
+		"PATH=" + shimDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"GIT_CONFIG_GLOBAL=" + filepath.Join(home, ".gitconfig"),
+		"CRED_COPY_TRACE=" + trace,
+		"REAL_CHMOD=" + realChmod,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Errorf("output: stdout=%q stderr=%q, want empty", stdout.String(), stderr.String())
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatalf("chown shim recorded nothing: %v", err)
+	}
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	keys := []string{".credentials.json", "settings.json", ".claude.json", "CLAUDE.md"}
+	if len(lines) != 2*len(keys) {
+		t.Errorf("recorded %d commands, want %d (one chmod and one chown per file): %v", len(lines), 2*len(keys), lines)
+	}
+	for _, key := range keys {
+		path := filepath.Join(dest, key)
+		if got, want := credCopyReadFile(t, path), credCopyReadFile(t, filepath.Join(secret, key)); got != want {
+			t.Errorf("%s = %q, want the Secret's %q", key, got, want)
+		}
+		credCopyAssertMode(t, path, 0o600)
+		chmodLine := "chmod 0600 " + path
+		chownLine := "chown dev " + path
+		chmodAt, chownAt := -1, -1
+		for i, line := range lines {
+			switch line {
+			case chmodLine:
+				chmodAt = i
+			case chownLine:
+				chownAt = i
+			}
+		}
+		if chmodAt < 0 {
+			t.Errorf("chmod %s was not recorded: %v", path, lines)
+		}
+		if chownAt < 0 {
+			t.Errorf("chown dev %s was not recorded: %v", path, lines)
+		} else if chmodAt >= 0 && chownAt != chmodAt+1 {
+			t.Errorf("chown dev %s at %d, want right after its chmod 0600 at %d: %v", path, chownAt, chmodAt, lines)
+		}
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "chown ") && strings.Contains(line, " -R") {
+			t.Errorf("unexpected directory-wide chown: %q", line)
+		}
+	}
+}
+
 func credCopyReadFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)

@@ -62,7 +62,9 @@ these invariants when touching the staging or readiness path:
 - The copy walks only the visible entries of the Secret (flat keys or symlinks
   through `..data`; the `..`-prefixed volume internals never reach the
   directory), follows key links, and sets every file written from the Secret
-  to `0600`.
+  to `0600`. Under `LINUX_USERNAME` the entrypoint runs as root, so each file
+  written from the Secret is also chowned to that user in the loop (the
+  directory-wide `chown -R` stays for the pre-trust case).
 - The pod-local default (`claudeConfigDir`) is ephemeral: every start rewrites
   it from the Secret.
 - A directory the operator declared on a volume outlives the pod and holds the
