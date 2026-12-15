@@ -383,3 +383,16 @@ func reconcileGitExclude(absSink string, manifest ownershipManifest, ownedRoots,
 	_, warn := updateExcludeBlock(excludePath, prefix, owned)
 	return warn
 }
+
+// OwnedSinkNames returns the sorted unique names gc owns in absSink,
+// derived from the sink's ownership manifest and checked against the
+// on-disk shape: manifest Targets whose entry is still a symlink to the
+// recorded target (no owned roots are passed, so only the recorded target
+// matches), manifest Copies whose entry is still a real directory, plus
+// the ownership manifest file itself when present. Hand-placed skills are
+// never listed. The doctor's skill-ignore check uses this read-only view so
+// it shares the materializer's ownership notion instead of keeping a
+// second registry.
+func OwnedSinkNames(absSink string) []string {
+	return ownedSinkNames(absSink, loadOwnershipManifest(absSink), nil)
+}
