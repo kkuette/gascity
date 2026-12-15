@@ -1543,7 +1543,8 @@ func buildPreparedStartWithTranscript(
 			// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
 			conversationReset = staleKeyResetIsRecorded(candidate.info) // read before the clear empties the key
 			// The loss is on the journal, whoever the session is (gascity#42):
-			// the event below is for a manual conversation only.
+			// the event below is for a committed manual or always-named
+			// conversation only (staleKeyResetIsRecorded).
 			log.Printf("session reconciler: session %s (%s): %s", candidate.info.ID, candidate.info.SessionName, staleKeyReset(sk, consulted, probeTarget.dir))
 			candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
 		}
