@@ -24,7 +24,8 @@ import (
 type rowFirstRestart struct {
 	verb        string // the command, as its diagnostics name it
 	cityPath    string
-	sessionName string // the runtime session name: the hint's and the poke's key
+	sessionName string // the runtime session name: the hint's key
+	rowName     string // the session row's name: the poke's key; empty means sessionName
 	display     string // the session's address in diagnostics
 	token       string // the caller's GC_INSTANCE_TOKEN; a capability, never printed
 	// record writes the fenced row marker (worker.FencedResetHandle).
@@ -122,8 +123,12 @@ func (r rowFirstRestart) refusedBeforeMail() error {
 // never fails the command: a worker site prints errWorkerSiteNoController,
 // and a failed poke prints the pinned warning.
 func (r rowFirstRestart) notifyController() restartNotice {
-	// Name-only key: sessionName is authoritative, GC_SESSION_ID can be stale.
-	err := r.poke(r.cityPath, reconcilekey.SessionNamed(r.sessionName))
+	// Name-only key: the row's name is authoritative, GC_SESSION_ID can be stale.
+	pokeName := r.rowName
+	if pokeName == "" {
+		pokeName = r.sessionName
+	}
+	err := r.poke(r.cityPath, reconcilekey.SessionNamed(pokeName))
 	switch {
 	case err == nil:
 		return restartNotified

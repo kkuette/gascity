@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -262,21 +263,26 @@ func runHandoff(run handoffRun) (int, handoffOpFields) {
 		return 1, handoffOpFields{}
 	}
 	cfg, cfgErr := loadCityConfig(current.cityPath, stderr)
+	// The session name serves three things: the local runtime's operations
+	// keep current.sessionName (the tmux this process runs in), the row is
+	// looked up by rowRef, and the controller is poked by the row's name.
+	rowRef, rowName := handoffRowRefs(current)
 	r := rowFirstRestart{
 		verb:        "gc handoff",
 		cityPath:    current.cityPath,
 		sessionName: current.sessionName,
+		rowName:     rowName,
 		display:     current.display,
 		token:       os.Getenv(runtime.InstanceTokenEnv),
-		record:      sessionRestartRecorder(current.cityPath, sessStore, sp, cfg, current.sessionName),
-		check:       sessionRestartChecker(current.cityPath, sessStore, sp, cfg, current.sessionName),
+		record:      sessionRestartRecorder(current.cityPath, sessStore, sp, cfg, rowRef),
+		check:       sessionRestartChecker(current.cityPath, sessStore, sp, cfg, rowRef),
 		hint:        restartHintOps(current.cityPath, sp),
 		poke:        pokeControllerForRestart,
 		stderr:      stderr,
-		ops:         newRestartOps(cfg, cfgErr, sessStore, run.key, current.sessionName, current.display, run.asJSON, run.jsonOut, stderr),
+		ops:         newRestartOps(cfg, cfgErr, sessStore, run.key, rowRef, current.display, run.asJSON, run.jsonOut, stderr),
 	}
 
-	outcome := doHandoffWithOutcome(msgStore, sessStore, rec, newDrainOps(sp), r, current.display, current.sessionName, args, stdout, stderr)
+	outcome := doHandoffWithOutcome(msgStore, sessStore, rec, newDrainOps(sp), r, current.display, rowRef, args, stdout, stderr)
 	if outcome.code != 0 || !outcome.restartRequested {
 		return outcome.code, r.ops.jsonFields()
 	}
@@ -284,6 +290,24 @@ func runHandoff(run handoffRun) (int, handoffOpFields) {
 	// command (notifyController prints why the controller was not notified).
 	r.notifyController()
 	return 0, r.ops.jsonFields()
+}
+
+// handoffRowRefs returns how gc handoff finds the calling session's row and
+// how the controller is told about it. rowRef is GC_SESSION_ID, else
+// GC_SESSION_NAME, else the display identity; rowName is GC_SESSION_NAME, else
+// the display identity. Neither is GC_TMUX_SESSION, which in a container names
+// the tmux session inside it ("main"), not the row. It is the rule of
+// currentDrainCheckTarget, which stays as it is.
+func handoffRowRefs(current sessionRuntimeTarget) (rowRef, rowName string) {
+	rowName = strings.TrimSpace(os.Getenv("GC_SESSION_NAME"))
+	if rowName == "" {
+		rowName = current.display
+	}
+	rowRef = strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	if rowRef == "" {
+		rowRef = rowName
+	}
+	return rowRef, rowName
 }
 
 // cmdHandoffRemote sends handoff mail to a remote session and kills its runtime.
@@ -355,10 +379,17 @@ func doHandoff(msgStore, sessStore beads.Store, rec events.Recorder, dops drainO
 // again. The fenced write after the mail stays the authority, since the row
 // can move between the check and the write. dops clears a stale runtime
 // restart flag of a session the controller does not restart.
+//
+// rowRef finds the session's row. The local runtime's name is r.sessionName,
+// which dops acts on; when r carries none, it is rowRef.
 func doHandoffWithOutcome(msgStore, sessStore beads.Store, rec events.Recorder, dops drainOps, r rowFirstRestart,
-	sessionAddress, sessionName string, args []string, stdout, stderr io.Writer,
+	sessionAddress, rowRef string, args []string, stdout, stderr io.Writer,
 ) handoffOutcome {
-	restartable, err := sessionRestartableByController(sessStore, sessionName)
+	runtimeName := r.sessionName
+	if runtimeName == "" {
+		runtimeName = rowRef
+	}
+	restartable, err := sessionRestartableByController(sessStore, rowRef)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc handoff: checking session type: %v\n", err) //nolint:errcheck // best-effort stderr
 		return handoffOutcome{code: 1}
@@ -400,7 +431,7 @@ func doHandoffWithOutcome(msgStore, sessStore beads.Store, rec events.Recorder, 
 	}
 
 	if !restartable {
-		if err := clearRestartRequest(sessStore, dops, sessionName); err != nil {
+		if err := clearRestartRequest(sessStore, dops, runtimeName, rowRef); err != nil {
 			fmt.Fprintf(stderr, "gc handoff: clearing stale restart request: %v\n", err) //nolint:errcheck // best-effort stderr
 			return handoffOutcome{code: 1}
 		}
@@ -528,27 +559,30 @@ func sessionRestartableByController(sessStore beads.Store, sessionName string) (
 	return namedSessionMode(b) == "always", nil
 }
 
-func clearRestartRequest(sessStore beads.Store, dops drainOps, sessionName string) error {
-	if sessionName == "" {
+// clearRestartRequest clears a stale restart request of a session the
+// controller does not restart: the runtime flag of runtimeName through dops,
+// and the marker on the row that rowRef finds.
+func clearRestartRequest(sessStore beads.Store, dops drainOps, runtimeName, rowRef string) error {
+	if runtimeName == "" || rowRef == "" {
 		return nil
 	}
 	var errs []error
 	if dops != nil {
 		// A worker site's guard holds no runtime flag to clear; the bead
 		// marker below is the only one there.
-		if err := dops.clearRestartRequested(sessionName); err != nil && !restartFlagNotApplicable(err) {
+		if err := dops.clearRestartRequested(runtimeName); err != nil && !restartFlagNotApplicable(err) {
 			errs = append(errs, fmt.Errorf("clearing runtime restart flag: %w", err))
 		}
 	}
 	if sessStore == nil {
 		return errors.Join(errs...)
 	}
-	id, err := resolveSessionID(sessStore, sessionName)
+	id, err := resolveSessionID(sessStore, rowRef)
 	if err != nil {
 		if errors.Is(err, session.ErrSessionNotFound) {
 			return errors.Join(errs...)
 		}
-		errs = append(errs, fmt.Errorf("resolving session %q: %w", sessionName, err))
+		errs = append(errs, fmt.Errorf("resolving session %q: %w", rowRef, err))
 		return errors.Join(errs...)
 	}
 	if err := sessionFrontDoor(sessStore).ApplyPatch(id, map[string]string{
@@ -590,7 +624,7 @@ func doHandoffRemoteWithForce(cityPath string, msgStore, sessStore beads.Store, 
 	}
 
 	if !restartable {
-		if err := clearRestartRequest(sessStore, newDrainOps(sp), sessionName); err != nil {
+		if err := clearRestartRequest(sessStore, newDrainOps(sp), sessionName, sessionName); err != nil {
 			fmt.Fprintf(stderr, "gc handoff: clearing stale restart request: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
