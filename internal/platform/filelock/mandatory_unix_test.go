@@ -42,7 +42,7 @@ func TestAcquireAdvisoryFileTakesOnlyTheSidecarWhereLocksAreMandatory(t *testing
 		t.Fatalf("Release: %v", err)
 	}
 
-	// The sidecar, the neighbouring file the lock names, is held.
+	// The sidecar, the neighboring file the lock names, is held.
 	sidecar := AdvisoryLockPath(path)
 	if _, err := Acquire(openAppend(t, sidecar), Options{Mode: Exclusive, NonBlocking: true, Label: sidecar}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("locking the sidecar: err = %v, want %v", err, ErrBusy)

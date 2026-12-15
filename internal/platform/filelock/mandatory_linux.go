@@ -24,7 +24,7 @@ var mandatoryByteRangeLocks = fileIsOnSMB
 // flock as a byte-range lock over the whole file, which the server enforces: a
 // read through another handle of the locked range fails with EACCES. A file
 // whose file system cannot be read is reported as not mandatory, which is the
-// behaviour of every other Linux file system.
+// behavior of every other Linux file system.
 func fileIsOnSMB(f *os.File) bool {
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
