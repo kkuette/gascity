@@ -138,18 +138,6 @@ func escapeSinkRepoRelPrefix(rel string) string {
 	return "/" + strings.Join(parts, "/") + "/"
 }
 
-// sinkRepoRelPrefix returns the repository-root-anchored, escaped slash
-// prefix ("/<escaped-rel>/") of absSink inside repoTop. A sink that is the
-// repository root itself, or that escapes it, returns ok=false: there is no
-// directory prefix that could own lines without risking other entries.
-func sinkRepoRelPrefix(repoTop, absSink string) (string, bool) {
-	rel, ok := sinkRepoRel(repoTop, absSink)
-	if !ok {
-		return "", false
-	}
-	return escapeSinkRepoRelPrefix(rel), true
-}
-
 // escapeGitignoreName escapes name so a gitignore pattern matches exactly
 // that directory entry: the pattern metacharacters \, *, ?, [, ] are escaped
 // with a backslash, as are a leading ! or # and any trailing space.
@@ -392,7 +380,7 @@ func ownedSinkNames(absSink string, manifest ownershipManifest, ownedRoots []str
 // repoWorkTrees returns the work-tree roots of the repository whose common
 // git directory is commonGitDir, for reconciling an exclude block shared by
 // every work tree. It is filesystem-only: no git process runs and git config
-// is not parsed, so a configured core.worktree is not honoured. The main
+// is not parsed, so a configured core.worktree is not honored. The main
 // work tree is the parent of commonGitDir when commonGitDir is named ".git";
 // a bare repository or a submodule-style gitdir contributes no main tree.
 // Linked work trees come from commonGitDir/worktrees/<id>/gitdir, whose

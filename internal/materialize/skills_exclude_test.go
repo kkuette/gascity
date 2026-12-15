@@ -1015,16 +1015,31 @@ func TestUpdateExcludeBlockMalformedMarkersLeaveFileUntouched(t *testing.T) {
 	}
 }
 
+// sinkPrefixTestRepo is the repository root the sink prefix tests use.
+const sinkPrefixTestRepo = "/tmp/example-repo"
+
+// sinkPrefixInTestRepo is the block prefix reconcileGitExclude derives for
+// absSink inside sinkPrefixTestRepo: sinkRepoRel, then
+// escapeSinkRepoRelPrefix. A sink that is the repository root itself, or that
+// escapes it, has no prefix.
+func sinkPrefixInTestRepo(absSink string) (string, bool) {
+	rel, ok := sinkRepoRel(sinkPrefixTestRepo, absSink)
+	if !ok {
+		return "", false
+	}
+	return escapeSinkRepoRelPrefix(rel), true
+}
+
 func TestSinkRepoRelPrefixRejectsRootAndOutside(t *testing.T) {
 	t.Parallel()
-	repo := "/tmp/example-repo"
-	if _, ok := sinkRepoRelPrefix(repo, repo); ok {
+	repo := sinkPrefixTestRepo
+	if _, ok := sinkPrefixInTestRepo(repo); ok {
 		t.Errorf("sink equal to repository root accepted")
 	}
-	if _, ok := sinkRepoRelPrefix(repo, "/tmp/example-repo/../other"); ok {
+	if _, ok := sinkPrefixInTestRepo("/tmp/example-repo/../other"); ok {
 		t.Errorf("sink outside repository accepted")
 	}
-	got, ok := sinkRepoRelPrefix(repo, filepath.Join(repo, "city", ".claude", "skills"))
+	got, ok := sinkPrefixInTestRepo(filepath.Join(repo, "city", ".claude", "skills"))
 	if !ok || got != "/city/.claude/skills/" {
 		t.Errorf("nested sink prefix = %q ok=%v, want /city/.claude/skills/ true", got, ok)
 	}
@@ -1329,7 +1344,7 @@ func TestRepoWorkTreesEnumeratesMainAndLiveLinkedOnly(t *testing.T) {
 // escaping, so pattern metacharacters match the literal directory.
 func TestSinkRepoRelPrefixEscapesComponents(t *testing.T) {
 	t.Parallel()
-	repo := "/tmp/example-repo"
+	repo := sinkPrefixTestRepo
 	cases := []struct {
 		name string
 		rel  string
@@ -1342,9 +1357,9 @@ func TestSinkRepoRelPrefixEscapesComponents(t *testing.T) {
 		{name: "leading bang", rel: filepath.Join("!rig", "skills"), want: `/\!rig/skills/`},
 	}
 	for _, tc := range cases {
-		got, ok := sinkRepoRelPrefix(repo, filepath.Join(repo, tc.rel))
+		got, ok := sinkPrefixInTestRepo(filepath.Join(repo, tc.rel))
 		if !ok || got != tc.want {
-			t.Errorf("%s: sinkRepoRelPrefix = %q ok=%v, want %q true", tc.name, got, ok, tc.want)
+			t.Errorf("%s: sink prefix = %q ok=%v, want %q true", tc.name, got, ok, tc.want)
 		}
 	}
 }
