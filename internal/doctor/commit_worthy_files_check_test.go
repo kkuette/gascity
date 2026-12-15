@@ -131,3 +131,29 @@ func TestCommitWorthyFilesCheckSilentOutsideGit(t *testing.T) {
 		t.Errorf("details = %v, want none outside git", r.Details)
 	}
 }
+
+// TestCommitWorthyFilesCheckIgnoresLeakedGitEnv: a GIT_DIR/GIT_WORK_TREE
+// leaked from a parent repository must not redirect the check's git answers.
+// Repo B tracks a file of the same relative name, so the unsanitized call
+// would report repo A's untracked packs.lock as tracked.
+func TestCommitWorthyFilesCheckIgnoresLeakedGitEnv(t *testing.T) {
+	base := setupDoctorGitFixture(t)
+	repoA := initDoctorGitRepo(t, filepath.Join(base, "repo-a"))
+	packsLockA := filepath.Join(repoA, "packs.lock")
+	writeDoctorTestFile(t, packsLockA, "lock\n")
+	repoB := initDoctorGitRepo(t, filepath.Join(base, "repo-b"))
+	writeDoctorTestFile(t, filepath.Join(repoB, "packs.lock"), "lock\n")
+	commitDoctorTestFiles(t, repoB, "packs.lock")
+
+	t.Setenv("GIT_DIR", filepath.Join(repoB, ".git"))
+	t.Setenv("GIT_WORK_TREE", repoB)
+
+	c := NewCommitWorthyFilesCheck(repoA, nil)
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning for untracked packs.lock in repo A with leaked GIT_DIR pointing at repo B (%s)", r.Status, r.Message)
+	}
+	if details := strings.Join(r.Details, "\n"); !strings.Contains(details, packsLockA) {
+		t.Errorf("details missing untracked packs.lock of repo A: %s", details)
+	}
+}

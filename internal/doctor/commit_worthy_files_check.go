@@ -89,7 +89,7 @@ func (c *CommitWorthyFilesCheck) Run(ctx *CheckContext) *CheckResult {
 			if err != nil || info.IsDir() {
 				continue
 			}
-			_, err = runGit(root.root, "ls-files", "--error-unmatch", "--", filepath.ToSlash(rel))
+			_, err = runGitSanitized(root.root, "ls-files", "--error-unmatch", "--", filepath.ToSlash(rel))
 			if err == nil {
 				continue
 			}

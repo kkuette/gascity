@@ -109,7 +109,7 @@ func TestSkillIgnoreCheckReportsUnignoredLinkEntries(t *testing.T) {
 
 	materializeDoctorSkillBeforeGit(t, repo, sink, srcRoot, "core.gc-work", materialize.DeliverLink)
 
-	c := NewSkillIgnoreCheck([]string{sink})
+	c := NewSkillIgnoreCheck([]string{sink}, nil)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
@@ -153,7 +153,7 @@ func TestSkillIgnoreCheckReportsUnignoredCopyEntries(t *testing.T) {
 
 	materializeDoctorSkillBeforeGit(t, repo, sink, srcRoot, "core.gc-work", materialize.DeliverCopy)
 
-	c := NewSkillIgnoreCheck([]string{sink})
+	c := NewSkillIgnoreCheck([]string{sink}, nil)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
@@ -182,7 +182,7 @@ func TestSkillIgnoreCheckReportsOnlyUnignoredEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewSkillIgnoreCheck([]string{sink})
+	c := NewSkillIgnoreCheck([]string{sink}, nil)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
@@ -213,7 +213,7 @@ func TestSkillIgnoreCheckIgnoresHandPlacedSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := NewSkillIgnoreCheck([]string{sink})
+	c := NewSkillIgnoreCheck([]string{sink}, nil)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Fatalf("status = %v, want StatusOK (%s; %v)", r.Status, r.Message, r.Details)
@@ -235,7 +235,7 @@ func TestSkillIgnoreCheckIgnoresSinkWithoutManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := NewSkillIgnoreCheck([]string{sink}).Run(&CheckContext{})
+	r := NewSkillIgnoreCheck([]string{sink}, nil).Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Fatalf("status = %v, want StatusOK (%s); details=%v", r.Status, r.Message, r.Details)
 	}
@@ -252,7 +252,7 @@ func TestSkillIgnoreCheckSilentOutsideGit(t *testing.T) {
 	}
 	materializeDoctorSkill(t, sink, srcRoot, "core.gc-work", materialize.DeliverLink)
 
-	c := NewSkillIgnoreCheck([]string{sink, filepath.Join(base, "missing-sink")})
+	c := NewSkillIgnoreCheck([]string{sink, filepath.Join(base, "missing-sink")}, nil)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusOK {
 		t.Fatalf("status = %v, want StatusOK (%s); details=%v", r.Status, r.Message, r.Details)
@@ -260,4 +260,80 @@ func TestSkillIgnoreCheckSilentOutsideGit(t *testing.T) {
 	if len(r.Details) != 0 {
 		t.Errorf("details = %v, want none outside git", r.Details)
 	}
+}
+
+// TestSkillIgnoreCheckIgnoresLeakedGitEnv: a GIT_DIR/GIT_WORK_TREE leaked
+// from a parent repository must not redirect the check's git answers.
+func TestSkillIgnoreCheckIgnoresLeakedGitEnv(t *testing.T) {
+	base := setupDoctorGitFixture(t)
+	repoA := filepath.Join(base, "repo-a")
+	sinkA := filepath.Join(repoA, ".claude", "skills")
+	srcRoot := filepath.Join(base, "skills-src")
+	makeDoctorSkillSource(t, srcRoot, "core.gc-work")
+	materializeDoctorSkillBeforeGit(t, repoA, sinkA, srcRoot, "core.gc-work", materialize.DeliverLink)
+	repoB := initDoctorGitRepo(t, filepath.Join(base, "repo-b"))
+
+	t.Setenv("GIT_DIR", filepath.Join(repoB, ".git"))
+	t.Setenv("GIT_WORK_TREE", repoB)
+
+	c := NewSkillIgnoreCheck([]string{sinkA}, nil)
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning with leaked GIT_DIR pointing at another repo (%s)", r.Status, r.Message)
+	}
+	if details := strings.Join(r.Details, "\n"); !strings.Contains(details, filepath.Join(sinkA, "core.gc-work")) {
+		t.Errorf("details missing unignored entry in repo A: %s", details)
+	}
+}
+
+// TestSkillIgnoreCheckScansLiveSessionSinks: sinks supplied only through the
+// live enumerator are scanned, paths present in both lists are reported once,
+// and a nil live list leaves the static result unchanged.
+func TestSkillIgnoreCheckScansLiveSessionSinks(t *testing.T) {
+	base := setupDoctorGitFixture(t)
+	liveRepo := filepath.Join(base, "live-repo")
+	liveSink := filepath.Join(liveRepo, ".claude", "skills")
+	srcRoot := filepath.Join(base, "skills-src")
+	makeDoctorSkillSource(t, srcRoot, "core.gc-live")
+	materializeDoctorSkillBeforeGit(t, liveRepo, liveSink, srcRoot, "core.gc-live", materialize.DeliverLink)
+	wantEntry := filepath.Join(liveSink, "core.gc-live")
+
+	t.Run("live only", func(t *testing.T) {
+		calls := 0
+		c := NewSkillIgnoreCheck(nil, func() []string {
+			calls++
+			return []string{liveSink}
+		})
+		if calls != 0 {
+			t.Fatal("liveSinksFn evaluated during construction")
+		}
+		r := c.Run(&CheckContext{})
+		if r.Status != StatusWarning {
+			t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
+		}
+		if details := strings.Join(r.Details, "\n"); !strings.Contains(details, wantEntry) {
+			t.Errorf("details missing live sink entry: %s", details)
+		}
+	})
+	t.Run("deduplicated against static", func(t *testing.T) {
+		c := NewSkillIgnoreCheck([]string{liveSink}, func() []string { return []string{liveSink} })
+		r := c.Run(&CheckContext{})
+		if r.Status != StatusWarning {
+			t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
+		}
+		details := strings.Join(r.Details, "\n")
+		if got := strings.Count(details, wantEntry); got != 1 {
+			t.Errorf("entry listed %d times, want once:\n%s", got, details)
+		}
+	})
+	t.Run("nil live leaves result unchanged", func(t *testing.T) {
+		c := NewSkillIgnoreCheck([]string{liveSink}, func() []string { return nil })
+		r := c.Run(&CheckContext{})
+		if r.Status != StatusWarning {
+			t.Fatalf("status = %v, want StatusWarning (%s)", r.Status, r.Message)
+		}
+		if details := strings.Join(r.Details, "\n"); !strings.Contains(details, wantEntry) {
+			t.Errorf("details missing static sink entry: %s", details)
+		}
+	})
 }

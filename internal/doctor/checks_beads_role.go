@@ -24,11 +24,15 @@ type BeadsRoleCheck struct{}
 // Name returns the check identifier.
 func (c *BeadsRoleCheck) Name() string { return "beads-role" }
 
-// runGit runs git in dir (the current directory when empty) and returns
-// stdout. A failure carries git's stderr text and wraps the *exec.ExitError.
-func runGit(dir string, args ...string) (string, error) {
+// runGitEnv runs git in dir (the current directory when empty) with env when
+// non-nil and returns stdout. A failure carries git's stderr text and wraps
+// the *exec.ExitError.
+func runGitEnv(env []string, dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	if env != nil {
+		cmd.Env = env
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -39,6 +43,13 @@ func runGit(dir string, args ...string) (string, error) {
 		return string(out), err
 	}
 	return string(out), nil
+}
+
+// runGit runs git in dir (the current directory when empty) with the
+// caller's environment and returns stdout. A failure carries git's stderr
+// text and wraps the *exec.ExitError.
+func runGit(dir string, args ...string) (string, error) {
+	return runGitEnv(nil, dir, args...)
 }
 
 func cityDir(ctx *CheckContext) string {

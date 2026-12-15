@@ -8,8 +8,18 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/materialize"
 )
+
+// runGitSanitized runs git in dir with git-locating variables stripped from
+// the environment (git.SanitizedEnv), so the answer is about dir's repository
+// rather than a parent repository leaked through GIT_DIR, GIT_WORK_TREE or
+// GIT_INDEX_FILE. A failure carries git's stderr text and wraps the
+// *exec.ExitError.
+func runGitSanitized(dir string, args ...string) (string, error) {
+	return runGitEnv(git.SanitizedEnv(), dir, args...)
+}
 
 // SkillIgnoreCheck warns when gc-generated skill entries in a git repository
 // are not ignored by git. gc maintains a local exclude block for every sink
@@ -19,14 +29,17 @@ import (
 // so hand-placed skills in the same sink are never reported. It is
 // warning-only: the next materialization pass repairs the exclude block.
 type SkillIgnoreCheck struct {
-	sinks []string
+	staticSinks []string
+	liveSinksFn func() []string
 }
 
 // NewSkillIgnoreCheck builds a check over the config-derived skill sink
-// directories. Each sink is inspected independently; sinks outside a git
-// repository or without gc-owned entries are silent.
-func NewSkillIgnoreCheck(sinks []string) *SkillIgnoreCheck {
-	return &SkillIgnoreCheck{sinks: sinks}
+// directories plus, when liveSinksFn is non-nil, the live session sinks it
+// returns lazily inside Run (mirroring NewSkillDanglingSinkCheck). Each sink
+// is inspected independently; sinks outside a git repository or without
+// gc-owned entries are silent.
+func NewSkillIgnoreCheck(staticSinks []string, liveSinksFn func() []string) *SkillIgnoreCheck {
+	return &SkillIgnoreCheck{staticSinks: staticSinks, liveSinksFn: liveSinksFn}
 }
 
 // Name returns the check identifier.
@@ -39,7 +52,11 @@ func (c *SkillIgnoreCheck) Run(ctx *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name()}
 	seenSink := make(map[string]bool)
 	var unignored []string
-	for _, sink := range c.sinks {
+	sinks := append([]string{}, c.staticSinks...)
+	if c.liveSinksFn != nil {
+		sinks = append(sinks, c.liveSinksFn()...)
+	}
+	for _, sink := range sinks {
 		if sink == "" {
 			continue
 		}
@@ -102,7 +119,7 @@ func (c *SkillIgnoreCheck) WarmupEligible() bool { return false }
 // gitWorkTreeTop returns the work-tree root of the git repository enclosing
 // dir, or ok=false when git is unavailable or dir is outside a repository.
 func gitWorkTreeTop(dir string) (string, bool) {
-	out, err := runGit(dir, "rev-parse", "--show-toplevel")
+	out, err := runGitSanitized(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", false
 	}
@@ -123,7 +140,7 @@ func gitCheckIgnore(repoTop, path string) (ignored, known bool) {
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return false, false
 	}
-	_, err = runGit(repoTop, "check-ignore", "-q", "--", filepath.ToSlash(rel))
+	_, err = runGitSanitized(repoTop, "check-ignore", "-q", "--", filepath.ToSlash(rel))
 	if err == nil {
 		return true, true
 	}
