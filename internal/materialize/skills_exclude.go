@@ -106,11 +106,10 @@ func resolveGitFile(dir, gitPath string) (repoTop, commonGitDir string, ok bool)
 	return dir, common, true
 }
 
-// sinkRepoRelPrefix returns the repository-root-anchored slash prefix
-// ("/<slash-rel>/") of absSink inside repoTop. A sink that is the repository
-// root itself, or that escapes it, returns ok=false: there is no directory
-// prefix that could own lines without risking other entries.
-func sinkRepoRelPrefix(repoTop, absSink string) (string, bool) {
+// sinkRepoRel returns absSink's repository-root-relative slash path inside
+// repoTop. A sink that is the repository root itself, or that escapes it,
+// returns ok=false.
+func sinkRepoRel(repoTop, absSink string) (string, bool) {
 	rel, err := filepath.Rel(filepath.Clean(repoTop), filepath.Clean(absSink))
 	if err != nil {
 		return "", false
@@ -122,7 +121,33 @@ func sinkRepoRelPrefix(repoTop, absSink string) (string, bool) {
 	if slash == "" || slash == "." {
 		return "", false
 	}
-	return "/" + slash + "/", true
+	return slash, true
+}
+
+// escapeSinkRepoRelPrefix turns a slash-separated repository-relative sink
+// path into the repository-root-anchored escaped gitignore prefix
+// ("/<escaped-rel>/"). Each component is escaped with escapeGitignoreName so
+// pattern metacharacters match the literal directory names. The leading !/#
+// escape that helper adds is harmless after the leading "/": \! and \# match
+// the literal character.
+func escapeSinkRepoRelPrefix(rel string) string {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		parts[i] = escapeGitignoreName(part)
+	}
+	return "/" + strings.Join(parts, "/") + "/"
+}
+
+// sinkRepoRelPrefix returns the repository-root-anchored, escaped slash
+// prefix ("/<escaped-rel>/") of absSink inside repoTop. A sink that is the
+// repository root itself, or that escapes it, returns ok=false: there is no
+// directory prefix that could own lines without risking other entries.
+func sinkRepoRelPrefix(repoTop, absSink string) (string, bool) {
+	rel, ok := sinkRepoRel(repoTop, absSink)
+	if !ok {
+		return "", false
+	}
+	return escapeSinkRepoRelPrefix(rel), true
 }
 
 // escapeGitignoreName escapes name so a gitignore pattern matches exactly
@@ -185,12 +210,13 @@ func sortedKeys(set map[string]struct{}) []string {
 
 // updateExcludeBlock reconciles gc's delimited block in excludePath for the
 // sink directory sinkPrefix. Owned names are the exact entry names owned by
-// gc in that sink; each becomes "<sinkPrefix><escaped-name>". Lines between
-// the markers that start with another sink's prefix are kept, deduplicated
-// and sorted with the owned lines. Nothing else in the file is changed; an
-// unchanged result does not touch the file. Malformed markers leave the file
-// byte-for-byte untouched and return a warning. A write failure also returns
-// a warning and never a partial file.
+// gc in the sink in every work tree of the repository; each becomes
+// "<sinkPrefix><escaped-name>". Lines between the markers that start with
+// another sink's prefix are kept, deduplicated and sorted with the owned
+// lines. Nothing else in the file is changed; an unchanged result does not
+// touch the file. Malformed markers leave the file byte-for-byte untouched
+// and return a warning. A write failure also returns a warning and never a
+// partial file.
 func updateExcludeBlock(excludePath, sinkPrefix string, owned []string) (changed bool, warn string) {
 	data, err := os.ReadFile(excludePath)
 	if err != nil {
@@ -304,8 +330,9 @@ func writeExcludeIfChanged(excludePath string, oldData, newData []byte) (changed
 	return true, ""
 }
 
-// ownedSinkNames returns the sorted unique names gc owns in absSink after a
-// pass: manifest Targets whose on-disk entry is still a symlink to the
+// ownedSinkNames returns the sorted unique names gc owns in absSink, the
+// sink in one work tree of the repository, after a pass: manifest Targets
+// whose on-disk entry is still a symlink to the
 // recorded target or under an owned root, manifest Copies whose on-disk
 // entry is still a directory, plus the ownership manifest file itself when
 // present. User content is never listed. A dangling absolute link counts as
@@ -362,30 +389,123 @@ func ownedSinkNames(absSink string, manifest ownershipManifest, ownedRoots []str
 	return sortedKeys(names)
 }
 
+// repoWorkTrees returns the work-tree roots of the repository whose common
+// git directory is commonGitDir, for reconciling an exclude block shared by
+// every work tree. It is filesystem-only: no git process runs and git config
+// is not parsed, so a configured core.worktree is not honoured. The main
+// work tree is the parent of commonGitDir when commonGitDir is named ".git";
+// a bare repository or a submodule-style gitdir contributes no main tree.
+// Linked work trees come from commonGitDir/worktrees/<id>/gitdir, whose
+// content names the work tree's .git path; entries whose gitdir file is
+// unreadable or empty, whose named .git path no longer exists (pruned or
+// stale work tree; locked and prunable files are not read), or whose
+// work-tree root is not a directory are skipped. repoTop (the current work
+// tree) is always included. Roots are cleaned, deduplicated by canonical
+// path, and sorted.
+func repoWorkTrees(repoTop, commonGitDir string) []string {
+	trees := make([]string, 0, 2)
+	seen := make(map[string]struct{})
+	add := func(root string) {
+		if root == "" {
+			return
+		}
+		root = filepath.Clean(root)
+		canon, _ := canonicalizePath(root)
+		if _, ok := seen[canon]; ok {
+			return
+		}
+		seen[canon] = struct{}{}
+		trees = append(trees, root)
+	}
+	add(repoTop)
+	if filepath.Base(commonGitDir) == ".git" {
+		add(filepath.Dir(commonGitDir))
+	}
+	entries, err := os.ReadDir(filepath.Join(commonGitDir, "worktrees"))
+	if err != nil {
+		sort.Strings(trees)
+		return trees
+	}
+	for _, entry := range entries {
+		adminDir := filepath.Join(commonGitDir, "worktrees", entry.Name())
+		data, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
+		if err != nil {
+			continue
+		}
+		gitFile := strings.TrimSpace(string(data))
+		if gitFile == "" {
+			continue
+		}
+		if !filepath.IsAbs(gitFile) {
+			gitFile = filepath.Join(adminDir, gitFile)
+		}
+		gitFile = filepath.Clean(gitFile)
+		if _, err := os.Lstat(gitFile); err != nil {
+			continue
+		}
+		root := filepath.Dir(gitFile)
+		info, err := os.Stat(root)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		add(root)
+	}
+	sort.Strings(trees)
+	return trees
+}
+
 // reconcileGitExclude updates gc's block in the local exclude file of the
-// repository enclosing absSink. It returns a warning string on malformed
-// markers or a write failure; outside a git repository, or when the sink has
-// no usable repository-relative prefix, it does nothing and returns "".
+// repository enclosing absSink, with the union of the names owned in the
+// sink in every work tree of the repository: the current work tree uses the
+// in-memory post-pass manifest, the others their on-disk manifest with the
+// same shape filter. The exclude file is shared by all work trees, and a
+// pattern applies relative to each work-tree root, so every pass rewrites the
+// full union. It returns a warning string on malformed markers or a write
+// failure; outside a git repository, or when the sink has no usable
+// repository-relative prefix, it does nothing and returns "".
+//
+// Two passes running at the same instant can lose an update (the
+// read-modify-write on the one file is atomic but unlocked). It self-heals:
+// every pass rewrites the union of all work trees and stage 1 passes on
+// every tick.
 func reconcileGitExclude(absSink string, manifest ownershipManifest, ownedRoots, legacyOwnedRoots []string) string {
 	repoTop, commonGitDir, ok := findEnclosingGit(absSink)
 	if !ok {
 		return ""
 	}
-	prefix, ok := sinkRepoRelPrefix(repoTop, absSink)
+	rel, ok := sinkRepoRel(repoTop, absSink)
 	if !ok {
 		return ""
 	}
+	prefix := escapeSinkRepoRelPrefix(rel)
 	roots := make([]string, 0, len(ownedRoots)+len(legacyOwnedRoots))
 	roots = append(roots, ownedRoots...)
 	roots = append(roots, legacyOwnedRoots...)
-	owned := ownedSinkNames(absSink, manifest, roots)
+	currentCanon, _ := canonicalizePath(filepath.Clean(repoTop))
+	ownedSet := make(map[string]struct{})
+	for _, tree := range repoWorkTrees(repoTop, commonGitDir) {
+		treeCanon, _ := canonicalizePath(filepath.Clean(tree))
+		var names []string
+		if treeCanon == currentCanon {
+			names = ownedSinkNames(absSink, manifest, roots)
+		} else {
+			otherSink := filepath.Join(tree, filepath.FromSlash(rel))
+			names = ownedSinkNames(otherSink, loadOwnershipManifest(otherSink), roots)
+		}
+		for _, name := range names {
+			if name != "" {
+				ownedSet[name] = struct{}{}
+			}
+		}
+	}
 	excludePath := filepath.Join(commonGitDir, "info", "exclude")
-	_, warn := updateExcludeBlock(excludePath, prefix, owned)
+	_, warn := updateExcludeBlock(excludePath, prefix, sortedKeys(ownedSet))
 	return warn
 }
 
-// OwnedSinkNames returns the sorted unique names gc owns in absSink,
-// derived from the sink's ownership manifest and checked against the
+// OwnedSinkNames returns the sorted unique names gc owns in absSink, the
+// sink in one work tree of the repository, derived from that sink's
+// ownership manifest and checked against the
 // on-disk shape: manifest Targets whose entry is still a symlink to the
 // recorded target (no owned roots are passed, so only the recorded target
 // matches), manifest Copies whose entry is still a real directory, plus

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1057,6 +1058,346 @@ func TestFindEnclosingGitSubmoduleGitdirWithoutCommondir(t *testing.T) {
 	if commonGitDir != gitdir {
 		t.Errorf("commonGitDir = %q, want %q", commonGitDir, gitdir)
 	}
+}
+
+// setupLinkedWorktreeTestRepo creates a repository with one commit and adds a
+// detached linked worktree beside it, returning both checkout roots.
+func setupLinkedWorktreeTestRepo(t *testing.T) (mainRepo, wt string) {
+	t.Helper()
+	mainRepo = initExcludeTestRepo(t)
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn(t, mainRepo, "add", "--", "README.md")
+	runGitIn(t, mainRepo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+	wt = filepath.Join(t.TempDir(), "wt")
+	runGitIn(t, mainRepo, "worktree", "add", "-q", "--detach", wt)
+	return mainRepo, wt
+}
+
+func runExcludeTestPass(t *testing.T, sink string, desired []SkillEntry, roots []string) {
+	t.Helper()
+	res, err := Run(Request{SinkDir: sink, Desired: desired, OwnedRoots: roots})
+	if err != nil {
+		t.Fatalf("Run(%s): %v", sink, err)
+	}
+	if len(res.Warnings) != 0 {
+		t.Errorf("Run(%s) warnings = %v", sink, res.Warnings)
+	}
+}
+
+// TestRunGitExcludeMainAndLinkedWorktreesShareBlock: the main checkout and a
+// linked worktree share one info/exclude file and one repository-relative
+// sink prefix; after a pass in each tree, the block must hold every entry
+// owned in either tree and both checkouts must be clean, in either order.
+func TestRunGitExcludeMainAndLinkedWorktreesShareBlock(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		rootFirst bool
+	}{
+		{name: "root first", rootFirst: true},
+		{name: "worktree first", rootFirst: false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mainRepo, wt := setupLinkedWorktreeTestRepo(t)
+			rootSrc, rootDesired := excludeTestSource(t, "a", "b")
+			wtSrc, wtDesired := excludeTestSource(t, "a", "c")
+			rootSink := excludeTestSink(mainRepo, "claude")
+			wtSink := excludeTestSink(wt, "claude")
+			rootPass := func() { runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc}) }
+			wtPass := func() { runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc}) }
+			if tc.rootFirst {
+				rootPass()
+				wtPass()
+			} else {
+				wtPass()
+				rootPass()
+			}
+			excludePath := filepath.Join(mainRepo, ".git", "info", "exclude")
+			assertExcludeBlock(t, excludePath, []string{
+				"/.claude/skills/.gc-skill-ownership.json",
+				"/.claude/skills/a",
+				"/.claude/skills/b",
+				"/.claude/skills/c",
+			})
+			assertStatusCleanOf(t, mainRepo, ".claude")
+			assertStatusCleanOf(t, wt, ".claude")
+		})
+	}
+}
+
+// TestRunGitExcludePrunesNameOnlyRemovedEverywhere: dropping a skill at the
+// root removes it from the block while another worktree's skill stays ignored.
+func TestRunGitExcludePrunesNameOnlyRemovedEverywhere(t *testing.T) {
+	t.Parallel()
+	mainRepo, wt := setupLinkedWorktreeTestRepo(t)
+	rootSrc, rootDesired := excludeTestSource(t, "a", "b")
+	wtSrc, wtDesired := excludeTestSource(t, "a", "c")
+	rootSink := excludeTestSink(mainRepo, "claude")
+	wtSink := excludeTestSink(wt, "claude")
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+	excludePath := filepath.Join(mainRepo, ".git", "info", "exclude")
+
+	runExcludeTestPass(t, rootSink, rootDesired[:1], []string{rootSrc})
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/c",
+	})
+	assertStatusCleanOf(t, mainRepo, ".claude")
+	assertStatusCleanOf(t, wt, ".claude")
+
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/c",
+	})
+	assertStatusCleanOf(t, mainRepo, ".claude")
+	assertStatusCleanOf(t, wt, ".claude")
+}
+
+// TestRunGitExcludeStaleWorktreeDropsItsLines: a worktree whose directory is
+// gone (stale gitdir) contributes no entries and raises no warning.
+func TestRunGitExcludeStaleWorktreeDropsItsLines(t *testing.T) {
+	t.Parallel()
+	mainRepo, wt := setupLinkedWorktreeTestRepo(t)
+	rootSrc, rootDesired := excludeTestSource(t, "a", "b")
+	wtSrc, wtDesired := excludeTestSource(t, "a", "c")
+	rootSink := excludeTestSink(mainRepo, "claude")
+	wtSink := excludeTestSink(wt, "claude")
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+	excludePath := filepath.Join(mainRepo, ".git", "info", "exclude")
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/b",
+		"/.claude/skills/c",
+	})
+
+	if err := os.RemoveAll(wt); err != nil {
+		t.Fatal(err)
+	}
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/b",
+	})
+	assertStatusCleanOf(t, mainRepo, ".claude")
+}
+
+// TestRunGitExcludeHandPlacedSkillStaysVisibleInBothWorkTrees: a hand-placed
+// directory d in either checkout stays untracked and never enters the block.
+func TestRunGitExcludeHandPlacedSkillStaysVisibleInBothWorkTrees(t *testing.T) {
+	t.Parallel()
+	mainRepo, wt := setupLinkedWorktreeTestRepo(t)
+	rootSrc, rootDesired := excludeTestSource(t, "a", "b")
+	wtSrc, wtDesired := excludeTestSource(t, "a", "c")
+	rootSink := excludeTestSink(mainRepo, "claude")
+	wtSink := excludeTestSink(wt, "claude")
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+
+	for _, sink := range []string{rootSink, wtSink} {
+		hand := filepath.Join(sink, "d")
+		if err := os.MkdirAll(hand, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hand, "SKILL.md"), []byte("hand placed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+
+	excludePath := filepath.Join(mainRepo, ".git", "info", "exclude")
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/b",
+		"/.claude/skills/c",
+	})
+	for _, dir := range []string{mainRepo, wt} {
+		status := runGitIn(t, dir, "status", "--porcelain", "-uall")
+		if !strings.Contains(status, "d/SKILL.md") {
+			t.Errorf("hand-placed skill not listed in %s:\n%s", dir, status)
+		}
+		for _, generated := range []string{"skills/a", "skills/b", "skills/c", ownershipManifestFile} {
+			if strings.Contains(status, generated) {
+				t.Errorf("generated entry %q listed in %s:\n%s", generated, dir, status)
+			}
+		}
+	}
+}
+
+// TestRunGitExcludeEmptyWorktreeSinkKeepsMainLines: a worktree that removes
+// its last skill keeps the main checkout's entries in the shared block.
+func TestRunGitExcludeEmptyWorktreeSinkKeepsMainLines(t *testing.T) {
+	t.Parallel()
+	mainRepo, wt := setupLinkedWorktreeTestRepo(t)
+	rootSrc, rootDesired := excludeTestSource(t, "a", "b")
+	wtSrc, wtDesired := excludeTestSource(t, "c")
+	rootSink := excludeTestSink(mainRepo, "claude")
+	wtSink := excludeTestSink(wt, "claude")
+	runExcludeTestPass(t, rootSink, rootDesired, []string{rootSrc})
+	runExcludeTestPass(t, wtSink, wtDesired, []string{wtSrc})
+	excludePath := filepath.Join(mainRepo, ".git", "info", "exclude")
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/b",
+		"/.claude/skills/c",
+	})
+
+	runExcludeTestPass(t, wtSink, nil, []string{wtSrc})
+	if _, err := os.Lstat(filepath.Join(wtSink, ownershipManifestFile)); !os.IsNotExist(err) {
+		t.Errorf("worktree manifest left behind after emptying sink: err=%v", err)
+	}
+	assertExcludeBlock(t, excludePath, []string{
+		"/.claude/skills/.gc-skill-ownership.json",
+		"/.claude/skills/a",
+		"/.claude/skills/b",
+	})
+	assertStatusCleanOf(t, mainRepo, ".claude")
+	assertStatusCleanOf(t, wt, ".claude")
+}
+
+// TestRepoWorkTreesEnumeratesMainAndLiveLinkedOnly checks the filesystem
+// enumeration: main checkout, live linked worktree, skipped stale worktree,
+// and a submodule-style gitdir named other than ".git" with no main tree.
+func TestRepoWorkTreesEnumeratesMainAndLiveLinkedOnly(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	main := filepath.Join(base, "repo")
+	commonGitDir := filepath.Join(main, ".git")
+	if err := os.MkdirAll(commonGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	liveRoot := filepath.Join(base, "wt-live")
+	liveAdmin := filepath.Join(commonGitDir, "worktrees", "live")
+	if err := os.MkdirAll(liveRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(liveAdmin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(liveRoot, ".git"), []byte("gitdir: "+liveAdmin+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(liveAdmin, "gitdir"), []byte(filepath.Join(liveRoot, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	staleAdmin := filepath.Join(commonGitDir, "worktrees", "stale")
+	if err := os.MkdirAll(staleAdmin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleAdmin, "gitdir"), []byte(filepath.Join(base, "wt-stale", ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := repoWorkTrees(main, commonGitDir)
+	want := []string{main, liveRoot}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("repoWorkTrees = %v, want %v", got, want)
+	}
+
+	subTop := filepath.Join(base, "sub")
+	subCommon := filepath.Join(base, ".git", "modules", "sub")
+	if err := os.MkdirAll(subTop, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subCommon, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got = repoWorkTrees(subTop, subCommon)
+	if !reflect.DeepEqual(got, []string{subTop}) {
+		t.Errorf("repoWorkTrees(submodule) = %v, want [%s]", got, subTop)
+	}
+}
+
+// TestSinkRepoRelPrefixEscapesComponents: every slash-separated component of
+// the sink's repository-relative path is escaped with the gitignore-name
+// escaping, so pattern metacharacters match the literal directory.
+func TestSinkRepoRelPrefixEscapesComponents(t *testing.T) {
+	t.Parallel()
+	repo := "/tmp/example-repo"
+	cases := []struct {
+		name string
+		rel  string
+		want string
+	}{
+		{name: "plain", rel: filepath.Join("city", ".claude", "skills"), want: "/city/.claude/skills/"},
+		{name: "brackets", rel: filepath.Join("rig[1]", ".claude", "skills"), want: `/rig\[1\]/.claude/skills/`},
+		{name: "star", rel: filepath.Join("a*b", "skills"), want: `/a\*b/skills/`},
+		{name: "trailing space", rel: filepath.Join("rig ", "skills"), want: `/rig\ /skills/`},
+		{name: "leading bang", rel: filepath.Join("!rig", "skills"), want: `/\!rig/skills/`},
+	}
+	for _, tc := range cases {
+		got, ok := sinkRepoRelPrefix(repo, filepath.Join(repo, tc.rel))
+		if !ok || got != tc.want {
+			t.Errorf("%s: sinkRepoRelPrefix = %q ok=%v, want %q true", tc.name, got, ok, tc.want)
+		}
+	}
+}
+
+// TestRunGitExcludeEscapesSinkPrefix: a repository sub-directory named
+// rig[1] must ignore only its own generated entries, not a sibling rig1.
+func TestRunGitExcludeEscapesSinkPrefix(t *testing.T) {
+	t.Parallel()
+	repo := initExcludeTestRepo(t)
+	sibling := filepath.Join(repo, "rig1", ".claude", "skills", "alpha")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "SKILL.md"), []byte("hand placed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src, desired := excludeTestSource(t, "alpha")
+	sink := filepath.Join(repo, "rig[1]", ".claude", "skills")
+	runExcludeTestPass(t, sink, desired, []string{src})
+
+	excludePath := filepath.Join(repo, ".git", "info", "exclude")
+	assertExcludeBlock(t, excludePath, []string{
+		`/rig\[1\]/.claude/skills/.gc-skill-ownership.json`,
+		`/rig\[1\]/.claude/skills/alpha`,
+	})
+	status := runGitIn(t, repo, "status", "--porcelain", "-uall")
+	if strings.Contains(status, "rig[1]") {
+		t.Errorf("generated entries under rig[1] listed by status:\n%s", status)
+	}
+	if !strings.Contains(status, "rig1/.claude/skills/alpha/SKILL.md") {
+		t.Errorf("sibling rig1 hand-placed entry hidden by prefix:\n%s", status)
+	}
+}
+
+// TestRunGitExcludeEscapesTrailingSpaceInSinkPrefix: a directory name ending
+// in a space is escaped so the anchored prefix matches its literal name.
+func TestRunGitExcludeEscapesTrailingSpaceInSinkPrefix(t *testing.T) {
+	t.Parallel()
+	repo := initExcludeTestRepo(t)
+	spaceDir := filepath.Join(repo, "rig ")
+	if err := os.MkdirAll(spaceDir, 0o755); err != nil {
+		t.Skipf("cannot create a directory with a trailing space here: %v", err)
+	}
+	src, desired := excludeTestSource(t, "alpha")
+	sink := filepath.Join(spaceDir, ".claude", "skills")
+	runExcludeTestPass(t, sink, desired, []string{src})
+
+	excludePath := filepath.Join(repo, ".git", "info", "exclude")
+	assertExcludeBlock(t, excludePath, []string{
+		`/rig\ /.claude/skills/.gc-skill-ownership.json`,
+		`/rig\ /.claude/skills/alpha`,
+	})
+	assertStatusCleanOf(t, repo, "rig ")
 }
 
 func TestOwnedSinkNamesFiltersOnDiskShape(t *testing.T) {
