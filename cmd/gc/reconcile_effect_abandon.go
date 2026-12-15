@@ -48,7 +48,8 @@ type startFailure struct {
 	relaunched      bool // PreWake found the row creating (#7570): its marker stays
 	undo            preWakeUndo
 	row             session.Info   // the fresh row, for the conversation probe
-	cfg             *config.City   // the city and the launch, for the probe's transcript roots (launchTranscriptRoots)
+	cfg             *config.City   // the city and the launch, for the probe's transcript target (wakeProbeTargetFor)
+	cityPath        string         // the city's path on the controller, for the same
 	launch          TemplateParams // its template
 	name, display   string         // the runtime name; the agent, for the quarantine metric
 	episode         string         // the #46 episode key
@@ -89,6 +90,7 @@ func failStart(v txView, out startOutcome, cause string, err error) txStep {
 	}
 	if env := v.World.Env; env != nil && env.Cfg != nil {
 		f.cfg = env.Cfg
+		f.cityPath = v.World.CityPath
 		f.configured = configuredNamedSessionBeadHasSpecInfo(v.Row, env.Cfg, config.EffectiveCityName(env.Cfg, ""))
 		f.peek = started && f.terminal == "" && env.Cfg.Session.Provider != "subprocess" && v.RT.Class != rtAbsent
 	}
@@ -114,7 +116,7 @@ func readStartFailure(ctx context.Context, c txCaps, f startFailure) startFailur
 	case f.pending, f.cause == causePrepare, f.cause == causeAttribution:
 		_ = c.episode.fail(f.episode, f.launch.TemplateName, f.err, c.start.clock.Now(), c.start.rec, c.start.stderr)
 	default:
-		r.keeps = wakeFailureKeepsConversation(f.row, launchTranscriptRoots(f.cfg, f.launch))
+		r.keeps = wakeFailureKeepsConversation(f.row, wakeProbeTargetFor(f.cfg, f.cityPath, f.launch, f.row))
 		r.resume = startResumeFailure(f.resumed, f.died, f.row.SessionKey, f.err, pane)
 	}
 	return r

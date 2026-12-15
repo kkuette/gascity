@@ -10209,3 +10209,543 @@ func TestRunPreparedStartCandidateStabilityWaitHonoursControllerCancel(t *testin
 		t.Fatalf("result = {outcome:%q err:%v}, want a canceled start, not a success", result.outcome, result.err)
 	}
 }
+
+// Characterizes the legacy start on a pod layout (gascity#28, WI-1): a k8s
+// session whose supervisor dir (a /gc/cities/<ville>-shaped city) differs
+// from the pod dir the agent runs in mints its session_key, records it on the
+// row and launches with --session-id <key>, as a session whose two dirs are
+// the same path does. Green on the base: the mint and the record read no
+// directory.
+func TestPodSessionRecordsSessionKeyAcrossPathSpacesLegacyStart(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		samePath bool
+	}{
+		{"supervisor dir differs from the pod dir", false},
+		{"same path on both sides", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, podDir := podPathSpaces(t, c.samePath)
+			store := beads.NewMemStore()
+			created, err := store.Create(beads.Bead{
+				Title:  "wendy",
+				Type:   sessionBeadType,
+				Labels: []string{sessionBeadLabel, "agent:wendy"},
+				Metadata: map[string]string{
+					"template":     "wendy",
+					"session_name": "wendy",
+					"wake_mode":    "fresh",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.City{Session: config.SessionConfig{Provider: "k8s"}}
+			prepared, err := prepareStartCandidateForCity(startCandidate{
+				info: sessiontest.SeedBead(t, created),
+				tp: TemplateParams{
+					TemplateName: "wendy",
+					SessionName:  "wendy",
+					Command:      "aimux run claude --",
+					WorkDir:      podDir,
+					ResolvedProvider: &config.ResolvedProvider{
+						Name:          "claude",
+						ResumeFlag:    "--resume",
+						ResumeStyle:   "flag",
+						SessionIDFlag: "--session-id",
+					},
+				},
+				order: 0,
+			}, city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+			if err != nil {
+				t.Fatalf("prepareStartCandidateForCity: %v", err)
+			}
+			stored, err := store.Get(created.ID)
+			if err != nil {
+				t.Fatalf("store.Get: %v", err)
+			}
+			key := stored.Metadata["session_key"]
+			if key == "" {
+				t.Fatal("session_key is empty after the start, want a minted key")
+			}
+			if !strings.Contains(prepared.cfg.Command, "--session-id "+key) {
+				t.Fatalf("prepared.cfg.Command = %q, want --session-id %s", prepared.cfg.Command, key)
+			}
+			if stored.Metadata["continuation_reset_pending"] != "" {
+				t.Fatalf("continuation_reset_pending = %q, want none on a first start", stored.Metadata["continuation_reset_pending"])
+			}
+		})
+	}
+}
+
+// Kills a legacy resume probe that looks for a pod session's transcript in the
+// supervisor's path space (gascity#28, WI-3, AC-003): a committed key whose
+// transcript sits where the pod's agent wrote it (the operator's config dir on
+// the city volume, under the project of the pod's /workspace) is kept and
+// resumed, not cleared as stale for a project name derived from the
+// supervisor's /gc/cities/<ville>.
+func TestPodSessionResumeProbeLegacyStart(t *testing.T) {
+	city, cfg, tp := podResumeCity(t, "-workspace")
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+			"session_key": "k-1", "started_config_hash": "h-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+		city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepareStartCandidateForCity: %v", err)
+	}
+	stored, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stored.Metadata["session_key"]; got != "k-1" {
+		t.Errorf("session_key = %q, want the committed key k-1 kept", got)
+	}
+	if !strings.Contains(prepared.cfg.Command, "--resume k-1") {
+		t.Errorf("launch command %q, want it to resume k-1", prepared.cfg.Command)
+	}
+	if got := stored.Metadata["continuation_reset_pending"]; got != "" {
+		t.Errorf("continuation_reset_pending = %q, want the conversation untouched", got)
+	}
+}
+
+// preparePodResume prepares the legacy start of a committed key k-1 of the
+// session tp in city, and returns its launch command and the row's metadata.
+func preparePodResume(t *testing.T, city string, cfg *config.City, tp TemplateParams) (string, map[string]string) {
+	t.Helper()
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+			"session_key": "k-1", "started_config_hash": "h-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+		city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepareStartCandidateForCity: %v", err)
+	}
+	stored, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared.cfg.Command, stored.Metadata
+}
+
+// Characterizes what the pod-aware probe leaves as it was (gascity#28, WI-3,
+// AC-004, EX-005 to EX-007): a transcript that is gone, or that sits only under
+// the project name of the supervisor's path, still reads absent and the
+// committed key is cleared; a city with no volume mounted keeps today's
+// supervisor-side probe; a default-path layout (no config dir on the volume)
+// cannot be probed from the controller, so the key is kept and resumed.
+func TestPodSessionResumeProbeLayouts(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		slug       func(city string) string
+		mutate     func(cfg *config.City, tp *TemplateParams)
+		wantResume bool
+	}{
+		{name: "a declared config dir on the volume holding no transcript clears the key (AC-004)", slug: func(string) string { return "" }},
+		{
+			name: "a transcript only under the supervisor-side project name is not counted (EX-006)",
+			slug: sessionlog.ProjectSlug,
+		},
+		{
+			name: "a city with no volume mounted is probed as before (EX-007)",
+			slug: func(string) string { return "-workspace" },
+			mutate: func(cfg *config.City, _ *TemplateParams) {
+				cfg.Session.K8s.VolumeMounts = nil
+			},
+		},
+		{
+			name: "a pod-local config dir cannot be probed, so the key is kept (default-path layout)",
+			slug: func(string) string { return "" },
+			mutate: func(_ *config.City, tp *TemplateParams) {
+				tp.OperatorEnv = nil
+			},
+			wantResume: true,
+		},
+		{
+			name: "a session routed to local tmux by the hybrid rule is probed as before",
+			slug: func(string) string { return "-workspace" },
+			mutate: func(cfg *config.City, tp *TemplateParams) {
+				cfg.Session.Provider = "hybrid"
+				cfg.Session.RemoteMatch = "no-such-session"
+				tp.EffectiveSessionProvider = "hybrid"
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// The slug is derived from the city, which the helper makes: build it
+			// once to learn the city, then again with the slug that case wants.
+			city, _, _ := podResumeCity(t, "")
+			city, cfg, tp := podResumeCity(t, c.slug(city))
+			if c.mutate != nil {
+				c.mutate(cfg, &tp)
+			}
+			command, meta := preparePodResume(t, city, cfg, tp)
+			resumed := strings.Contains(command, "--resume k-1")
+			kept := meta["session_key"] == "k-1" && meta["continuation_reset_pending"] == ""
+			if resumed != c.wantResume || kept != c.wantResume {
+				t.Fatalf("resumed %v, kept %v (metadata %v, command %q); want both %v", resumed, kept, meta, command, c.wantResume)
+			}
+		})
+	}
+}
+
+// Kills a pod session whose key is kept by the probe never resetting when the
+// provider refuses the resume (gascity#28, R-1, mandatory): the refusal resets
+// the conversation at once through the resume backstop, the probe's keep being
+// only a keep. The probe is the one a pod session gets when its pod-local
+// config dir cannot be seen from the controller: not probeable, key kept.
+func TestPodSessionRefusedResumeStillResets(t *testing.T) {
+	city, cfg, tp := podResumeCity(t, "")
+	tp.OperatorEnv = nil
+	if _, _, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); probeable {
+		t.Fatal("a pod-local config dir reads probeable from the controller, want not probeable (key kept)")
+	}
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+			"session_key": "k-1", "started_config_hash": "h-1", "work_dir": city,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With the key kept, the wake failure of a refused resume resets it.
+	info := recordWakeFailure(sessiontest.SeedBead(t, created), nil, sessionFrontDoor(store), &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, "worker", resumeFailure{refused: true}, nil)
+	if info.SessionKey != "" || info.StartedConfigHash != "" {
+		t.Fatalf("after a refused resume: session_key %q, started_config_hash %q; want both cleared", info.SessionKey, info.StartedConfigHash)
+	}
+}
+
+// Pins launchTranscriptTarget (gascity#28, WI-3): the roots and dir of a pod
+// session in each layout, and the unchanged answer for a session that is not
+// in a pod.
+func TestLaunchTranscriptTarget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	city := "/gc/cities/ville"
+	volume := []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}
+	declared := map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"}
+	for _, c := range []struct {
+		name        string
+		provider    string
+		remoteMatch string
+		mounts      []config.K8sVolumeMount
+		operatorEnv map[string]string
+		cityPath    string
+		workDir     string
+		env         map[string]string
+		wantRoots   []string // nil: the roots launchTranscriptRoots gives
+		wantDir     string
+		wantOK      bool
+	}{
+		{name: "config dir on the volume", provider: "k8s", mounts: volume, operatorEnv: declared, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "rig-patched work dir", provider: "k8s", mounts: volume, operatorEnv: declared, workDir: city + "/pods/role", wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace/pods/role", wantOK: true},
+		{name: "work dir outside the city", provider: "k8s", mounts: volume, operatorEnv: declared, workDir: "/elsewhere", wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "pod-local config dir", provider: "k8s", mounts: volume, workDir: city},
+		{name: "pod-local config dir, city at /workspace on both sides", provider: "k8s", mounts: volume, cityPath: "/workspace", workDir: "/workspace/pods/role", wantDir: "/workspace/pods/role", wantOK: true},
+		{name: "no city volume", provider: "k8s", operatorEnv: declared, workDir: city, wantRoots: []string{"/workspace/.claude/projects"}, wantDir: city, wantOK: true},
+		{name: "a dynamic user is pod-local", provider: "k8s", mounts: volume, operatorEnv: declared, env: map[string]string{"LINUX_USERNAME": "agent"}, workDir: city},
+		{name: "not a pod", provider: "tmux", mounts: volume, operatorEnv: declared, workDir: city, wantRoots: []string{"/workspace/.claude/projects"}, wantDir: city, wantOK: true},
+		{name: "hybrid, name sent to k8s", provider: "hybrid", remoteMatch: "work", mounts: volume, operatorEnv: declared, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "hybrid, name kept local", provider: "hybrid", remoteMatch: "other", mounts: volume, operatorEnv: declared, workDir: city, wantRoots: []string{"/workspace/.claude/projects"}, wantDir: city, wantOK: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := &config.City{Session: config.SessionConfig{Provider: c.provider, RemoteMatch: c.remoteMatch, K8s: config.K8sConfig{VolumeMounts: c.mounts}}}
+			tp := TemplateParams{SessionName: "worker", OperatorEnv: c.operatorEnv, Env: c.env, EffectiveSessionProvider: c.provider}
+			cityPath := c.cityPath
+			if cityPath == "" {
+				cityPath = city
+			}
+			roots, dir, ok := launchTranscriptTarget(cfg, cityPath, tp, "worker", c.workDir)
+			wantRoots := c.wantRoots
+			if wantRoots == nil && c.wantOK {
+				wantRoots = launchTranscriptRoots(cfg, tp)
+			}
+			if ok != c.wantOK || dir != c.wantDir || !reflect.DeepEqual(roots, wantRoots) {
+				t.Fatalf("launchTranscriptTarget = (%v, %q, %v), want (%v, %q, %v)", roots, dir, ok, wantRoots, c.wantDir, c.wantOK)
+			}
+		})
+	}
+}
+
+// Kills a wake failure that probes a pod session's conversation in the
+// supervisor's path space (gascity#28, WI-3b, BR-007, R-3): every entrance of
+// the wake failure (the stability check of a rapid crash, the legacy failed
+// start, the v2 failure read) keeps the key of a pod session whose transcript
+// sits where the pod's agent wrote it, and of one whose transcript the
+// controller cannot locate, and resets the key when the transcript is gone, as
+// the start paths (WI-3a) judge the same layouts.
+func TestPodSessionResumeProbeWakeFailure(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		slug     func(city string) string
+		mutate   func(cfg *config.City, tp *TemplateParams)
+		wantKept bool
+	}{
+		{name: "a transcript where the pod's agent wrote it is kept", slug: func(string) string { return "-workspace" }, wantKept: true},
+		{name: "a declared config dir on the volume holding no transcript resets", slug: func(string) string { return "" }},
+		{
+			name: "a transcript only under the supervisor-side project name resets",
+			slug: sessionlog.ProjectSlug,
+		},
+		{
+			name:   "a city with no volume mounted is probed as before",
+			slug:   func(string) string { return "-workspace" },
+			mutate: func(cfg *config.City, _ *TemplateParams) { cfg.Session.K8s.VolumeMounts = nil },
+		},
+		{
+			name:     "a pod-local config dir cannot be probed, so the key is kept",
+			slug:     func(string) string { return "" },
+			mutate:   func(_ *config.City, tp *TemplateParams) { tp.OperatorEnv = nil },
+			wantKept: true,
+		},
+		{
+			name: "a session routed to local tmux by the hybrid rule is probed as before",
+			slug: func(string) string { return "-workspace" },
+			mutate: func(cfg *config.City, tp *TemplateParams) {
+				cfg.Session.Provider = "hybrid"
+				cfg.Session.RemoteMatch = "no-such-session"
+				tp.EffectiveSessionProvider = "hybrid"
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, _, _ := podResumeCity(t, "")
+			city, cfg, tp := podResumeCity(t, c.slug(city))
+			if c.mutate != nil {
+				c.mutate(cfg, &tp)
+			}
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			clk := &clock.Fake{Time: now}
+			meta := map[string]string{
+				"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+				"session_key": "k-1", "started_config_hash": "h-1", "work_dir": city, "wake_attempts": "0",
+			}
+			keptOf := func(m map[string]string) bool {
+				return m["session_key"] == "k-1" && m["started_config_hash"] == "h-1"
+			}
+
+			t.Run("rapid crash", func(t *testing.T) {
+				store := beads.NewMemStore()
+				m := maps.Clone(meta)
+				m["last_woke_at"] = now.Add(-10 * time.Second).Format(time.RFC3339)
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: m})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := sessiontest.SeedBead(t, created)
+				if _, stab := checkStabilityAt(info, cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), clk, nil, wakeProbeTargetFor(cfg, city, tp, info), nil); !stab {
+					t.Fatal("rapid exit not recorded")
+				}
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := keptOf(stored.Metadata); got != c.wantKept || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("kept %v, wake_attempts %q (metadata %v); want kept %v and the attempt accrued", got, stored.Metadata["wake_attempts"], stored.Metadata, c.wantKept)
+				}
+			})
+
+			t.Run("legacy failed start", func(t *testing.T) {
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: maps.Clone(meta)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+					city, "ville", cfg, nil, store, clk, io.Discard, nil, dispatchOptionSources{})
+				if err != nil {
+					t.Fatalf("prepareStartCandidateForCity: %v", err)
+				}
+				commitStartFailure(startResult{prepared: *prepared, err: errors.New("boom"), outcome: TraceOutcomeProviderError}, sessionFrontDoor(store), clk, events.Discard, 0, io.Discard, nil)
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := keptOf(stored.Metadata); got != c.wantKept || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("kept %v, wake_attempts %q (metadata %v); want kept %v and the attempt accrued", got, stored.Metadata["wake_attempts"], stored.Metadata, c.wantKept)
+				}
+			})
+
+			t.Run("v2 failure read", func(t *testing.T) {
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: maps.Clone(meta)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := sessiontest.SeedBead(t, created)
+				read := readStartFailure(context.Background(), txCaps{}, startFailure{
+					cause: causeStartError, err: errors.New("boom"), row: row, cfg: cfg, cityPath: city, launch: tp, name: "worker", display: "worker",
+				})
+				if read.keeps != c.wantKept {
+					t.Fatalf("keeps = %v, want %v", read.keeps, c.wantKept)
+				}
+			})
+		})
+	}
+}
+
+// Kills a pod session probed in the supervisor's path space because its agent
+// is pinned to session = "tmux", or because GC_SESSION sends the city to
+// k8s (gascity#28, review R1): both still run in a pod, so the keyed transcript
+// the agent wrote under the pod's /workspace on the volume is found, and the
+// committed key is kept and resumed rather than cleared as stale.
+func TestPodSessionResumeProbeFollowsTheRuntimeRoute(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		env    string
+		mutate func(cfg *config.City, tp *TemplateParams)
+	}{
+		{
+			name: "an agent pinned to tmux under a k8s city",
+			mutate: func(_ *config.City, tp *TemplateParams) {
+				tp.SessionOverride = "tmux"
+				tp.EffectiveSessionProvider = "tmux"
+			},
+		},
+		{
+			name: "GC_SESSION=k8s over a tmux city",
+			env:  "k8s",
+			mutate: func(cfg *config.City, tp *TemplateParams) {
+				cfg.Session.Provider = "tmux"
+				tp.EffectiveSessionProvider = "tmux"
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", c.env)
+			city, cfg, tp := podResumeCity(t, "-workspace")
+			c.mutate(cfg, &tp)
+			if _, dir, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); !probeable || dir != "/workspace" {
+				t.Fatalf("launchTranscriptTarget dir %q, probeable %v; want the pod's /workspace, probeable", dir, probeable)
+			}
+			command, meta := preparePodResume(t, city, cfg, tp)
+			if !strings.Contains(command, "--resume k-1") || meta["session_key"] != "k-1" || meta["continuation_reset_pending"] != "" {
+				t.Fatalf("command %q, metadata %v; want the key k-1 kept and resumed", command, meta)
+			}
+		})
+	}
+}
+
+// Pins the Claude-only scope of the pod's projects root (gascity#28, review
+// R2): the root the operator's CLAUDE_CONFIG_DIR names is where a Claude-family
+// agent writes. Every other keyed provider is probed in the supervisor's own
+// default roots, where a pod's transcript is never found, so the controller
+// cannot tell it present or absent: not probeable, key kept. A provider with no
+// keyed transcript is unchanged, and a city at /workspace on both sides is
+// probed in the supervisor's roots whatever the provider.
+func TestLaunchTranscriptTargetByTranscriptProvider(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	city := "/gc/cities/ville"
+	cfg := &config.City{Session: config.SessionConfig{Provider: "k8s", K8s: config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}}}}
+	for _, c := range []struct {
+		name      string
+		command   string
+		cityPath  string
+		workDir   string
+		wantRoots []string // nil: the roots launchTranscriptRoots gives
+		wantDir   string
+		wantOK    bool
+	}{
+		{name: "claude", command: "claude", cityPath: city, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "copilot", command: "copilot", cityPath: city, workDir: city},
+		{name: "pi", command: "pi", cityPath: city, workDir: city},
+		{name: "kiro", command: "kiro", cityPath: city, workDir: city},
+		{name: "a provider with no keyed transcript", command: "codex", cityPath: city, workDir: city, wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace", wantOK: true},
+		{name: "copilot, city at /workspace on both sides", command: "copilot", cityPath: "/workspace", workDir: "/workspace/pods/role", wantDir: "/workspace/pods/role", wantOK: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tp := TemplateParams{
+				SessionName: "worker", OperatorEnv: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+				EffectiveSessionProvider: "k8s",
+				ResolvedProvider:         &config.ResolvedProvider{Name: c.command, Command: c.command},
+			}
+			roots, dir, ok := launchTranscriptTarget(cfg, c.cityPath, tp, "worker", c.workDir)
+			wantRoots := c.wantRoots
+			if wantRoots == nil && c.wantOK {
+				wantRoots = launchTranscriptRoots(cfg, tp)
+			}
+			if ok != c.wantOK || dir != c.wantDir || !reflect.DeepEqual(roots, wantRoots) {
+				t.Fatalf("launchTranscriptTarget = (%v, %q, %v), want (%v, %q, %v)", roots, dir, ok, wantRoots, c.wantDir, c.wantOK)
+			}
+		})
+	}
+}
+
+// Kills a non-Claude keyed provider of a pod session losing its conversation on
+// every pod replacement (gascity#28, review R2): the operator's declared config
+// dir on the volume makes the controller probe its supervisor-side default
+// roots, find nothing, and clear the key. The probe cannot see the pod, so the
+// key is kept and resumed, at every entrance: the legacy start, and the wake
+// failure of a rapid crash, a failed start and the v2 failure read share the
+// target (wakeProbeTargetFor).
+func TestPodSessionResumeProbeNonClaudeKeyedProvider(t *testing.T) {
+	for _, command := range []string{"copilot", "pi"} {
+		t.Run(command, func(t *testing.T) {
+			city, cfg, tp := podResumeCity(t, "-workspace")
+			tp.ResolvedProvider = &config.ResolvedProvider{Name: command, Command: command, SessionIDFlag: "--session-id", ResumeFlag: "--resume", ResumeStyle: "flag"}
+
+			t.Run("start", func(t *testing.T) {
+				cmd, meta := preparePodResume(t, city, cfg, tp)
+				if !strings.Contains(cmd, "--resume k-1") || meta["session_key"] != "k-1" || meta["continuation_reset_pending"] != "" {
+					t.Fatalf("command %q, metadata %v; want the key k-1 kept and resumed", cmd, meta)
+				}
+			})
+
+			t.Run("rapid crash", func(t *testing.T) {
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: map[string]string{
+					"template": "worker", "session_name": "worker", "state": "asleep", "provider": command,
+					"session_key": "k-1", "started_config_hash": "h-1", "work_dir": city, "wake_attempts": "0",
+					"last_woke_at": now.Add(-10 * time.Second).Format(time.RFC3339),
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := sessiontest.SeedBead(t, created)
+				target := wakeProbeTargetFor(cfg, city, tp, info)
+				if !target.unprobeable || !wakeFailureKeepsConversation(info, target) {
+					t.Fatalf("wake probe target %+v; want not probeable, and the conversation kept", target)
+				}
+				if _, stab := checkStabilityAt(info, cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), &clock.Fake{Time: now}, nil, target, nil); !stab {
+					t.Fatal("rapid exit not recorded")
+				}
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.Metadata["session_key"] != "k-1" || stored.Metadata["started_config_hash"] != "h-1" || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("metadata %v; want the key and hash kept and the attempt accrued", stored.Metadata)
+				}
+			})
+		})
+	}
+}

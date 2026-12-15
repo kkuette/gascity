@@ -67,6 +67,28 @@ these invariants when touching the staging or readiness path:
   not replace the file already on the volume. Documented in
   `contrib/session-scripts/README.md`.
 
+`ControllerConversationLocation` and `ResolveVolumeMounts` are the boundary
+between `cmd/gc` and this package for a pod session's conversation. A pod's agent
+runs in the pod's `/workspace` and writes its transcript under the pod's
+`CLAUDE_CONFIG_DIR`, so the controller, whose own city path may differ, cannot
+derive either from its own paths. `cmd/gc` resolves the mounts once
+(`ResolveVolumeMounts`) and asks `ControllerConversationLocation` for the pod
+work dir (the project name the transcript derives from) and the controller-side
+projects root. Keep these invariants:
+
+- `podClaudeConfigDir` and `projectedPodWorkDirForCity` stay the single source of
+  truth that `buildPod` and the controller share. The controller never
+  recomputes the config dir or the work dir; a change to how the pod picks
+  either changes the controller's answer in the same commit.
+- The projects root is empty when the controller cannot see the config dir: it
+  is pod-local, or held by a volume other than the city volume
+  (`writableMountHolding`, the longest writable mount, so a volume nested below
+  `/workspace` is not the controller's city). The caller then treats the
+  transcript as unknown, never as absent.
+- The root is a Claude-family root: the keyed probe of another family never
+  searches it (`workertranscript.KeyedProbeHonorsRoots`), so the caller applies
+  it to a Claude-family provider only.
+
 ## Session pod owner reference
 
 `GC_K8S_OWNER_REFERENCE` (a JSON object with `apiVersion`, `kind`, `name`,

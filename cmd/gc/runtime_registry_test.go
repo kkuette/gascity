@@ -749,3 +749,86 @@ func TestRuntimeRegistryExecRuntimesCarryTheSetupBudget(t *testing.T) {
 		})
 	}
 }
+
+// Pins the rule the controller reads to know where a session runs to the rule
+// the hybrid provider routes by (gascity#28, WI-3): both come from
+// hybridRemoteMatcher, so the pattern, its GC_HYBRID_REMOTE_MATCH override and
+// the empty pattern give launchRunsInPod and the provider's route the same
+// answer for every name.
+func TestLaunchRunsInPodFollowsTheHybridRoute(t *testing.T) {
+	oldConstructor := newSeamBackedK8sProvider
+	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
+	newSeamBackedK8sProvider = func(sessionk8s.PodSecurityConfig, []runtime.K8sSecretEnv, []runtime.K8sSecretMount, []runtime.K8sVolumeMount, string) (runtime.Provider, error) {
+		return runtime.NewFake(), nil
+	}
+	for _, c := range []struct{ name, pattern, env string }{
+		{"the configured pattern", "remote", ""},
+		{"the environment overrides the pattern", "remote", "worker"},
+		{"no pattern routes everything local", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_HYBRID_REMOTE_MATCH", c.env)
+			sc := config.SessionConfig{Provider: "hybrid", RemoteMatch: c.pattern}
+			provider, err := newHybridProvider(sc, "city", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			router, ok := provider.(runtime.Router)
+			if !ok {
+				t.Fatalf("hybrid provider type %T does not expose routing", provider)
+			}
+			cfg := &config.City{Session: sc}
+			for _, name := range []string{"worker", "worker-remote", "remote-1", "mayor", ""} {
+				want := router.RouteFor(name).Label == "remote"
+				if got := launchRunsInPod(cfg, TemplateParams{EffectiveSessionProvider: "hybrid"}, name); got != want {
+					t.Errorf("session %q: launchRunsInPod = %v, but the hybrid provider routes it remote = %v", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// Pins launchRunsInPod to the rule the runtime routes by (gascity#28, review
+// R1): an agent pinned to session = "tmux" still lands in a pod under a k8s or
+// hybrid city (agentSessionCanLandInPod), GC_SESSION replaces the city's
+// provider, and an explicit non-tmux transport such as acp never does. The
+// hybrid cases ask the same matcher the hybrid provider routes by.
+func TestLaunchRunsInPodFollowsTheRuntimeRoutingRule(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		cityProvider string
+		envProvider  string
+		agentSession string
+		sessionName  string
+		want         bool
+	}{
+		{name: "a k8s city", cityProvider: "k8s", want: true},
+		{name: "an agent pinned to tmux under a k8s city", cityProvider: "k8s", agentSession: "tmux", want: true},
+		{name: "an agent pinned to acp under a k8s city", cityProvider: "k8s", agentSession: "acp"},
+		{name: "a tmux city", cityProvider: "tmux"},
+		{name: "a tmux city, agent pinned to tmux", cityProvider: "tmux", agentSession: "tmux"},
+		{name: "GC_SESSION=k8s over a tmux city", cityProvider: "tmux", envProvider: "k8s", want: true},
+		{name: "GC_SESSION=k8s over a tmux city, agent pinned to tmux", cityProvider: "tmux", envProvider: "k8s", agentSession: "tmux", want: true},
+		{name: "GC_SESSION=k8s, agent pinned to acp", cityProvider: "tmux", envProvider: "k8s", agentSession: "acp"},
+		{name: "GC_SESSION=tmux over a k8s city", cityProvider: "k8s", envProvider: "tmux"},
+		{name: "GC_SESSION=hybrid over a tmux city, name sent to k8s", cityProvider: "tmux", envProvider: "hybrid", sessionName: "worker-remote", want: true},
+		{name: "GC_SESSION=hybrid over a tmux city, name kept local", cityProvider: "tmux", envProvider: "hybrid", sessionName: "worker"},
+		{name: "a hybrid city, agent pinned to tmux, name sent to k8s", cityProvider: "hybrid", agentSession: "tmux", sessionName: "worker-remote", want: true},
+		{name: "a hybrid city, agent pinned to tmux, name kept local", cityProvider: "hybrid", agentSession: "tmux", sessionName: "worker"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+			t.Setenv("GC_SESSION", c.envProvider)
+			cfg := &config.City{Session: config.SessionConfig{Provider: c.cityProvider, RemoteMatch: "remote"}}
+			// EffectiveSessionProvider is what the agent resolves to on its own,
+			// before GC_SESSION: the agent's transport, else the city provider.
+			tp := TemplateParams{
+				SessionOverride:          c.agentSession,
+				EffectiveSessionProvider: effectiveSessionProvider(c.agentSession, c.cityProvider),
+			}
+			if got := launchRunsInPod(cfg, tp, c.sessionName); got != c.want {
+				t.Fatalf("launchRunsInPod = %v, want %v (agentSessionCanLandInPod = %v)", got, c.want, agentSessionCanLandInPod(c.agentSession, c.cityProvider, c.envProvider))
+			}
+		})
+	}
+}

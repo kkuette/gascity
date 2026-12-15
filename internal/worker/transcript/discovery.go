@@ -190,10 +190,19 @@ func HasKeyedTranscript(searchPaths []string, provider, workDir, sessionKey stri
 // its own default roots: configured search paths are Claude roots, and pi
 // walks every root it is given recursively.
 func KeyedProbeRoots(searchPaths []string, provider string) []string {
-	if len(searchPaths) == 0 || !strings.Contains(strings.ToLower(strings.TrimSpace(provider)), "claude") {
+	if len(searchPaths) == 0 || !KeyedProbeHonorsRoots(provider) {
 		return sessionlog.DefaultSearchPaths()
 	}
 	return searchPaths
+}
+
+// KeyedProbeHonorsRoots reports whether a keyed probe of provider searches the
+// roots it is given (a claude-family provider), rather than the defaults alone
+// (KeyedProbeRoots). A caller that derives roots for a probe from where an
+// agent writes, a pod's config dir for one, applies them only to such a
+// provider: for any other family the probe would never search them.
+func KeyedProbeHonorsRoots(provider string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(provider)), "claude")
 }
 
 // ClaudeConfigProjectsRoot returns the transcript root an absolute
@@ -222,7 +231,7 @@ func ProviderHasKeyedTranscript(provider string) bool {
 	}
 	// claude and claude-eco fall through ProviderFamily unchanged; match them
 	// by name since both store keyed JSONL under ~/.claude/projects.
-	return strings.Contains(strings.ToLower(strings.TrimSpace(provider)), "claude")
+	return KeyedProbeHonorsRoots(provider)
 }
 
 // DiscoverScopedPath resolves a transcript for families whose on-disk layout is

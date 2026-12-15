@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -26,6 +27,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionk8s "github.com/gastownhall/gascity/internal/runtime/k8s"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
@@ -320,6 +322,10 @@ type preparedStart struct {
 	// transcriptRoots is launchTranscriptRoots of the launch the start was
 	// prepared for, for commitStartFailure's conversation probe.
 	transcriptRoots []string
+	// wakeProbe is where a failed start's conversation probe looks
+	// (wakeProbeTargetFor); nil reads transcriptRoots in the supervisor's own
+	// path space.
+	wakeProbe *wakeProbeTarget
 	// resumed reports that the launch resumes the session's own conversation
 	// (sessionCommandResumes), for the resume backstop: its commit records it
 	// (resume_launch) and a failed start reads it.
@@ -1495,12 +1501,19 @@ func buildPreparedStartWithTranscript(
 	// classification below, so the disk is read once per launch.
 	transcriptState := sessTranscriptUnknown
 	transcriptRoots := launchTranscriptRoots(cfg, tp)
+	// The roots and dir the probes below search, in the path space the agent
+	// writes in (a pod session's differs from the controller's).
+	probeRoots, probeDir, probeReadable := transcriptRoots, agentCfg.WorkDir, true
+	if agentCfg.WorkDir != "" {
+		probeRoots, probeDir, probeReadable = launchTranscriptTarget(cfg, cityPath, tp, candidate.info.SessionName, agentCfg.WorkDir)
+	}
+	wakeProbe := wakeProbeTargetFor(cfg, cityPath, tp, candidate.info)
 	conversationReset, resumed := false, false
 	if transcript != nil {
 		transcriptState = *transcript
-	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" {
+	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" && probeReadable {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
-		present, probeable := staleResumeKeyProbe(transcriptRoots, provider, agentCfg.WorkDir, sk)
+		present, probeable := staleResumeKeyProbe(probeRoots, provider, probeDir, sk)
 		if probeable {
 			if present {
 				transcriptState = sessTranscriptPresent
@@ -1574,9 +1587,9 @@ func buildPreparedStartWithTranscript(
 	parentSID := strings.TrimSpace(candidate.info.BrainParentSID)
 	if parentSID != "" {
 		parentStale := false
-		if firstStart && !forceFresh && tp.ResolvedProvider != nil && agentCfg.WorkDir != "" {
+		if firstStart && !forceFresh && tp.ResolvedProvider != nil && agentCfg.WorkDir != "" && probeReadable {
 			provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
-			if present, probeable := staleResumeKeyProbe(transcriptRoots, provider, agentCfg.WorkDir, parentSID); probeable && !present {
+			if present, probeable := staleResumeKeyProbe(probeRoots, provider, probeDir, parentSID); probeable && !present {
 				parentStale = true
 			}
 		}
@@ -1678,6 +1691,7 @@ func buildPreparedStartWithTranscript(
 		promptDelivered:        promptDelivered,
 		promptHash:             promptHash,
 		transcriptRoots:        transcriptRoots,
+		wakeProbe:              &wakeProbe,
 		conversationReset:      conversationReset,
 		resumed:                resumed,
 	}, candidate.info, nil
@@ -3542,6 +3556,90 @@ func launchTranscriptRoots(cfg *config.City, tp TemplateParams) []string {
 	return roots
 }
 
+// launchTranscriptTarget is the roots and the work dir a keyed probe of a
+// launch of tp in workDir searches, in the path space the agent writes in.
+// probeable false means the keyed transcript cannot be located from the
+// controller: callers treat it as unknown, never as absent, so the key is kept.
+//
+// A session that does not run in a pod is probed as it always was: the roots of
+// launchTranscriptRoots and workDir as given. A pod session whose pod holds the
+// city volume runs in the pod's /workspace, not in the controller's city path,
+// and writes under the pod's CLAUDE_CONFIG_DIR, so the project name derives from
+// the pod's dir and the roots are the controller's view of that config dir
+// (sessionk8s.ControllerConversationLocation, the one owner of that mapping).
+// When the pod's config dir is not one the controller can see, and the city is
+// not at /workspace on both sides, there is nothing to search.
+//
+// The pod's config dir names where a Claude-family agent writes, so it gives
+// roots only to such a provider (workertranscript.KeyedProbeHonorsRoots): the
+// keyed probe of any other family searches the supervisor's default roots,
+// where a pod's transcript is never found. A pod session of such a provider
+// with a keyed transcript is not probeable, never absent, so its key is kept
+// and the resume backstop resets a conversation that is really lost. The
+// provider is the one tp resolves to (sessionTranscriptProvider); a city at
+// /workspace on both sides is probed in the supervisor's roots, whatever it is.
+func launchTranscriptTarget(cfg *config.City, cityPath string, tp TemplateParams, sessionName, workDir string) (roots []string, dir string, probeable bool) {
+	roots, dir, probeable = launchTranscriptRoots(cfg, tp), workDir, true
+	if !launchRunsInPod(cfg, tp, sessionName) {
+		return roots, dir, probeable
+	}
+	_, secretMounts := k8sSecretProjectionFromConfig(cfg.Session.K8s)
+	mounts, err := sessionk8s.ResolveVolumeMounts(k8sVolumeMountsFromConfig(cfg.Session.K8s), secretMounts)
+	if err != nil {
+		return roots, dir, false
+	}
+	loc, ok := sessionk8s.ControllerConversationLocation(cityPath, workDir, tp.Env, tp.OperatorEnv, mounts)
+	provider := sessionTranscriptProvider(tp.ResolvedProvider, sessionpkg.Info{})
+	switch {
+	case !ok:
+		return roots, dir, probeable
+	case loc.ProjectsRoot != "" && workertranscript.KeyedProbeHonorsRoots(provider):
+		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
+	case samePath(cityPath, "/workspace"):
+		return roots, loc.AgentWorkDir, true
+	case loc.ProjectsRoot != "" && !workertranscript.ProviderHasKeyedTranscript(provider):
+		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
+	}
+	return nil, "", false
+}
+
+// launchRunsInPod reports whether the launch of tp as sessionName runs in a
+// Kubernetes pod, by the rule the runtime routes by. The agent's transport must
+// be one that can land in a pod (agentSessionCanLandInPod: a tmux agent is still
+// routed by the city's provider, an explicit acp agent is not). The city's
+// provider is then GC_SESSION when it is set, else [session] provider
+// (sessionProviderContextForCity): k8s runs in a pod, and hybrid runs in one
+// when the hybrid rule sends the session name to k8s (hybridRemoteMatcher).
+//
+// tp.EffectiveSessionProvider, the provider the agent resolved on its own,
+// decides only for a caller whose city names no provider and whose agent pins
+// no transport.
+func launchRunsInPod(cfg *config.City, tp TemplateParams, sessionName string) bool {
+	if cfg == nil {
+		return false
+	}
+	envProvider := strings.TrimSpace(os.Getenv("GC_SESSION"))
+	provider := envProvider
+	if provider == "" {
+		provider = strings.TrimSpace(cfg.Session.Provider)
+	}
+	if provider == "" && strings.TrimSpace(tp.SessionOverride) == "" {
+		provider = strings.TrimSpace(tp.EffectiveSessionProvider)
+	} else if !agentSessionCanLandInPod(tp.SessionOverride, cfg.Session.Provider, envProvider) {
+		return false
+	}
+	switch provider {
+	case "k8s":
+		return true
+	case "hybrid":
+		if strings.TrimSpace(sessionName) == "" {
+			sessionName = tp.SessionName
+		}
+		return hybridRemoteMatcher(cfg.Session)(sessionName)
+	}
+	return false
+}
+
 // staleKeyConversationResetEvent is session.conversation_reset for info, a
 // committed manual conversation (session.HasStartedManualConversation, the
 // rule that keeps it across runtime loss) whose session key the stale-resume
@@ -4377,7 +4475,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
-	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
+	_ = recordWakeFailureAt(result.prepared.candidate.info, result.prepared.wakeTarget(), sessFront, clk, tp.DisplayName(), rf, rec)
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
@@ -6704,4 +6802,14 @@ func stopSessionsBounded(
 	stdout, stderr io.Writer,
 ) int {
 	return stopTargetsBounded(stopTargetsForNames(names, cfg, store, stderr), cfg, store, sp, rec, actor, stdout, stderr)
+}
+
+// wakeTarget is where a failed start of p probes its conversation: the target
+// the start was prepared with, or p's transcript roots in the supervisor's own
+// path space when it carries none.
+func (p *preparedStart) wakeTarget() wakeProbeTarget {
+	if p.wakeProbe != nil {
+		return *p.wakeProbe
+	}
+	return wakeProbeTarget{roots: p.transcriptRoots}
 }

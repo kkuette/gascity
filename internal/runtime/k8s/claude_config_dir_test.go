@@ -55,6 +55,122 @@ func TestPodClaudeConfigDir(t *testing.T) {
 	}
 }
 
+func TestControllerConversationLocation(t *testing.T) {
+	const city = "/gc/cities/example-city"
+	mounts := claudeConfigDirMounts()
+	onVolume := map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"}
+	cases := []struct {
+		name     string
+		city     string
+		workDir  string
+		env      map[string]string
+		operator map[string]string
+		mounts   []runtime.K8sVolumeMount
+		want     ConversationLocation
+		wantOK   bool
+	}{
+		{
+			name: "default-path layout, pod-local config dir",
+			city: city, workDir: city, mounts: mounts,
+			want: ConversationLocation{AgentWorkDir: "/workspace"}, wantOK: true,
+		},
+		{
+			name: "operator-declared config dir on the city volume",
+			city: city, workDir: city, operator: onVolume, mounts: mounts,
+			want:   ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: city + "/.claude/projects"},
+			wantOK: true,
+		},
+		{
+			name: "same-path city is the identity",
+			city: "/workspace", workDir: "/workspace", operator: onVolume, mounts: mounts,
+			want:   ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: "/workspace/.claude/projects"},
+			wantOK: true,
+		},
+		{
+			name: "rig-patched work dir below the city",
+			city: city, workDir: city + "/pods/example-role", operator: onVolume, mounts: mounts,
+			want:   ConversationLocation{AgentWorkDir: "/workspace/pods/example-role", ProjectsRoot: city + "/.claude/projects"},
+			wantOK: true,
+		},
+		{
+			name: "work dir outside the city",
+			city: city, workDir: "/elsewhere/example-role", mounts: mounts,
+			want: ConversationLocation{AgentWorkDir: "/workspace"}, wantOK: true,
+		},
+		{
+			name: "no city volume",
+			city: city, workDir: city, operator: onVolume,
+			mounts: []runtime.K8sVolumeMount{{Claim: "state-data", MountPath: "/state"}},
+			wantOK: false,
+		},
+		{
+			name: "no mounts at all",
+			city: city, workDir: city, operator: onVolume,
+			wantOK: false,
+		},
+		{
+			name: "empty controller city",
+			city: "", workDir: city, operator: onVolume, mounts: mounts,
+			wantOK: false,
+		},
+		{
+			name: "config dir on a read-only volume stays pod-local",
+			city: city, workDir: city, operator: map[string]string{"CLAUDE_CONFIG_DIR": "/cache/worker"}, mounts: mounts,
+			want: ConversationLocation{AgentWorkDir: "/workspace"}, wantOK: true,
+		},
+		{
+			name: "config dir on a volume the controller does not mount",
+			city: city, workDir: city, operator: map[string]string{"CLAUDE_CONFIG_DIR": "/state/worker/.claude"}, mounts: mounts,
+			want: ConversationLocation{AgentWorkDir: "/workspace"}, wantOK: true,
+		},
+		{
+			name: "dynamic user keeps the pod-local config dir",
+			city: city, workDir: city, env: map[string]string{"LINUX_USERNAME": "dev"}, operator: onVolume, mounts: mounts,
+			want: ConversationLocation{AgentWorkDir: "/workspace"}, wantOK: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ControllerConversationLocation(tc.city, tc.workDir, tc.env, tc.operator, tc.mounts)
+			if ok != tc.wantOK || got != tc.want {
+				t.Errorf("ControllerConversationLocation = %+v, %v; want %+v, %v", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+// The controller's view must be the pod's own: the agent work dir is what
+// buildPod pins in GC_DIR, and the projects root is the directory under the
+// config dir the pod pins as CLAUDE_CONFIG_DIR.
+func TestControllerConversationLocationMatchesTheBuiltPod(t *testing.T) {
+	const city = "/gc/cities/example-city"
+	const dir = "/workspace/.claude"
+	p := newProviderWithOps(newFakeK8sOps())
+	p.volumeMounts = claudeConfigDirMounts()
+	operator := map[string]string{"CLAUDE_CONFIG_DIR": dir}
+	cfg := runtime.Config{
+		Command:     "/bin/bash",
+		WorkDir:     city + "/pods/example-role",
+		Env:         map[string]string{"GC_AGENT": "worker", "GC_CITY": city, "GC_DIR": city + "/pods/example-role", "CLAUDE_CONFIG_DIR": dir},
+		OperatorEnv: operator,
+	}
+	pod, err := buildPod("test-session", cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := effectivePodEnv4a(pod.Spec.Containers[0].Env)
+	loc, ok := ControllerConversationLocation(city, cfg.WorkDir, cfg.Env, operator, p.volumeMounts)
+	if !ok {
+		t.Fatal("no location for a pod with a city volume")
+	}
+	if loc.AgentWorkDir != env["GC_DIR"] {
+		t.Errorf("AgentWorkDir = %q, the pod pins GC_DIR=%q", loc.AgentWorkDir, env["GC_DIR"])
+	}
+	if want := city + strings.TrimPrefix(env["CLAUDE_CONFIG_DIR"], "/workspace") + "/projects"; loc.ProjectsRoot != want {
+		t.Errorf("ProjectsRoot = %q, want %q", loc.ProjectsRoot, want)
+	}
+}
+
 // claudeConfigDirPod builds the pod of a session whose controller environment
 // is inherited and whose operator-declared environment is operator.
 func claudeConfigDirPod(t *testing.T, inherited string, operator map[string]string) *corev1.Pod {
@@ -265,5 +381,46 @@ func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
 	if got := podCredCopy(cfg, claudeConfigDir("dev")); !strings.Contains(got, "cp -rL /tmp/claude-secret/.") {
 		t.Errorf("dynamic user's default directory is not rewritten: %s", got)
+	}
+}
+
+// Pins the controller's mapping of the config dir to the volumes that nest under
+// the city (gascity#28, review R3): only a config dir the city volume holds is
+// the controller's own city, so a writable operator mount inside /workspace
+// holding the config dir is a different volume the controller does not see.
+func TestControllerConversationLocationNestedVolume(t *testing.T) {
+	const city = "/gc/cities/example-city"
+	nested := append(claudeConfigDirMounts(), runtime.K8sVolumeMount{Claim: "shared-data", MountPath: "/workspace/shared"})
+	for _, tc := range []struct {
+		name     string
+		operator map[string]string
+		mounts   []runtime.K8sVolumeMount
+		want     ConversationLocation
+	}{
+		{
+			name:     "config dir on a writable volume nested in the city volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/shared/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace"},
+		},
+		{
+			name:     "config dir on the city volume beside a nested volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: city + "/.claude/projects"},
+		},
+		{
+			name:     "config dir on a sibling directory of a nested volume",
+			operator: map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/shared-other/.claude"},
+			mounts:   nested,
+			want:     ConversationLocation{AgentWorkDir: "/workspace", ProjectsRoot: city + "/shared-other/.claude/projects"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ControllerConversationLocation(city, city, nil, tc.operator, tc.mounts)
+			if !ok || got != tc.want {
+				t.Errorf("ControllerConversationLocation = %+v, %v; want %+v, true", got, ok, tc.want)
+			}
+		})
 	}
 }

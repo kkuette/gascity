@@ -93,7 +93,11 @@ func transcriptOf(r effectReads, w *World, row session.Info, tp TemplateParams) 
 	if dir == "" {
 		return sessTranscriptUnknown
 	}
-	switch present, probeable := staleResumeKeyProbe(launchTranscriptRoots(w.Env.Cfg, tp), sessionTranscriptProvider(tp.ResolvedProvider, row), dir, sk); {
+	roots, dir, readable := launchTranscriptTarget(w.Env.Cfg, w.CityPath, tp, row.SessionName, dir)
+	if !readable {
+		return sessTranscriptUnknown
+	}
+	switch present, probeable := staleResumeKeyProbe(roots, sessionTranscriptProvider(tp.ResolvedProvider, row), dir, sk); {
 	case !probeable:
 		return sessTranscriptUnknown
 	case present:

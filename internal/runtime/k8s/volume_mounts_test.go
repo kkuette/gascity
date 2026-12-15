@@ -300,6 +300,19 @@ func TestBuildPodRejectsMalformedVolumeMounts(t *testing.T) {
 	}
 }
 
+func TestResolveVolumeMountsExportedWrapper(t *testing.T) {
+	configured := []runtime.K8sVolumeMount{{Claim: "from-config", MountPath: "/workspace"}}
+	t.Setenv(volumeMountsEnv, "")
+	got, err := ResolveVolumeMounts(configured, nil)
+	if err != nil || !reflect.DeepEqual(got, configured) {
+		t.Fatalf("ResolveVolumeMounts = %#v, %v; want the configured list", got, err)
+	}
+	t.Setenv(volumeMountsEnv, "not json")
+	if _, err := ResolveVolumeMounts(configured, nil); err == nil {
+		t.Fatal("ResolveVolumeMounts accepted an unparsable GC_K8S_VOLUME_MOUNTS")
+	}
+}
+
 func TestResolveVolumeMountsEnvironment(t *testing.T) {
 	configured := []runtime.K8sVolumeMount{{Claim: "from-config", MountPath: "/workspace"}}
 	fromEnv := []runtime.K8sVolumeMount{

@@ -1723,3 +1723,133 @@ func TestLostCommitUnconfirmedStop(t *testing.T) {
 		t.Fatalf("settlement %+v, want commit-lost with the unconfirmed stop's error", s)
 	}
 }
+
+// podPathSpaces returns the two directories of a pod session's layout: the
+// supervisor's city (a /gc/cities/<ville>-shaped path) and the directory the
+// agent runs in (the pod's /workspace-shaped path). With samePath the pod runs
+// in the city itself, the layout the default path of a bare-metal city has.
+func podPathSpaces(t *testing.T, samePath bool) (city, podDir string) {
+	t.Helper()
+	root := t.TempDir()
+	city = filepath.Join(root, "gc", "cities", "ville")
+	podDir = filepath.Join(root, "workspace")
+	if samePath {
+		podDir = city
+	}
+	for _, dir := range []string{city, podDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return city, podDir
+}
+
+// Characterizes the v2 PreWake on a pod layout (gascity#28, WI-1): a session
+// of a k8s city whose supervisor dir differs from the pod dir mints its
+// session_key, records it on the row and launches with --session-id <key>,
+// exactly as a session whose two dirs are the same path. Green on the base:
+// nothing on the mint-and-record path reads a directory, so the key is
+// recorded whichever path space the agent will run in.
+func TestPodSessionRecordsSessionKeyAcrossPathSpacesV2PreWake(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		samePath bool
+	}{
+		{"supervisor dir differs from the pod dir", false},
+		{"same path on both sides", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, podDir := podPathSpaces(t, c.samePath)
+			k, leaf := launchKit(t, "asleep")
+			k.p.Clock.(*fakePlannerClock).auto = true // the stale-key wait
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg.Session.Provider = "k8s"
+			row := k.p.World.Census.Rows[k.it.Key]
+			tp := TemplateParams{
+				TemplateName: "worker", Command: "agent", WorkDir: podDir,
+				ResolvedProvider: &config.ResolvedProvider{Name: "claude", SessionIDFlag: "--session-id"},
+			}
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			if s := k.runKind(); s.Outcome != settledLanded {
+				t.Fatalf("settlement %+v, want landed", s)
+			}
+			key := k.meta("session_key")
+			if key == "" {
+				t.Fatal("session_key is empty after the first start, want a minted key")
+			}
+			if len(leaf.cfgs) != 1 || !strings.HasSuffix(leaf.cfgs[0].Command, "--session-id "+key) {
+				t.Fatalf("launch configs %+v, want one command ending in --session-id %s", leaf.cfgs, key)
+			}
+			if k.meta("continuation_reset_pending") != "" {
+				t.Fatalf("continuation_reset_pending = %q, want none on a first start", k.meta("continuation_reset_pending"))
+			}
+		})
+	}
+}
+
+// podResumeCity builds the layout of a named pod session whose conversation
+// survives the pod (gascity#28, WI-3): a /gc/cities/<ville>-shaped controller
+// city, the city volume mounted at /workspace, an operator-declared
+// CLAUDE_CONFIG_DIR on that volume, and the transcript of key k-1 the agent wrote
+// there under the project name its pod working dir (/workspace) gives, or
+// under slug when it is not "-workspace" (a name derived elsewhere), or nowhere
+// when slug is empty. It returns the city and the config whose [session.k8s]
+// mounts the volume, and the template params of the session.
+func podResumeCity(t *testing.T, slug string) (string, *config.City, TemplateParams) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	city := filepath.Join(t.TempDir(), "gc", "cities", "ville")
+	projects := filepath.Join(city, ".claude", "projects")
+	if slug != "" {
+		projects = filepath.Join(projects, slug)
+	}
+	if err := os.MkdirAll(projects, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if slug != "" {
+		if err := os.WriteFile(filepath.Join(projects, "k-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.City{Session: config.SessionConfig{
+		Provider: "k8s",
+		K8s:      config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}},
+	}}
+	tp := TemplateParams{
+		TemplateName: "worker", SessionName: "worker", Command: "agent", WorkDir: city,
+		OperatorEnv:              map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+		EffectiveSessionProvider: "k8s",
+		ResolvedProvider:         claudeResumeProvider(),
+	}
+	return city, cfg, tp
+}
+
+// Kills a v2 resume probe that looks for a pod session's transcript in the
+// supervisor's path space (gascity#28, WI-3, AC-003): a committed key whose
+// transcript sits where the pod's agent wrote it (the operator's config dir on
+// the city volume, under the project of the pod's /workspace) is kept and
+// resumed, not cleared as stale for a project name derived from the
+// supervisor's /gc/cities/<ville>.
+func TestPodSessionResumeProbeV2PreWake(t *testing.T) {
+	city, cfg, tp := podResumeCity(t, "-workspace")
+	k, leaf := launchKit(t, "asleep", "session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5")
+	k.p.Clock.(*fakePlannerClock).auto = true
+	k.p.World.CityPath = city
+	k.p.World.Env.Cfg = cfg
+	row := k.p.World.Census.Rows[k.it.Key]
+	k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+	if s := k.runKind(); s.Outcome != settledLanded || len(leaf.cfgs) != 1 {
+		t.Fatalf("settlement %+v, want one landed launch", s)
+	}
+	if got := k.meta("session_key"); got != "k-1" {
+		t.Errorf("session_key = %q, want the committed key k-1 kept", got)
+	}
+	if !strings.Contains(leaf.cfgs[0].Command, "--resume k-1") {
+		t.Errorf("launch command %q, want it to resume k-1", leaf.cfgs[0].Command)
+	}
+	if k.meta("continuation_reset_pending") != "" || k.meta("continuation_epoch") != "5" {
+		t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
+	}
+}
