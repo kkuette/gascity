@@ -848,6 +848,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := validateOpsModes(root.Ops); err != nil {
 		return nil, nil, err
 	}
+	if err := validateDoltBackup(root.Dolt); err != nil {
+		return nil, nil, err
+	}
 	if err := validateProgramStatus(root); err != nil {
 		return nil, nil, err
 	}
