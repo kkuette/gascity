@@ -326,6 +326,14 @@ func cmdHandoffRemoteWithForce(args []string, target string, force bool, stdout,
 		fmt.Fprintf(stderr, "gc handoff: %v\n", errWorkerSiteHandoffTargetNeedsController) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	sup, viaSupervisor, err := podSupervisorTarget()
+	if err != nil {
+		fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if note := podSupervisorNoAPINote("handoff", sup); note != "" {
+		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+	}
 	targetInfo, err := resolveSessionRuntimeTarget(target, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -348,12 +356,24 @@ func cmdHandoffRemoteWithForce(args []string, target string, force bool, stdout,
 		return 1
 	}
 
+	rec := openCityRecorder(stderr)
+	if viaSupervisor {
+		client, err := sup.client()
+		if err != nil {
+			fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		sessionID := targetInfo.sessionID
+		if sessionID == "" {
+			sessionID = targetInfo.sessionName
+		}
+		return doHandoffRemoteViaSupervisor(sup, client, msgStore, sessStore, rec, targetInfo.sessionName, sessionID, targetInfo.display, sender, args, force, stdout, stderr)
+	}
 	sp, err := newSessionProvider()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	rec := openCityRecorder(stderr)
 	return doHandoffRemoteWithForce(cityPath, msgStore, sessStore, rec, sp, targetInfo.sessionName, targetInfo.display, sender, args, force, stdout, stderr)
 }
 
@@ -659,6 +679,57 @@ func doHandoffRemoteWithForce(cityPath string, msgStore, sessStore beads.Store, 
 	})
 	telemetry.RecordAgentStop(context.Background(), sessionName, agentIdentity, "handoff", nil)
 
+	fmt.Fprintf(stdout, "Handoff: sent mail %s to %s, killed session (reconciler will restart)\n", b.ID, targetAddress) //nolint:errcheck // best-effort stdout
+	return 0
+}
+
+// doHandoffRemoteViaSupervisor is doHandoffRemoteWithForce for a session pod:
+// the pod has no runtime for the target, so whether it runs and the stop of it
+// are the supervisor's. The supervisor is asked first (GET /session/{id}): it
+// gives the real state of the target and proves it answers, and a pod that
+// cannot reach it sends no mail, as a worker site refuses before any write.
+// Restartability is the shared registry's, unchanged; the mail is the base's.
+// The stop is POST /session/{id}/kill, with force when the operator gave
+// --force: the server applies the refusal for live background subagents of
+// gc session kill and its 409 is returned as it is, so the pod does not guess
+// it. That refusal comes after the mail, which the message says: a retry
+// with --force sends the mail again. The supervisor writes the session.stopped
+// event of the kill itself, so the pod does not write one.
+func doHandoffRemoteViaSupervisor(sup podSupervisor, client *api.Client, msgStore, sessStore beads.Store, rec events.Recorder,
+	sessionName, sessionID, targetAddress, sender string, args []string, force bool, stdout, stderr io.Writer,
+) int {
+	view, err := client.GetSession(sessionID, false, 0)
+	if err != nil {
+		fmt.Fprintln(stderr, podSupervisorError("handoff", "GET /session/{id}", sup, err)) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	restartable, err := sessionRestartableByController(sessStore, sessionName)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc handoff: checking session type: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	running := restartable && view.Body.Running
+
+	b, ok := createHandoffMail(msgStore, sessStore, rec, sender, targetAddress, args, "HANDOFF: context cycle", []string{"priority:1"}, stderr)
+	if !ok {
+		return 1
+	}
+	if !restartable {
+		if err := clearRestartRequest(sessStore, nil, sessionName, sessionName); err != nil {
+			fmt.Fprintf(stderr, "gc handoff: clearing stale restart request: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		fmt.Fprintf(stdout, "Handoff: sent mail %s to %s (named session; kill skipped because the controller cannot restart it)\n", b.ID, targetAddress) //nolint:errcheck // best-effort stdout
+		return 0
+	}
+	if !running {
+		fmt.Fprintf(stdout, "Handoff: sent mail %s to %s (session not running; will be delivered on next start)\n", b.ID, targetAddress) //nolint:errcheck // best-effort stdout
+		return 0
+	}
+	if err := client.KillSessionWithOptions(sessionID, force, ""); err != nil {
+		fmt.Fprintf(stderr, "%s; handoff mail %s was already sent\n", podSupervisorError("handoff", "POST /session/{id}/kill", sup, err), b.ID) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	fmt.Fprintf(stdout, "Handoff: sent mail %s to %s, killed session (reconciler will restart)\n", b.ID, targetAddress) //nolint:errcheck // best-effort stdout
 	return 0
 }

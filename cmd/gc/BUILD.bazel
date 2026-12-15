@@ -2110,6 +2110,7 @@ go_test(
         "phase2_real_transport_test.go",
         "phase2_reporting_test.go",
         "planner_notice_test.go",
+        "pod_session_l7_test.go",
         "pod_supervisor_test.go",
         "pod_supervisor_wake_test.go",
         "polecat_report_formula_test.go",

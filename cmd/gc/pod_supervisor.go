@@ -92,10 +92,31 @@ func (s podSupervisor) eventsClient() (*genclient.ClientWithResponses, error) {
 // returned. The message says what happened and what to do about it. It never
 // repeats a header, a token or the server's text for an authorization refusal.
 func podSupervisorError(cmd, route string, sup podSupervisor, err error) string {
-	prefix := "gc " + cmd + ": "
 	status, detail, answered := api.ErrorStatus(err)
-	if !answered {
-		if api.IsConnError(err) {
+	return podSupervisorMessage(cmd, route, sup, podSupervisorFailure{
+		status: status, detail: detail, answered: answered, transport: api.IsConnError(err), err: err,
+	})
+}
+
+// podSupervisorFailure is what a command learned of a request that did not
+// succeed, whichever client carried it: the status and Problem Details detail
+// of an answer, or a transport failure, and the error as the client gave it.
+type podSupervisorFailure struct {
+	status    int
+	detail    string
+	answered  bool
+	transport bool
+	err       error
+}
+
+// podSupervisorMessage is podSupervisorError for a failure already read into
+// its parts, so the events client, whose errors are its own types, speaks with
+// the same words as the REST client.
+func podSupervisorMessage(cmd, route string, sup podSupervisor, f podSupervisorFailure) string {
+	prefix := "gc " + cmd + ": "
+	status, detail, err := f.status, f.detail, f.err
+	if !f.answered {
+		if f.transport {
 			return prefix + transportMessage(sup, err)
 		}
 		return prefix + route + ": " + err.Error()
