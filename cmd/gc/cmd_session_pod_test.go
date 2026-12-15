@@ -395,6 +395,122 @@ func TestPodSessionNudgeQueueModeNeverCallsTheSupervisor(t *testing.T) {
 	}
 }
 
+// setPodWithoutSupervisorAddress puts the process in the state of a session pod
+// whose city never published the supervisor's address (no [session.k8s]
+// api_url, or a pod created before the key): the pod's controller and city
+// variables are set, GC_REMOTE_STAGE_API_URL is not, and GC_SESSION_ID names
+// callerID, the session the pod belongs to.
+func setPodWithoutSupervisorAddress(t *testing.T, callerID string) {
+	t.Helper()
+	setPodSupervisorEnv(t, "")
+	t.Setenv("GC_SESSION_ID", callerID)
+}
+
+func TestPodSessionNudgeWithoutTheAddressRefusesALiveNudgeToAnotherSession(t *testing.T) {
+	for _, mode := range []nudgeDeliveryMode{nudgeDeliveryImmediate, nudgeDeliveryWaitIdle} {
+		t.Run(string(mode), func(t *testing.T) {
+			cityDir, id := newPodSessionCity(t)
+			setPodWithoutSupervisorAddress(t, "sess-b")
+
+			var stdout, stderr bytes.Buffer
+			if code := cmdSessionNudge([]string{"sess-a", "hello"}, mode, "", false, &stdout, &stderr); code != 1 {
+				t.Fatalf("cmdSessionNudge --delivery %s = %d, want 1; stdout=%s stderr=%s", mode, code, stdout.String(), stderr.String())
+			}
+			for _, want := range []string{
+				"gc session nudge: a session pod cannot reach another session's runtime",
+				"nothing was sent",
+				"--delivery queue",
+				"gc mail send --notify",
+			} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+				}
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing: no nudge happened", stdout.String())
+			}
+			assertPodVolumeQueueEmpty(t, cityDir, id)
+		})
+	}
+}
+
+func TestPodSessionNudgeWithoutTheAddressRefusesWhenGCNoAPIKeepsTheSupervisorOut(t *testing.T) {
+	cityDir, id := newPodSessionCity(t)
+	fake := newFakeSupervisor(t, podSessionsAnswer{id: id, state: "active", followUp: new(true)}.serve(t))
+	setPodSupervisorEnv(t, fake.server.URL)
+	t.Setenv("GC_SESSION_ID", "sess-b")
+	t.Setenv("GC_NO_API", "1")
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionNudge([]string{"sess-a", "hello"}, nudgeDeliveryWaitIdle, "", false, &stdout, &stderr); code != 1 {
+		t.Fatalf("cmdSessionNudge = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if want := "a session pod cannot reach another session's runtime"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+	if n := len(fake.requests()); n != 0 {
+		t.Fatalf("the supervisor saw %d requests, want none under GC_NO_API", n)
+	}
+	assertPodVolumeQueueEmpty(t, cityDir, id)
+}
+
+func TestPodSessionNudgeWithoutTheAddressStillReachesTheCallersOwnSession(t *testing.T) {
+	cityDir, id := newPodSessionCity(t)
+	setPodWithoutSupervisorAddress(t, id)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionNudge([]string{"sess-a", "note to self"}, nudgeDeliveryWaitIdle, "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdSessionNudge to the caller's own session = %d, want 0 (the base's path); stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), "cannot reach another session's runtime") {
+		t.Fatalf("stderr = %q: a pod nudging its own session is not refused", stderr.String())
+	}
+	pending, _, _, err := listQueuedNudges(cityDir, id, time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending nudges = %d, want 1: the base queued it for the asleep session", len(pending))
+	}
+}
+
+func TestPodSessionNudgeWithoutTheAddressQueueModeIsDeliveredByTheQueue(t *testing.T) {
+	cityDir, id := newPodSessionCity(t)
+	setPodWithoutSupervisorAddress(t, "sess-b")
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionNudge([]string{"sess-a", "later"}, nudgeDeliveryQueue, "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdSessionNudge --delivery queue = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	pending, _, _, err := listQueuedNudges(cityDir, id, time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending nudges = %d, want 1 on the volume's queue", len(pending))
+	}
+}
+
+func TestSessionNudgeOutsideAPodIsNotRefusedForWantingTheSupervisor(t *testing.T) {
+	cityDir, id := newPodSessionCity(t)
+	t.Setenv("GC_SESSION_ID", "sess-b")
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionNudge([]string{"sess-a", "hello"}, nudgeDeliveryWaitIdle, "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdSessionNudge on a host with no pod variables = %d, want 0 (unchanged); stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), "cannot reach another session's runtime") {
+		t.Fatalf("stderr = %q: a host that is not a pod is never refused", stderr.String())
+	}
+	pending, _, _, err := listQueuedNudges(cityDir, id, time.Now())
+	if err != nil {
+		t.Fatalf("listQueuedNudges: %v", err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending nudges = %d, want 1: the base queued it for the asleep session", len(pending))
+	}
+}
+
 // assertPodVolumeQueueEmpty fails when a nudge reached the volume's queue: a
 // nudge through the supervisor leaves nothing there for a dispatcher to
 // deliver a second time.

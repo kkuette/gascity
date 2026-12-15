@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"sort"
@@ -3677,7 +3678,29 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, json
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if podLiveNudgeToAnotherSession(delivery, targetInfo) {
+		fmt.Fprintf(stderr, "gc session nudge: %v\n", errSessionPodLiveNudgeNeedsSupervisor) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	return deliverSessionNudge(targetInfo, message, delivery, key, jsonOutput, stdout, stderr)
+}
+
+// podLiveNudgeToAnotherSession reports whether a nudge asks a session pod to
+// type into another session's runtime, which the pod does not hold. It is
+// reached only after the supervisor path was passed over (podSupervisorTarget
+// said false: no address, or GC_NO_API), so it relies on that result and on
+// remoteStageFromEnv rather than recomputing the detection. The queue mode is
+// the volume's file queue and is always deliverable; a pod nudging its own
+// session types into its own tmux, which works.
+func podLiveNudgeToAnotherSession(delivery nudgeDeliveryMode, target nudgeTarget) bool {
+	if delivery == nudgeDeliveryQueue {
+		return false
+	}
+	if _, inPod := remoteStageFromEnv(); !inPod {
+		return false
+	}
+	caller := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	return caller == "" || caller != target.sessionID
 }
 
 // resolveWorkDir determines the working directory for a session based on the
