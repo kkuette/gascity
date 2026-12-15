@@ -209,6 +209,20 @@ func TestControllerShutdown(t *testing.T) {
 	}
 }
 
+func TestControllerSocketPathHonorsLocalSocketDir(t *testing.T) {
+	cityPath := shortSocketTempDir(t, "gc-controller-smb-")
+	socketDir := shortSocketTempDir(t, "gc-sockets-")
+	t.Setenv(localsocket.DirEnv, socketDir)
+
+	got := controllerSocketPath(cityPath)
+	if got == filepath.Join(normalizePathForCompare(cityPath), ".gc", "controller.sock") {
+		t.Fatalf("controllerSocketPath(%q) = %q, want it moved out of the city directory", cityPath, got)
+	}
+	if want := filepath.Join(socketDir, "gascity-controller"); filepath.Dir(got) != want {
+		t.Fatalf("controllerSocketPath(%q) = %q, want a name under %q", cityPath, got, want)
+	}
+}
+
 func TestControllerSocketFallbackUsesShortPathForLongCityPath(t *testing.T) {
 	base := shortSocketTempDir(t, "gc-controller-long-")
 	cityPath := base

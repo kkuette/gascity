@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // legacySharedDoltDatabase is the database name every city used before cities
@@ -32,8 +34,8 @@ func cityDoltDatabaseIDPath(cityPath string) string {
 // write-once and does nothing for a city that already has a persisted beads
 // identity: such a city keeps whatever database it is stamped with (or "hq"
 // if its metadata is lost), and is never renamed. Concurrent mints converge on
-// one id: the file is published with a hard link, which fails if another mint
-// got there first.
+// one id: fsys.PublishNew publishes the file without ever replacing an existing
+// one, so the first mint wins and the others read its id back.
 func mintCityDoltDatabaseID(cityPath string) error {
 	initialized, err := scopeHasPersistedBeadsIdentity(cityPath)
 	if err != nil {
@@ -75,9 +77,13 @@ func mintCityDoltDatabaseID(cityPath string) error {
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return fmt.Errorf("chmod %s: %w", tmpPath, err)
 	}
-	// Link, not rename: a rename would replace an id a concurrent mint just
-	// published, leaving two callers holding different ids.
-	if err := os.Link(tmpPath, path); err != nil && !errors.Is(err, os.ErrExist) {
+	// Not a bare rename: it would replace an id a concurrent mint just
+	// published, leaving two callers holding different ids. PublishNew links
+	// the file instead, which fails if the target exists. On a city directory
+	// that refuses hard links (SMB) it renames a complete copy into place under
+	// a directory lock, after checking the target is absent. Either way there
+	// is a single winner.
+	if err := fsys.PublishNew(tmpPath, path); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	return nil
