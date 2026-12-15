@@ -496,7 +496,7 @@ calls = 1
 [[count]]
 path = "cmd/gc/cmd_rig_endpoint_test.go"
 resource = "slow_process_gate"
-calls = 2
+calls = 5
 
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
@@ -1129,6 +1129,11 @@ calls = 4
 [[count]]
 path = "cmd/gc/op_record_verbs_matrix_test.go"
 resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "cmd/gc/order_dispatch_bench_test.go"
+resource = "fixed_sleep"
 calls = 1
 
 [[count]]
@@ -2744,6 +2749,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/claude_config_dir_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/k8s/controller_script_test.go"
 resource = "subprocess"
 calls = 1
@@ -2765,6 +2775,16 @@ path = "internal/runtime/k8s/pod_trust_test.go"
 resource = "subprocess"
 calls = 1
 medium = 1
+
+[[count]]
+path = "internal/runtime/k8s/probe_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
+path = "internal/runtime/k8s/probe_warm_test.go"
+resource = "fixed_sleep"
+calls = 2
 
 [[count]]
 path = "internal/runtime/k8s/provider_test.go"

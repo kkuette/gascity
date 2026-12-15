@@ -925,12 +925,6 @@ func (p *Provider) processAliveFor(class, name string, processNames []string, fr
 	return ok && r.has == 0 && r.found()
 }
 
-// processAliveFresh is ProcessAlive with names, read from the pod, never from
-// the probe memory.
-func (p *Provider) processAliveFresh(name string, processNames []string) bool {
-	return p.processAliveFor(runtime.CallerClassDefault, name, processNames, true)
-}
-
 // Nudge types a message into the tmux session followed by Enter.
 // Uses -l (literal mode) so tmux key names in the message text are not
 // interpreted as keystrokes. Content blocks are flattened to text. The
@@ -1202,12 +1196,6 @@ func (p *Provider) GetLastActivity(name string) (time.Time, error) {
 func (p *Provider) activityFor(class, name string, fresh bool) (time.Time, error) {
 	r, _ := p.askSession(execContext(class, execQuestionActivity), name, nil, fresh)
 	return p.pokes.Discount(name, r.activity(), p.clock()), nil
-}
-
-// lastActivityFresh is GetLastActivity read from the pod, never from the probe
-// memory.
-func (p *Provider) lastActivityFresh(name string) (time.Time, error) {
-	return p.activityFor(runtime.CallerClassDefault, name, true)
 }
 
 // rawActivity reads the session's raw activity clock, the newest
@@ -1886,17 +1874,13 @@ func writeRemoteStageInPod(ctx context.Context, ops k8sOps, podName, cityName, c
 	return err
 }
 
-// initBeadsInPod verifies the existing canonical hosted-Dolt scope before
-// updating only the pod-local server endpoint mirror. Missing or conflicting
-// state fails closed without initializing or mutating the hosted store.
-func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string) error {
-	return checkBeadsInPod(ctx, ops, podName, cfg, workDir, managedServiceHost, managedServicePort, true)
-}
-
-// checkBeadsInPod runs initBeadsInPod's verification of the scope's hosted
-// identity. With mirror false it stops there and writes nothing, for pods whose
-// .beads is the controller's own directory on a shared volume: rewriting the
-// endpoint mirror there would change the controller's store files.
+// checkBeadsInPod verifies the existing canonical hosted-Dolt scope and, with
+// mirror true, then updates only the pod-local server endpoint mirror. Missing
+// or conflicting state fails closed without initializing or mutating the
+// hosted store. With mirror false it stops after the verification and writes
+// nothing, for pods whose .beads is the controller's own directory on a shared
+// volume: rewriting the endpoint mirror there would change the controller's
+// store files.
 func checkBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string, mirror bool) error {
 	identity, err := resolvePodHostedDoltIdentity(cfg.Env, "", managedServiceHost, managedServicePort)
 	if err != nil {

@@ -363,7 +363,7 @@ func TestProbeMemoryNeverServesNegative(t *testing.T) {
 	})
 	t.Run("process not found", func(t *testing.T) {
 		p, fake, _, _ := newMemoryProvider("sess-1")
-		fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1), nil)
+		fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n", 1), nil)
 		for i := 1; i <= 3; i++ {
 			if p.ProcessAlive("sess-1", []string{"worker"}) {
 				t.Fatal("ProcessAlive = true with no process found")
@@ -484,21 +484,19 @@ func TestProbeCoalescesConcurrentCallers(t *testing.T) {
 		}()
 	}
 	g.waitEntered(t, 1)
-	// Every caller that has reached the probe is waiting behind it: the leader
-	// is in the pod, the rest joined its flight or are about to find its answer.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		p.probes.mu.Lock()
-		e := p.probes.sessions["sess-1"]
-		flights := 0
-		if e != nil {
-			flights = len(e.flights)
-		}
-		p.probes.mu.Unlock()
-		if flights == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	// The leader is in the pod, so its flight is registered: runFlight starts
+	// only after the flight is appended under the lock, and it stays registered
+	// until the gate is released. Every other caller joined it or is about to
+	// find its answer. A second flight here is a coalescing failure, not
+	// something to wait out.
+	p.probes.mu.Lock()
+	flights := 0
+	if e := p.probes.sessions["sess-1"]; e != nil {
+		flights = len(e.flights)
+	}
+	p.probes.mu.Unlock()
+	if flights != 1 {
+		t.Errorf("flights = %d with the leader inside the pod, want 1", flights)
 	}
 	close(g.release)
 	wg.Wait()
@@ -540,7 +538,7 @@ func TestProbeWaiterKeepsOwnDeadline(t *testing.T) {
 	select {
 	case ok := <-leader:
 		if !ok {
-			t.Error("the probe the waiter abandoned was cancelled: the leader read a live session as stopped")
+			t.Error("the probe the waiter abandoned was canceled: the leader read a live session as stopped")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the leader never got its answer")

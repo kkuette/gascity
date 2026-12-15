@@ -1983,11 +1983,10 @@ func bulkDeleteConfirmThreshold() int {
 	return defaultBulkDeleteConfirmThreshold
 }
 
-// cmdOrderSweepTrackingWithOptions runs gc order sweep-tracking with no time
-// budget. maxDelete caps the closed-history deletions of one run; <= 0 means no
-// cap.
-func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dryRun, quiet, confirm bool, maxDelete int, orderNames []string, stdout, stderr io.Writer) int {
-	return cmdOrderSweepTrackingWithBudget(staleAfter, includeWisps, dryRun, quiet, confirm, maxDelete, 0, orderNames, stdout, stderr)
+// cmdOrderSweepTrackingWithOptions runs gc order sweep-tracking with no
+// deletion cap and no time budget, and without the quiet summary.
+func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dryRun, confirm bool, orderNames []string, stdout, stderr io.Writer) int {
+	return cmdOrderSweepTrackingWithBudget(staleAfter, includeWisps, dryRun, false, confirm, 0, 0, orderNames, stdout, stderr)
 }
 
 // cmdOrderSweepTrackingWithBudget runs gc order sweep-tracking. maxDelete caps

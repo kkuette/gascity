@@ -120,10 +120,10 @@ func TestWarmSessionProbesBlockedExecIsBounded(t *testing.T) {
 	start := time.Now()
 	p.warmProbes(runtime.CallerClassDefault, names, concurrency, timeout)
 	elapsed := time.Since(start)
-	if min := time.Duration(waves-1) * timeout; elapsed < min {
-		t.Errorf("returned after %v, before %d waves of %v: the waits were not honoured", elapsed, waves, timeout)
+	if lower := time.Duration(waves-1) * timeout; elapsed < lower {
+		t.Errorf("returned after %v, before %d waves of %v: the waits were not honored", elapsed, waves, timeout)
 	}
-	if max := time.Duration(waves)*timeout + 2*time.Second; elapsed > max {
+	if upper := time.Duration(waves)*timeout + 2*time.Second; elapsed > upper {
 		t.Errorf("returned after %v with every exec blocked, want about %d x %v", elapsed, waves, timeout)
 	}
 	if got := probes(fake); got != n {

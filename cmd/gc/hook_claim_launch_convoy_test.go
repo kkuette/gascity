@@ -535,26 +535,32 @@ func TestWorkflowInputDonePendingPathsNeverReadLaunchConvoy(t *testing.T) {
 		setup func(t *testing.T, f launchFixture)
 	}{
 		{name: "open unassigned lot", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotOpen}, repointed: true, launchVar: "launch"}},
-		{name: "lot assigned to this seat", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
+		{
+			name: "lot assigned to this seat", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
 			setup: func(t *testing.T, f launchFixture) {
 				if err := f.store.Update(f.lots[0].ID, beads.UpdateOpts{Status: strPtr("open"), Assignee: strPtr(launchWorkerSeat)}); err != nil {
 					t.Fatal(err)
 				}
-			}},
-		{name: "lot held by a seat of the workflow", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
+			},
+		},
+		{
+			name: "lot held by a seat of the workflow", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
 			setup: func(t *testing.T, f launchFixture) {
 				if err := f.store.Update(f.lots[0].ID, beads.UpdateOpts{Status: strPtr("open"), Assignee: strPtr(launchPoolSeat)}); err != nil {
 					t.Fatal(err)
 				}
 				seatStep(t, f)
-			}},
+			},
+		},
 		{name: "input convoy without members", opts: launchOpts{source: launchSourceOpen, repointed: true, launchVar: "launch"}},
-		{name: "root without input convoy", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
+		{
+			name: "root without input convoy", opts: launchOpts{source: launchSourceOpen, lots: []string{launchLotClosed}, repointed: true, launchVar: "launch"},
 			setup: func(t *testing.T, f launchFixture) {
 				if err := f.store.SetMetadata(f.root.ID, beadmeta.InputConvoyIDMetadataKey, ""); err != nil {
 					t.Fatal(err)
 				}
-			}},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLaunchFixture(t, tc.opts)
