@@ -56,7 +56,9 @@ func TestCallerViewThroughHybridCountsUnderTheAPIClass(t *testing.T) {
 	if !h.IsRunning("sess-2") {
 		t.Fatal("IsRunning through the router = false")
 	}
-	h.Peek("sess-1", 10)
+	if _, err := h.Peek("sess-1", 10); err != nil {
+		t.Fatalf("Peek: %v", err)
+	}
 	requireExecCounts(t, leaf, map[string]uint64{"api.liveness": 3, "default.peek": 1})
 	// Three probes, one per session, and the capture of the Peek: the router
 	// added no exec of its own.

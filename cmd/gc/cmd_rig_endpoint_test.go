@@ -1924,7 +1924,7 @@ func TestVerifyExternalDoltEndpointUsesGCDoltUserWhenNoUserIsRecorded(t *testing
 	writeProjectIDMetadataFile(t, cityDir, "p-real")
 	port, cleanup := startCityUserDoltServer(t, verifyIssuesTableQuery)
 	defer cleanup()
-	writeScopeDoltPassword(t, cityDir, "citypass")
+	writeScopeDoltPassword(t, cityDir)
 	t.Setenv("GC_DOLT_USER", "cityuser")
 
 	err := verifyExternalDoltEndpoint(contract.ConfigState{
@@ -1947,7 +1947,7 @@ func TestVerifyExternalDoltEndpointPrefersTheExplicitUserOverTheEnvironment(t *t
 	writeProjectIDMetadataFile(t, cityDir, "p-real")
 	port, cleanup := startCityUserDoltServer(t, verifyIssuesTableQuery)
 	defer cleanup()
-	writeScopeDoltPassword(t, cityDir, "citypass")
+	writeScopeDoltPassword(t, cityDir)
 	t.Setenv("GC_DOLT_USER", "nobody")
 
 	err := verifyExternalDoltEndpoint(contract.ConfigState{

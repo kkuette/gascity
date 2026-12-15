@@ -573,7 +573,7 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 	defer cleanup()
 	portString := fmt.Sprintf("%d", port)
 
-	db, err := managedDoltOpenDatabase("127.0.0.1", portString, "root", "hq")
+	db, err := managedDoltOpenDatabase("127.0.0.1", portString, "hq")
 	if err != nil {
 		t.Fatalf("managedDoltOpenDatabase: %v", err)
 	}
@@ -663,14 +663,14 @@ func startCityUserDoltServer(t *testing.T, extraQueries ...string) (port string,
 	return fmt.Sprintf("%d", serverPort), stop
 }
 
-// writeScopeDoltPassword stores password where bd keeps a scope's own Dolt
-// password.
-func writeScopeDoltPassword(t *testing.T, scopeRoot, password string) {
+// writeScopeDoltPassword stores, where bd keeps a scope's own Dolt password,
+// the password of the cityuser account that startCityUserDoltServer creates.
+func writeScopeDoltPassword(t *testing.T, scopeRoot string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	content := "BEADS_DOLT_PASSWORD=" + password + "\n"
+	content := "BEADS_DOLT_PASSWORD=citypass\n"
 	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", ".env"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestEnsureManagedDoltProjectIDAtTargetUsesScopeAccountOnExternalServer(t *t
 	defer cleanup()
 	city := t.TempDir()
 	metadataPath := writeProjectIDMetadataFile(t, city, "")
-	writeScopeDoltPassword(t, city, "citypass")
+	writeScopeDoltPassword(t, city)
 
 	target := contract.DoltConnectionTarget{Host: "127.0.0.1", Port: port, User: "cityuser", Database: "hq", External: true}
 	report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, city, events.Discard)
@@ -789,7 +789,7 @@ func TestEnsureProjectIDCmdUsesAccountBdRecordedInBinding(t *testing.T) {
 	defer cleanup()
 	city := t.TempDir()
 	writeBdBoundScope(t, city, port, "cityuser")
-	writeScopeDoltPassword(t, city, "citypass")
+	writeScopeDoltPassword(t, city)
 
 	var stdout, stderr bytes.Buffer
 	cmd := newEnsureProjectIDCmd(&stdout, &stderr)
@@ -856,7 +856,7 @@ func TestPreflightDatabaseProjectIDReaderUsesTheScopesAccount(t *testing.T) {
 	defer cleanup()
 	city := t.TempDir()
 	writeGCClaimedExternalScope(t, city, port, "cityuser")
-	writeScopeDoltPassword(t, city, "citypass")
+	writeScopeDoltPassword(t, city)
 
 	projectID, ok, err := preflightDatabaseProjectIDReader(city)(city)
 	if err != nil || !ok || projectID != "p-real" {
@@ -871,7 +871,7 @@ func TestWithScopeDoltConnUsesTheScopesAccount(t *testing.T) {
 	defer cleanup()
 	city := t.TempDir()
 	writeGCClaimedExternalScope(t, city, port, "cityuser")
-	writeScopeDoltPassword(t, city, "citypass")
+	writeScopeDoltPassword(t, city)
 
 	var currentUser string
 	ran, err := withScopeDoltConn(city, city, func(ctx context.Context, conn *sql.Conn, _ contract.DoltConnectionTarget) error {

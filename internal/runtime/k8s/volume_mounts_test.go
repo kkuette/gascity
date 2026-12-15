@@ -420,8 +420,7 @@ func TestStartOnCityVolumeLeavesTheControllersCityAlone(t *testing.T) {
 	}
 
 	for _, call := range fake.calls {
-		switch call.method {
-		case "execInPod":
+		if call.method == "execInPod" {
 			cmd := call.cmd
 			switch {
 			case call.stdin != "":
@@ -476,7 +475,7 @@ func TestStartWithoutCityVolumeStillStages(t *testing.T) {
 	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if findExecCall(fake.calls, func(cmd []string) bool { return isPodCityInit(cmd) }) < 0 {
+	if findExecCall(fake.calls, isPodCityInit) < 0 {
 		t.Error("a pod with only a /cache volume did not get the city initialized in it")
 	}
 	if findExecCall(fake.calls, func(cmd []string) bool {

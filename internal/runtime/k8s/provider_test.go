@@ -2095,7 +2095,7 @@ func TestInitBeadsInPodUsesProjectedStoreRootAndPrefix(t *testing.T) {
 		},
 	}
 	podWorkDir := projectedPodWorkDir(cfg)
-	if err := initBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, podWorkDir, podManagedDoltHost, podManagedDoltPort); err != nil {
+	if err := checkBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, podWorkDir, podManagedDoltHost, podManagedDoltPort, true); err != nil {
 		t.Fatalf("initBeadsInPod: %v", err)
 	}
 	wantStoreRootB64 := base64.StdEncoding.EncodeToString([]byte("/workspace/custom-scope"))
@@ -2139,7 +2139,7 @@ func TestInitBeadsInPodPatchesWithheldManagedLocalTargetToAlias(t *testing.T) {
 	env["GC_DOLT_DATABASE"] = "bd_demo"
 	env["GC_STORE_ROOT"] = "/workspace/demo-repo"
 	cfg := runtime.Config{Env: env}
-	if err := initBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort); err != nil {
+	if err := checkBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort, true); err != nil {
 		t.Fatalf("initBeadsInPod: %v", err)
 	}
 
@@ -2501,7 +2501,7 @@ func TestInitBeadsInPodMissingFilesFailClosed(t *testing.T) {
 			"GC_DOLT_PORT":        podManagedDoltPort,
 		},
 	}
-	if err := initBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort); !errors.Is(err, missingFilesErr) {
+	if err := checkBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort, true); !errors.Is(err, missingFilesErr) {
 		t.Fatalf("initBeadsInPod error = %v, want missing hosted scoped beads files", err)
 	}
 	var script string
@@ -2545,7 +2545,7 @@ func TestInitBeadsInPodPreservesAndVerifiesProjectID(t *testing.T) {
 		},
 	}
 
-	if err := initBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort); err != nil {
+	if err := checkBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace/demo-repo", podManagedDoltHost, podManagedDoltPort, true); err != nil {
 		t.Fatalf("initBeadsInPod: %v", err)
 	}
 

@@ -356,7 +356,7 @@ func TestManagedDoltDirtyTablesWithPasswordAgainstRealServer(t *testing.T) {
 	if n, err := managedDoltDirtyTableCount(portText, "gsp"); err != nil || n != 0 {
 		t.Fatalf("managedDoltDirtyTableCount() after the commit = %d, %v; want 0", n, err)
 	}
-	db, err := managedDoltOpenDatabase("", portText, "root", "gsp")
+	db, err := managedDoltOpenDatabase("", portText, "gsp")
 	if err != nil {
 		t.Fatalf("managedDoltOpenDatabase() error = %v", err)
 	}

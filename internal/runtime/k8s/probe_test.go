@@ -21,10 +21,11 @@ import (
 func probeCmd() []string { return []string{"sh", "-s"} }
 
 // probeAnswer renders the lines a healthy probe prints for names found (rc 0)
-// or not found (rc 1), with the given window and attach output.
-func probeAnswer(hasRC int, win, att string, procRCs ...int) string {
+// or not found (rc 1), with the given attach output. The session exists
+// (has 0) and its window activity is the fixed instant 1709300000.
+func probeAnswer(att string, procRCs ...int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%shas %d\n%swin-begin\n%s%swin 0\n%satt-begin\n%s%satt 0\n", probeMarker, hasRC, probeMarker, win, probeMarker, probeMarker, att, probeMarker)
+	fmt.Fprintf(&b, "%shas 0\n%swin-begin\n1709300000\n%swin 0\n%satt-begin\n%s%satt 0\n", probeMarker, probeMarker, probeMarker, probeMarker, att, probeMarker)
 	for i, rc := range procRCs {
 		fmt.Fprintf(&b, "%sproc %d %d\n", probeMarker, i+1, rc)
 	}
@@ -103,7 +104,7 @@ func TestStatusNegativesAnswerWithoutExec(t *testing.T) {
 func TestUnknownContainerStatusStillExecs(t *testing.T) {
 	fake, _ := newProbeFake()
 	addRunningPod(fake, "sess-1", "sess-1") // no container statuses
-	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n"), nil)
+	fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n"), nil)
 	p := newProviderWithOps(fake)
 	if !p.IsRunning("sess-1") {
 		t.Fatal("IsRunning = false for a Running pod whose tmux answers")
@@ -224,7 +225,7 @@ func TestProbeTransportErrorIsUnknownAndNotRemembered(t *testing.T) {
 // TestProbeTruncatedOutputIsUnknown: output cut anywhere before `end` is not an
 // answer. A cut inside the attach section must not read as "detached".
 func TestProbeTruncatedOutputIsUnknown(t *testing.T) {
-	full := probeAnswer(0, "1709300000\n", "1\n", 0)
+	full := probeAnswer("1\n", 0)
 	cuts := map[string]string{
 		"empty":            "",
 		"inside has":       probeMarker + "ha",
@@ -334,7 +335,7 @@ func TestProbeNamesNotInShellCommandLine(t *testing.T) {
 func TestProbeAttachedKeepsExactOne(t *testing.T) {
 	for att, want := range map[string]bool{"1\n": true, "0\n": false, "2\n": false, "\n": false} {
 		fake, _ := newProbeFake("sess-1")
-		fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", att), nil)
+		fake.setExecResult("sess-1", probeCmd(), probeAnswer(att), nil)
 		if got := newProviderWithOps(fake).IsAttached("sess-1"); got != want {
 			t.Errorf("IsAttached with #{session_attached}=%q = %v, want %v", strings.TrimSpace(att), got, want)
 		}
@@ -348,7 +349,7 @@ func TestProbeProcessMatchesAnyName(t *testing.T) {
 	p := newProviderWithOps(fake)
 	clock := newTestClock()
 	p.now = clock.Now
-	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1, 0), nil)
+	fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n", 1, 0), nil)
 	if !p.ProcessAlive("sess-1", []string{"a", "b"}) {
 		t.Error("ProcessAlive = false with the second name found")
 	}
@@ -356,7 +357,7 @@ func TestProbeProcessMatchesAnyName(t *testing.T) {
 	// seen at the first read after that (REQ-007), never from an answer that
 	// found nothing.
 	clock.Advance(probeMemoryTTL)
-	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n", 1, 1), nil)
+	fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n", 1, 1), nil)
 	if p.ProcessAlive("sess-1", []string{"a", "b"}) {
 		t.Error("ProcessAlive = true with no name found")
 	}
@@ -365,14 +366,14 @@ func TestProbeProcessMatchesAnyName(t *testing.T) {
 		t.Errorf("ObserveLivenessWithError = %+v, %v; want a running zombie", live, err)
 	}
 	// Blank names are skipped by the observer, as before: none is asked.
-	fake.setExecResult("sess-1", probeCmd(), probeAnswer(0, "1709300000\n", "1\n"), nil)
+	fake.setExecResult("sess-1", probeCmd(), probeAnswer("1\n"), nil)
 	if live, err = p.ObserveLivenessWithError("sess-1", []string{" "}); err != nil || !live.Running || live.Alive {
 		t.Errorf("ObserveLivenessWithError(blank) = %+v, %v; want running, not alive", live, err)
 	}
 }
 
 func TestParseProbeRejects(t *testing.T) {
-	good := probeAnswer(0, "1709300000\n", "1\n", 0)
+	good := probeAnswer("1\n", 0)
 	if _, err := parseProbe(good, 1); err != nil {
 		t.Fatalf("parseProbe(good) = %v", err)
 	}

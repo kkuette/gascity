@@ -102,12 +102,6 @@ func execContext(class, question string) context.Context {
 	return context.WithValue(context.Background(), execTagKey{}, execTag{class: class, question: question})
 }
 
-// withExecQuestion keeps the class of ctx and replaces its question.
-func withExecQuestion(ctx context.Context, question string) context.Context {
-	tag, _ := ctx.Value(execTagKey{}).(execTag)
-	return context.WithValue(ctx, execTagKey{}, execTag{class: tag.class, question: question})
-}
-
 // execInSession is the one place a probe path runs a command in a session
 // pod's agent container, and so the one place the execs are counted. A command
 // whose context carries no tag is counted as the default class and the "other"

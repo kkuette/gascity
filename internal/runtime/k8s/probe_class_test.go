@@ -49,7 +49,9 @@ func TestExecCountsPerCallerClass(t *testing.T) {
 	if _, err := sp.ObserveLivenessWithError("sess-7", nil); err != nil {
 		t.Fatalf("ObserveLivenessWithError: %v", err)
 	}
-	sp.Peek("sess-7", 10)
+	if _, err := sp.Peek("sess-7", 10); err != nil {
+		t.Fatalf("Peek: %v", err)
+	}
 
 	want := map[string]uint64{
 		"api.liveness":     1,
