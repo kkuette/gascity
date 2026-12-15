@@ -241,7 +241,7 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 	if heal := v.It.Heal; heal != nil && heal.Reason == decideDeadRuntimeHeal && heal.Event != nil { // the death's record, its write folded into this one
 		facts.Events = append(facts.Events, *heal.Event)
 	}
-	if len(f.reset) > 0 && session.HasStartedManualConversation(base) { // recorded once the PreWake lands
+	if len(f.reset) > 0 && staleKeyResetIsRecorded(base) { // recorded once the PreWake lands
 		facts.Events = append(facts.Events, staleKeyConversationResetEvent(base, tp))
 	}
 	return txStep{Write: patch, Class: class, Facts: facts, Pass: pass}

@@ -1539,7 +1539,7 @@ func buildPreparedStartWithTranscript(
 			// started_config_hash / continuation_reset_pending are all in
 			// Info.ApplyPatch's switch), so no re-Get is needed for the post-prep
 			// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
-			conversationReset = sessionpkg.HasStartedManualConversation(candidate.info) // read before the clear empties the key
+			conversationReset = staleKeyResetIsRecorded(candidate.info) // read before the clear empties the key
 			// The loss is on the journal, whoever the session is (gascity#42):
 			// the event below is for a manual conversation only.
 			log.Printf("session reconciler: session %s (%s): %s", candidate.info.ID, candidate.info.SessionName, staleKeyReset(sk, consulted, probeTarget.dir))
@@ -3735,9 +3735,22 @@ func launchRunsInPod(cfg *config.City, tp TemplateParams, sessionName string) bo
 	return false
 }
 
+// staleKeyResetIsRecorded reports whether the stale-resume clear of info's
+// committed key is recorded as session.conversation_reset: a committed manual
+// conversation (sessionpkg.HasStartedManualConversation), and a committed
+// always-named one, whose conversation the reconcilers also keep across
+// runtime loss (sessionpkg.PreserveConversationOnRuntimeLoss) and whose reset
+// was otherwise silent (gascity#42). A key no start committed is neither.
+func staleKeyResetIsRecorded(info sessionpkg.Info) bool {
+	if sessionpkg.HasStartedManualConversation(info) {
+		return true
+	}
+	return info.ConfiguredNamedSession && sessionpkg.NamedSessionModeInfo(info) == "always" &&
+		strings.TrimSpace(info.SessionKey) != "" && strings.TrimSpace(info.StartedConfigHash) != ""
+}
+
 // staleKeyConversationResetEvent is session.conversation_reset for info, a
-// committed manual conversation (session.HasStartedManualConversation, the
-// rule that keeps it across runtime loss) whose session key the stale-resume
+// committed manual or always-named conversation (staleKeyResetIsRecorded) whose session key the stale-resume
 // clear reset because its keyed transcript is gone: the next start is fresh.
 // Legacy records it when the clear lands in prepare (the planned start, and
 // a launch-drift relaunch once it succeeds), v2 when its PreWake lands.

@@ -236,9 +236,9 @@ pane text; a first start whose key was only preallocated still takes the
 stale-key retry. That keeps the session manager from starting it fresh, not
 the reconcilers: their wake-failure reset keeps an always-named conversation
 only while their transcript probe reads it present, and clears it otherwise.
-A committed manual conversation is still reset when a start is prepared if
-its provider's keyed transcript is probeable and reads absent (the stale-key
-clear, `session.conversation_reset{reason:stale-key}`). While it is kept, the
+A committed manual or always-named conversation is still reset when a start is
+prepared if its provider's keyed transcript is probeable and reads absent (the
+stale-key clear, `session.conversation_reset{reason:stale-key}`). While it is kept, the
 resume backstop (a refusal, or the third resume-shaped failure in a row) is
 its only automatic reset, whatever the provider; `gc session reset` is the
 explicit one.

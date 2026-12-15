@@ -11220,3 +11220,38 @@ func TestPodSessionStaleKeyIsJournaled(t *testing.T) {
 		}
 	})
 }
+
+// Kills a stale-resume clear that starts a committed always-named
+// conversation fresh without an event (gascity#42, BR-007): like a manual one,
+// it records one session.conversation_reset{reason:stale-key} in the legacy
+// start. A named session of another mode, a pool row and a key no start
+// committed record none.
+func TestLegacyStaleKeyClearRecordsConversationResetOfAlwaysNamed(t *testing.T) {
+	prev := staleResumeKeyProbe
+	staleResumeKeyProbe = func([]string, string, string, string) (bool, bool) { return false, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prev })
+	for _, c := range []struct {
+		name string
+		meta map[string]string
+		want int
+	}{
+		{"a committed always-named conversation", map[string]string{"configured_named_session": "true", "configured_named_mode": "always", "session_key": "k-1", "started_config_hash": "h-1"}, 1},
+		{"a committed on-demand named conversation", map[string]string{"configured_named_session": "true", "configured_named_mode": "on_demand", "session_key": "k-1", "started_config_hash": "h-1"}, 0},
+		{"an allocated always-named key", map[string]string{"configured_named_session": "true", "configured_named_mode": "always", "session_key": "k-1"}, 0},
+	} {
+		env := newReconcilerTestEnv(t)
+		session := env.createSessionBead("mayor", "mayor")
+		c.meta["work_dir"] = t.TempDir()
+		env.setSessionMetadata(&session, c.meta)
+		tp := driftResumeSessionIDCapableTemplateParams()
+		tp.WorkDir = c.meta["work_dir"]
+		rec := events.NewFake()
+		executePlannedStartsTraced(context.Background(), []startCandidate{{info: env.sessionInfo(session.ID), tp: tp}},
+			&config.City{Agents: []config.Agent{{Name: "mayor"}}}, map[string]TemplateParams{"mayor": tp}, env.sp, env.store, "test-city", env.city,
+			&clock.Fake{Time: time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)}, rec, 10*time.Second, &env.stdout, &env.stderr, nil,
+			withStartStabilityWaiter(immediateStartStabilityWaiter), withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter))
+		if got := conversationResets(t, rec.Events, session.ID, tp); got != c.want {
+			t.Errorf("%s: %d session.conversation_reset events, want %d (stderr %s)", c.name, got, c.want, env.stderr.String())
+		}
+	}
+}

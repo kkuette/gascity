@@ -1943,3 +1943,33 @@ func TestPodSessionStaleKeyIsJournaledV2(t *testing.T) {
 		})
 	}
 }
+
+// Kills a v2 PreWake that starts a committed always-named conversation fresh
+// without an event (gascity#42, BR-007): its landed stale-key reset carries one
+// session.conversation_reset{reason:stale-key}; a named session of another
+// mode and a key no start committed carry none.
+func TestStaleKeyResetRecordsConversationResetOfAlwaysNamed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		meta []string
+		want int
+	}{
+		{"a committed always-named conversation", []string{"configured_named_session", "true", "configured_named_mode", "always", "session_key", "k-1", "started_config_hash", "h-1"}, 1},
+		{"a committed on-demand named conversation", []string{"configured_named_session", "true", "configured_named_mode", "on_demand", "session_key", "k-1", "started_config_hash", "h-1"}, 0},
+		{"an allocated always-named key", []string{"configured_named_session", "true", "configured_named_mode", "always", "session_key", "k-1"}, 0},
+	} {
+		stubTranscript(t, false)
+		k, _ := launchKit(t, "asleep", c.meta...)
+		k.p.Clock.(*fakePlannerClock).auto = true // the stale-key wait
+		row := k.p.World.Census.Rows[k.it.Key]
+		tp := TemplateParams{TemplateName: "worker", Command: "agent", WorkDir: t.TempDir(), ResolvedProvider: &config.ResolvedProvider{Name: "claude", SessionIDFlag: "--session-id"}}
+		k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+		s := k.runKind()
+		if s.Outcome != settledLanded {
+			t.Fatalf("%s: settlement %+v, want landed", c.name, s)
+		}
+		if got := conversationResets(t, s.Facts.Events, "gc-1", tp); got != c.want {
+			t.Errorf("%s: %d session.conversation_reset events, want %d", c.name, got, c.want)
+		}
+	}
+}
