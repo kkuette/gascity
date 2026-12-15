@@ -713,13 +713,7 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	}
 
 	// Track effective provider name for hot-reload detection.
-	lastProviderName := cr.cfg.Session.Provider
-	if v := os.Getenv("GC_SESSION"); v != "" {
-		lastProviderName = v
-	}
-	if lastProviderName == "" {
-		lastProviderName = sessionProviderRuntimeDefault
-	}
+	lastProviderName := effectiveProviderName(cr.cfg.Session.Provider)
 
 	cityRoot := cr.cityPath
 	if cityRoot == "" && cr.tomlPath != "" {
@@ -2903,14 +2897,8 @@ func (cr *CityRuntime) reloadConfigTraced(
 	// requires a rebuild — otherwise session ops keep forking the old
 	// executable until a controller restart. So does a flip in whether the
 	// city needs the ACP auto composition.
-	newProviderName := nextCfg.Session.Provider
+	newProviderName := effectiveProviderName(nextCfg.Session.Provider)
 	pendingProviderName := *lastProviderName
-	if v := os.Getenv("GC_SESSION"); v != "" {
-		newProviderName = v
-	}
-	if newProviderName == "" {
-		newProviderName = sessionProviderRuntimeDefault
-	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
 	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city

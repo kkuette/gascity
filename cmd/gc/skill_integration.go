@@ -19,20 +19,22 @@ const sharedSkillCatalogSnapshotEnvVar = "GC_SHARED_SKILL_CATALOG_SNAPSHOT"
 // materialization gates see it: what the runtime guarantees about the
 // controller's host, read from its registry registration.
 type materializationRuntime struct {
-	// name is the [session] provider selection. Only the legacy admission
+	// name is the effective session runtime selection, as provider
+	// construction resolves it. Only the legacy admission
 	// path reads it (legacyStage1RuntimeNames, legacyStage2RuntimeNames).
 	name string
 	// host is what the selected runtime guarantees about the host.
 	host runtime.HostCapabilities
 }
 
-// cityMaterializationRuntime returns the materialization view of cfg's
-// [session] provider.
+// cityMaterializationRuntime returns the materialization view of the runtime
+// the city's sessions run on: the effective selection (GC_SESSION first, then
+// [session] provider), the same name provider construction resolves.
 func cityMaterializationRuntime(cfg *config.City, cityPath string) materializationRuntime {
 	if cfg == nil {
-		return materializationRuntimeFor(nil, "", cityPath, "")
+		return materializationRuntimeFor(nil, "", cityPath, effectiveProviderName(""))
 	}
-	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, cfg.Session.Provider)
+	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, effectiveProviderName(cfg.Session.Provider))
 }
 
 // materializationRuntimeFor returns the materialization view of a session
@@ -44,7 +46,6 @@ func cityMaterializationRuntime(cfg *config.City, cityPath string) materializati
 // that (validatePackRuntimeRegistrations), and claiming nothing is the safe
 // reading meanwhile.
 func materializationRuntimeFor(cfg *config.City, cityName, cityPath, name string) materializationRuntime {
-	name = strings.TrimSpace(name)
 	reg, err := runtimeRegistryForCity(cfg)
 	if err != nil {
 		return materializationRuntime{name: name}

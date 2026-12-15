@@ -68,12 +68,7 @@ func sessionProviderContextForCity(cfg *config.City, cityPath, providerOverride 
 	ctx.cityName = loadedCityName(cfg, cityPath)
 	ctx.agents = cfg.Agents
 	ctx.sessionTemplate = cfg.Workspace.SessionTemplate
-	if ctx.providerName == "" {
-		ctx.providerName = cfg.Session.Provider
-	}
-	if ctx.providerName == "" {
-		ctx.providerName = sessionProviderRuntimeDefault
-	}
+	ctx.providerName = resolveSessionRuntimeName(providerOverride, cfg.Session.Provider)
 	return ctx
 }
 
