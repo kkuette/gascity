@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,8 +51,14 @@ func newFakeSupervisor(t *testing.T, answer func(w http.ResponseWriter, r *http.
 	t.Helper()
 	f := &fakeSupervisor{}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the body readable after the handler returns: the recorded request
+		// carries a copy.
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		seen := r.Clone(r.Context())
+		seen.Body = io.NopCloser(bytes.NewReader(raw))
 		f.mu.Lock()
-		f.seen = append(f.seen, r.Clone(r.Context()))
+		f.seen = append(f.seen, seen)
 		f.mu.Unlock()
 		if answer == nil {
 			w.WriteHeader(http.StatusNoContent)

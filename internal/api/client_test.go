@@ -1083,6 +1083,88 @@ func TestClientSubmitSessionWaitsForResultEvent(t *testing.T) {
 	}
 }
 
+func TestClientSubmitSessionQueuedSendsNoResumeAndReportsWillStart(t *testing.T) {
+	var gotBody map[string]any
+	var gotKey string
+	ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/city/alpha/session/sess-a/submit":
+			gotKey = r.Header.Get("Idempotency-Key")
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Fatalf("decode submit body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(w).Encode(map[string]string{"request_id": "req-q", "event_cursor": "3"}) //nolint:errcheck
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/city/alpha/events/stream":
+			willStart := false
+			writeSSEEnvelope(t, w, events.RequestResultSessionSubmit, SessionSubmitSucceededPayload{
+				RequestID:          "req-q",
+				SessionID:          "sess-a",
+				Queued:             true,
+				Intent:             string(session.SubmitIntentFollowUp),
+				WillStart:          &willStart,
+				WillNotStartReason: "held by an operator",
+			})
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	})))
+	defer ts.Close()
+
+	c := NewCityScopedClient(ts.URL, "alpha")
+	resp, err := c.SubmitSessionQueued("sess-a", "hello", session.SubmitIntentFollowUp, "k1")
+	if err != nil {
+		t.Fatalf("SubmitSessionQueued: %v", err)
+	}
+	if _, present := gotBody["resume"]; present {
+		t.Fatalf("body = %v, want no resume field: a message does not override an operator's hold", gotBody)
+	}
+	if gotKey != "k1" {
+		t.Fatalf("Idempotency-Key = %q, want k1", gotKey)
+	}
+	if resp.WillStart == nil || *resp.WillStart || resp.WillNotStartReason != "held by an operator" || !resp.Queued {
+		t.Fatalf("response = %#v, want queued, will_start=false and the reason", resp)
+	}
+}
+
+func TestClientGetSessionReportsFollowUpSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps map[string]any
+		want *bool
+	}{
+		{name: "supported", caps: map[string]any{"supports_follow_up": true, "supports_interrupt_now": true, "supports_steer": false}, want: new(true)},
+		{name: "unsupported", caps: map[string]any{"supports_follow_up": false, "supports_interrupt_now": true, "supports_steer": false}, want: new(false)},
+		{name: "not reported", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				body := map[string]any{
+					"id": "sess-a", "template": "worker", "state": "active", "title": "", "session_name": "sess-a",
+					"provider": "claude", "created_at": "2026-04-23T10:00:00Z", "attached": false, "running": true,
+				}
+				if tc.caps != nil {
+					body["submission_capabilities"] = tc.caps
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(body) //nolint:errcheck
+			})))
+			defer ts.Close()
+			got, err := NewCityScopedClient(ts.URL, "alpha").GetSession("sess-a", false, 0)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			switch {
+			case tc.want == nil && got.Body.SupportsFollowUp != nil:
+				t.Fatalf("SupportsFollowUp = %v, want nil", *got.Body.SupportsFollowUp)
+			case tc.want != nil && (got.Body.SupportsFollowUp == nil || *got.Body.SupportsFollowUp != *tc.want):
+				t.Fatalf("SupportsFollowUp = %v, want %v", got.Body.SupportsFollowUp, *tc.want)
+			}
+		})
+	}
+}
+
 func TestClientSubmitSessionReportsAsyncFailure(t *testing.T) {
 	ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

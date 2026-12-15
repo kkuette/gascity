@@ -354,6 +354,12 @@ type SessionSubmitResponse struct {
 	Replayed bool                 `json:"replayed,omitempty"`
 	Message  string               `json:"message,omitempty"`
 	OpID     string               `json:"op_id,omitempty"`
+	// WillStart is set when the message was queued because the session is not
+	// running or is held: whether the controller will start it to deliver the
+	// message. WillNotStartReason says why not, with the remedy. Both are
+	// absent for a delivered message and for a replay.
+	WillStart          *bool  `json:"will_start,omitempty"`
+	WillNotStartReason string `json:"will_not_start_reason,omitempty"`
 }
 
 // sseEvent is a parsed SSE frame from the event stream.
@@ -1721,7 +1727,7 @@ func (c *Client) SendSessionMessage(id, message string) error {
 // handles the async protocol: POST → 202 + request_id → SSE event. It sends
 // no Idempotency-Key.
 func (c *Client) SubmitSession(id, message string, intent session.SubmitIntent) (SessionSubmitResponse, error) {
-	return c.submitSession(id, message, intent, "")
+	return c.submitSession(id, message, intent, "", true)
 }
 
 // SubmitSessionWithKey is SubmitSession under an Idempotency-Key. When the
@@ -1744,14 +1750,24 @@ func (c *Client) SubmitSession(id, message string, intent session.SubmitIntent) 
 // operator hold placed before the message (request_id rule 6). An empty key
 // sends none, as SubmitSession does.
 func (c *Client) SubmitSessionWithKey(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
-	return c.submitSession(id, message, intent, key)
+	return c.submitSession(id, message, intent, key, true)
 }
 
-func (c *Client) submitSession(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
+// SubmitSessionQueued is SubmitSessionWithKey without resume: it is a message,
+// not an operator's own send. A session that is not running gets the message
+// queued for its next run and the controller asked to start it, unless an
+// operator holds the session, which the message does not override; the
+// response's WillStart and WillNotStartReason say which. A caller that wants a
+// held session started uses SubmitSessionWithKey.
+func (c *Client) SubmitSessionQueued(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
+	return c.submitSession(id, message, intent, key, false)
+}
+
+func (c *Client) submitSession(id, message string, intent session.SubmitIntent, key string, resume bool) (SessionSubmitResponse, error) {
 	if err := c.requireCityScope(); err != nil {
 		return SessionSubmitResponse{}, err
 	}
-	accepted, err := c.postSubmitSession(id, message, intent, key)
+	accepted, err := c.postSubmitSession(id, message, intent, key, resume)
 	if err != nil {
 		return SessionSubmitResponse{}, err
 	}
@@ -1777,10 +1793,12 @@ func (c *Client) submitSession(id, message string, intent session.SubmitIntent, 
 		return SessionSubmitResponse{}, fmt.Errorf("decode submit result: %w", err)
 	}
 	out := SessionSubmitResponse{
-		Status: "accepted",
-		ID:     p.SessionID,
-		Queued: p.Queued,
-		Intent: session.SubmitIntent(p.Intent),
+		Status:             "accepted",
+		ID:                 p.SessionID,
+		Queued:             p.Queued,
+		Intent:             session.SubmitIntent(p.Intent),
+		WillStart:          p.WillStart,
+		WillNotStartReason: p.WillNotStartReason,
 	}
 	if accepted.Op != nil {
 		out.OpID = accepted.Op.Id
@@ -1789,12 +1807,14 @@ func (c *Client) submitSession(id, message string, intent session.SubmitIntent, 
 }
 
 // postSubmitSession posts one submit request and returns its 202 body; key,
-// when set, is the request's Idempotency-Key.
-func (c *Client) postSubmitSession(id, message string, intent session.SubmitIntent, key string) (*genclient.AsyncAcceptedBody, error) {
-	// `gc session submit` is an operator's own send, so it resumes a held
-	// session (CONTRACT v5.9 D8).
-	resume := true
-	body := genclient.SubmitSessionJSONRequestBody{Message: message, Resume: &resume}
+// when set, is the request's Idempotency-Key. resume is the request's
+// resume field: `gc session submit` is an operator's own send, so it resumes a
+// held session (CONTRACT v5.9 D8); a message sent on someone's behalf does not.
+func (c *Client) postSubmitSession(id, message string, intent session.SubmitIntent, key string, resume bool) (*genclient.AsyncAcceptedBody, error) {
+	body := genclient.SubmitSessionJSONRequestBody{Message: message}
+	if resume {
+		body.Resume = &resume
+	}
 	if intent != "" {
 		i := genclient.SubmitIntent(intent)
 		body.Intent = &i
