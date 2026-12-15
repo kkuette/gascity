@@ -1800,6 +1800,14 @@ func podResumeCity(t *testing.T, slug string) (string, *config.City, TemplatePar
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", "")
 	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	// The declared config dir is read through podPathOnController (gascity#42).
+	// Rebase it onto an empty directory so these tests never read the host's own
+	// /workspace/.claude/projects: the declared root is then always absent, and
+	// only the translated root is consulted, as in the base behavior.
+	emptyPodView := t.TempDir()
+	prevPodPath := podPathOnController
+	podPathOnController = func(podPath string) string { return filepath.Join(emptyPodView, podPath) }
+	t.Cleanup(func() { podPathOnController = prevPodPath })
 	city := filepath.Join(t.TempDir(), "gc", "cities", "ville")
 	projects := filepath.Join(city, ".claude", "projects")
 	if slug != "" {
