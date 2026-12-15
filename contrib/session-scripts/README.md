@@ -237,6 +237,45 @@ volume (or on a `read_only` one), or a value that only the controller
 inherited keeps the default, and so does a pod that uses `LINUX_USERNAME`,
 whose `su -` login clears the variable.
 
+The expected `claude-credentials` Secret carries `.credentials.json` only:
+`make k8s-secret`, `gc-controller-k8s sync-creds` and the kind harness no
+longer add `settings.json` or `.claude.json`. A Secret that still carries
+other visible files is accepted and follows the copy rules above, and every
+Pod start writes one line on stderr naming them, never their content:
+
+```text
+gc: claude-credentials Secret carries extra files: <name1>, <name2>
+```
+
+A Claude session Pod also prepares Claude's state file at startup: it trusts
+the Pod work directory and fills the absent root keys
+`hasCompletedOnboarding = true`, `theme = "dark"` and
+`bypassPermissionsModeAccepted = true`. Precedence, strongest first: a value
+declared by the city, the value the configuration directory already holds
+(persistent directory, or a value the agent wrote), the `gc` default. A
+declared value is applied on every start, ephemeral or persistent; a default
+fills only an absent key, and nothing is rewritten when the result is identical
+to the file. The Pod launcher exports `DISABLE_AUTOUPDATER=1` for the agent
+process in Pods only; local tmux sessions on the host keep their behavior. A
+city declares the overrides in its environment layers (`[workspace.env]`,
+`[providers.*].env` or `[[agent]].env`), never in the Secret: `GC_CLAUDE_THEME`
+(non-empty string), `GC_CLAUDE_HAS_COMPLETED_ONBOARDING` and
+`GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED` (exact `"true"` or `"false"`), and
+`DISABLE_AUTOUPDATER` (e.g. `"0"` to re-enable the autoupdater). Any other
+boolean value is ignored as undeclared.
+
+```toml
+[workspace.env]
+GC_CLAUDE_THEME = "light"
+DISABLE_AUTOUPDATER = "0"
+
+[[agent]]
+name = "worker"
+[agent.env]
+GC_CLAUDE_HAS_COMPLETED_ONBOARDING = "true"
+GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED = "true"
+```
+
 ```toml
 [session.k8s]
 volume_mounts = [

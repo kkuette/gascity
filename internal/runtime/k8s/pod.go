@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
@@ -61,26 +62,131 @@ const (
 	// temporary and leaves the file, its inode and its mtime untouched.
 	// The text holds no single quote, so it can sit inside a single-quoted
 	// printf argument. A failure warns and still launches the provider.
-	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME}"; s="$d/.claude.json"; ` +
+	// claudePodStatePrep appends city-declared assignments after this filter.
+	claudeTrustFilter = `.projects[\$p].hasTrustDialogAccepted = true | if has(\"hasCompletedOnboarding\") then . else .hasCompletedOnboarding = true end | if has(\"theme\") then . else .theme = \"dark\" end | if has(\"bypassPermissionsModeAccepted\") then . else .bypassPermissionsModeAccepted = true end`
+	claudeTrustPrep   = `d="${CLAUDE_CONFIG_DIR:-$HOME}"; s="$d/.claude.json"; ` +
 		`mkdir -p "$d" && { [ -s "$s" ] || (umask 077; echo "{}" > "$s"); } && t=$(mktemp "$d/.claude.json.XXXXXX") && ` +
-		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true | if has(\"hasCompletedOnboarding\") then . else .hasCompletedOnboarding = true end | if has(\"theme\") then . else .theme = \"dark\" end | if has(\"bypassPermissionsModeAccepted\") then . else .bypassPermissionsModeAccepted = true end" "$s" > "$t" && ` +
+		`jq --arg p "$PWD" "` + claudeTrustFilter + `" "$s" > "$t" && ` +
 		`{ chmod --reference="$s" "$t"; if cmp -s "$t" "$s"; then rm -f "$t"; else mv -f "$t" "$s"; fi; } || ` +
 		`{ rm -f "$t"; echo "gc: could not prepare Claude state in $s" >&2; }`
 )
 
+// claudeStateOverrides holds the Claude state values a city declares in its
+// configuration. A nil field means the city did not declare that value. The
+// names are map keys of runtime.Config.OperatorEnv, never os.Getenv calls, so
+// they add nothing to the GC_* environment-read vocabulary.
+type claudeStateOverrides struct {
+	hasCompletedOnboarding        *bool
+	theme                         *string
+	bypassPermissionsModeAccepted *bool
+}
+
+// podClaudeStateOverrides reads the city-declared state values from the
+// operator-authored environment ([workspace.env], [providers.*].env and
+// [[agent]].env merged by the controller). A theme is declared when its
+// trimmed value is non-empty; a boolean is declared only for the exact
+// trimmed values "true" or "false"; any other value is ignored as undeclared.
+func podClaudeStateOverrides(operatorEnv map[string]string) claudeStateOverrides {
+	var overrides claudeStateOverrides
+	if theme := strings.TrimSpace(operatorEnv["GC_CLAUDE_THEME"]); theme != "" {
+		overrides.theme = &theme
+	}
+	if value, ok := podClaudeBool(operatorEnv["GC_CLAUDE_HAS_COMPLETED_ONBOARDING"]); ok {
+		overrides.hasCompletedOnboarding = &value
+	}
+	if value, ok := podClaudeBool(operatorEnv["GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED"]); ok {
+		overrides.bypassPermissionsModeAccepted = &value
+	}
+	return overrides
+}
+
+func podClaudeBool(raw string) (bool, bool) {
+	switch strings.TrimSpace(raw) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}
+
+// podDisableAutoupdater returns the value the Claude launch file exports as
+// DISABLE_AUTOUPDATER: a non-empty city declaration from OperatorEnv, else
+// "1". A value inherited from the controller environment is not a city
+// declaration.
+func podDisableAutoupdater(operatorEnv map[string]string) string {
+	if value := strings.TrimSpace(operatorEnv["DISABLE_AUTOUPDATER"]); value != "" {
+		return value
+	}
+	return "1"
+}
+
+// filterClauses renders the declared overrides as jq assignments, in the fixed
+// order onboarding, theme, bypass permissions. Each assignment overwrites the
+// key whether it is absent or present, so a declared value applies on every
+// start, over an ephemeral or persistent config directory alike.
+func (o claudeStateOverrides) filterClauses() []string {
+	var clauses []string
+	if o.hasCompletedOnboarding != nil {
+		clauses = append(clauses, ".hasCompletedOnboarding = "+strconv.FormatBool(*o.hasCompletedOnboarding))
+	}
+	if o.theme != nil {
+		clauses = append(clauses, ".theme = "+claudeThemeLiteral(*o.theme))
+	}
+	if o.bypassPermissionsModeAccepted != nil {
+		clauses = append(clauses, ".bypassPermissionsModeAccepted = "+strconv.FormatBool(*o.bypassPermissionsModeAccepted))
+	}
+	return clauses
+}
+
+// claudeThemeLiteral encodes a city theme as a jq string literal that survives
+// the double-quoted jq argument of the launch file. The launcher script is
+// parsed again by the shell when it runs, so backslashes, quotes, dollars and
+// backticks are escaped for the shell on top of the JSON encoding.
+func claudeThemeLiteral(theme string) string {
+	encoded, err := json.Marshal(theme)
+	if err != nil {
+		return `""`
+	}
+	var b strings.Builder
+	for _, r := range string(encoded) {
+		switch r {
+		case '\\', '"', '$', '`':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// claudePodStatePrep returns the shell that prepares Claude's state file for
+// cfg. With no city override declared it is claudeTrustPrep verbatim; a
+// declared override appends its assignment to the jq filter after the
+// defaults, so it wins over an existing value and over a default on every
+// start.
+func claudePodStatePrep(cfg runtime.Config) string {
+	clauses := podClaudeStateOverrides(cfg.OperatorEnv).filterClauses()
+	if len(clauses) == 0 {
+		return claudeTrustPrep
+	}
+	filter := claudeTrustFilter + " | " + strings.Join(clauses, " | ")
+	return strings.Replace(claudeTrustPrep, claudeTrustFilter, filter, 1)
+}
+
 // agentLaunchFileWriteFor returns the shell that writes the launcher script
-// for cfg. A Claude pod exports DISABLE_AUTOUPDATER=1 ahead of the exec (the
-// autoupdater must not run inside a pod), and, unless startup dialog handling
-// is opted out, runs claudeTrustPrep first. Other providers keep the plain
-// launcher. The multi-line body is shell-quoted as one printf argument, so
-// the printf format never interprets its content.
+// for cfg. A Claude pod exports DISABLE_AUTOUPDATER with the value resolved
+// from the city declaration (default 1; the autoupdater must not run inside a
+// pod) ahead of the exec, and, unless startup dialog handling is opted out,
+// runs claudePodStatePrep first. Other providers keep the plain launcher. The
+// multi-line body is shell-quoted as one printf argument, so the printf format
+// never interprets its content.
 func agentLaunchFileWriteFor(cfg runtime.Config) string {
 	if !podRunsClaude(cfg) {
 		return agentLaunchFileWrite
 	}
-	lines := "export DISABLE_AUTOUPDATER=1"
+	lines := "export DISABLE_AUTOUPDATER=" + shellquote.Quote(podDisableAutoupdater(cfg.OperatorEnv))
 	if podPreTrustsClaude(cfg) {
-		lines += "\n" + claudeTrustPrep
+		lines += "\n" + claudePodStatePrep(cfg)
 	}
 	return fmt.Sprintf(`f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf '%%s\nexec %%s\n' %s "$CMD" > "$f" && chmod 0700 "$f"`, shellquote.Quote(lines))
 }
@@ -914,6 +1020,11 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, configDir, m
 		// ProviderProcessPassthroughEnv. That is a host path, so it must never
 		// reach the pod; the pod default is declared below.
 		"CLAUDE_CONFIG_DIR": true,
+		// City-authored Claude pod settings are consumed when the pod is
+		// built, not passed to the agent process.
+		"GC_CLAUDE_THEME":                            true,
+		"GC_CLAUDE_HAS_COMPLETED_ONBOARDING":         true,
+		"GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED": true,
 	}
 	for key := range cfgEnv {
 		if strings.HasPrefix(key, "GC_K8S_CITY_") {
