@@ -633,10 +633,29 @@ func Run(req Request) (Result, error) {
 		result.Materialized = append(result.Materialized, name)
 	}
 	// dropStaleCopyRecord forgets a recorded copy whose entry user content
-	// replaced (a file or an external symlink).
+	// replaced (a file or an external symlink). It is for the case where a
+	// link replaces a recorded copy and only the Copies entry is stale.
 	dropStaleCopyRecord := func(name string) {
 		if _, ok := manifest.Copies[name]; ok {
 			delete(manifest.Copies, name)
+			manifestDirty = true
+		}
+	}
+	// dropStaleRecord forgets any manifest record for a name whose entry is
+	// no longer gc's own (user content replaced it), in either Targets or
+	// Copies, so a stale record never hides user content from the ignore
+	// block.
+	dropStaleRecord := func(name string) {
+		changed := false
+		if _, ok := manifest.Targets[name]; ok {
+			delete(manifest.Targets, name)
+			changed = true
+		}
+		if _, ok := manifest.Copies[name]; ok {
+			delete(manifest.Copies, name)
+			changed = true
+		}
+		if changed {
 			manifestDirty = true
 		}
 	}
@@ -685,7 +704,7 @@ func Run(req Request) (Result, error) {
 		if info.Mode()&os.ModeSymlink == 0 {
 			if !info.IsDir() {
 				// A file where a copy was recorded is user content.
-				dropStaleCopyRecord(name)
+				dropStaleRecord(name)
 				continue
 			}
 			if base, ok := copyLeftoverBase(name); ok {
@@ -703,7 +722,10 @@ func Run(req Request) (Result, error) {
 			}
 			rec, recorded := manifest.Copies[name]
 			if !recorded {
-				// Regular directory — user content, leave alone.
+				// Regular directory — user content, leave alone. A record for
+				// this name in Targets (a link the user replaced with a
+				// directory) is stale and must not linger.
+				dropStaleRecord(name)
 				continue
 			}
 			desired, want := desiredByName[name]
@@ -746,7 +768,7 @@ func Run(req Request) (Result, error) {
 					if canonDesired, cerr := canonicalizePath(desiredAbs); cerr == nil {
 						manifest.recordTarget(name, canonDesired)
 					} else {
-						delete(manifest.Copies, name)
+						dropStaleCopyRecord(name)
 					}
 					manifestDirty = true
 				}
@@ -767,7 +789,7 @@ func Run(req Request) (Result, error) {
 		// directory (a misleading base) and may misclassify a
 		// user-placed link as gc-owned.
 		if !filepath.IsAbs(target) {
-			dropStaleCopyRecord(name)
+			dropStaleRecord(name)
 			continue
 		}
 		canonTarget, terr := canonicalizePath(target)
@@ -785,7 +807,7 @@ func Run(req Request) (Result, error) {
 			// target orphaned by the config-only retirement migration.
 			if !targetUnderOwnedRoot(canonTarget, legacyOwned) {
 				// External target — symlink the user placed themselves.
-				dropStaleCopyRecord(name)
+				dropStaleRecord(name)
 				continue
 			}
 			legacyTarget = true
@@ -932,9 +954,25 @@ func Run(req Request) (Result, error) {
 		result.Materialized = append(result.Materialized, name)
 	}
 
-	if manifestDirty && !req.DryRun {
-		if serr := saveOwnershipManifest(absSink, manifest); serr != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("saving ownership manifest: %v", serr))
+	if !req.DryRun {
+		if len(manifest.Targets) == 0 && len(manifest.Copies) == 0 {
+			// No gc-owned entry remains: drop an emptied manifest too, so the
+			// sink leaves no gc-generated file behind.
+			if rerr := os.Remove(filepath.Join(absSink, ownershipManifestFile)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("removing empty ownership manifest: %v", rerr))
+			}
+		} else if manifestDirty {
+			if serr := saveOwnershipManifest(absSink, manifest); serr != nil {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("saving ownership manifest: %v", serr))
+			}
+		}
+		// Reconcile gc's block in the enclosing repository's local exclude
+		// file from the post-pass manifest. The hook sits after the manifest
+		// save: an early fatal return mid-pass skips both, so the exclude file
+		// never claims entries the manifest did not record. DryRun writes
+		// nothing.
+		if warn := reconcileGitExclude(absSink, manifest, req.OwnedRoots, req.LegacyOwnedRoots); warn != "" {
+			result.Warnings = append(result.Warnings, warn)
 		}
 	}
 
