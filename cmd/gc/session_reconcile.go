@@ -811,6 +811,11 @@ type wakeProbeTarget struct {
 	// (a pod whose agent writes where the controller cannot read). Its
 	// presence is unknown, never absent.
 	unprobeable bool
+	// translated and declared are the probe rule's facts (launchProbeTarget):
+	// roots is a translation of the pod's config dir, and declared is that
+	// config dir's projects as the pod names it (probeLaunchTranscript).
+	translated bool
+	declared   []string
 }
 
 // wakeProbeTargetFor is the wake failure probe target of row, a launch of tp:
@@ -822,8 +827,8 @@ func wakeProbeTargetFor(cfg *config.City, cityPath string, tp TemplateParams, ro
 	if workDir == "" {
 		return wakeProbeTarget{roots: launchTranscriptRoots(cfg, tp)}
 	}
-	roots, dir, probeable := launchTranscriptTarget(cfg, cityPath, tp, row.SessionName, workDir)
-	return wakeProbeTarget{roots: roots, dir: dir, unprobeable: !probeable}
+	t := launchTranscriptLocation(cfg, cityPath, tp, row.SessionName, workDir)
+	return wakeProbeTarget{roots: t.roots, dir: t.dir, unprobeable: !t.probeable, translated: t.translated, declared: t.declared}
 }
 
 // wakeFailureKeepsConversation reports whether a wake failure should leave
@@ -850,7 +855,15 @@ func wakeFailureKeepsConversation(info sessionpkg.Info, target wakeProbeTarget) 
 	if target.unprobeable {
 		return workertranscript.ProviderHasKeyedTranscript(provider)
 	}
-	present, probeable := staleResumeKeyProbe(target.roots, provider, workDir, sessionKey)
+	// The one probe rule of a launch target (probeLaunchTranscript), with the
+	// provider this site has always probed with. A translation none of whose
+	// roots can be read is not probeable: kept, like an unprobeable target.
+	present, probeable, _ := probeLaunchTranscript(launchProbeTarget{
+		roots: target.roots, dir: workDir, probeable: true, translated: target.translated, declared: target.declared,
+	}, provider, sessionKey)
+	if target.translated && !probeable {
+		return workertranscript.ProviderHasKeyedTranscript(provider)
+	}
 	return probeable && present
 }
 

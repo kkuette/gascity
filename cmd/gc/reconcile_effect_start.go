@@ -85,25 +85,34 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 // dir its launch runs in (S-1), read-only: unknown with no key, no work dir
 // or no probe.
 func transcriptOf(r effectReads, w *World, row session.Info, tp TemplateParams) sessTranscriptState {
+	state, _, _ := transcriptProbeOf(r, w, row, tp)
+	return state
+}
+
+// transcriptProbeOf is transcriptOf with the roots the probe consulted and the
+// dir it searched them for, for the line that says where a thrown key was
+// looked for.
+func transcriptProbeOf(r effectReads, w *World, row session.Info, tp TemplateParams) (sessTranscriptState, []string, string) {
 	sk := strings.TrimSpace(row.SessionKey)
 	if sk == "" {
-		return sessTranscriptUnknown
+		return sessTranscriptUnknown, nil, ""
 	}
 	dir := launchWorkDir(r, w, row, tp)
 	if dir == "" {
-		return sessTranscriptUnknown
+		return sessTranscriptUnknown, nil, ""
 	}
-	roots, dir, readable := launchTranscriptTarget(w.Env.Cfg, w.CityPath, tp, row.SessionName, dir)
-	if !readable {
-		return sessTranscriptUnknown
+	target := launchTranscriptLocation(w.Env.Cfg, w.CityPath, tp, row.SessionName, dir)
+	if !target.probeable {
+		return sessTranscriptUnknown, nil, ""
 	}
-	switch present, probeable := staleResumeKeyProbe(roots, sessionTranscriptProvider(tp.ResolvedProvider, row), dir, sk); {
+	switch present, probeable, consulted := probeLaunchTranscript(target, sessionTranscriptProvider(tp.ResolvedProvider, row), sk); {
 	case !probeable:
-		return sessTranscriptUnknown
+		return sessTranscriptUnknown, nil, ""
 	case present:
-		return sessTranscriptPresent
+		return sessTranscriptPresent, consulted, target.dir
+	default:
+		return sessTranscriptAbsent, consulted, target.dir
 	}
-	return sessTranscriptAbsent
 }
 
 // launchWorkDir is the work dir prepare launches row in: the task's, the

@@ -85,6 +85,16 @@ projects root. Keep these invariants:
   (`writableMountHolding`, the longest writable mount, so a volume nested below
   `/workspace` is not the controller's city). The caller then treats the
   transcript as unknown, never as absent.
+- The projects root is a translation, never an observation, and it cannot see a
+  volume the mounts do not declare: an admission rule can mount a per-agent
+  volume below `/workspace` that neither `[session.k8s] volume_mounts` nor
+  `GC_K8S_VOLUME_MOUNTS` names, and the translation then names only that
+  volume's mount point as the city volume shows it, whose `projects` dir may be
+  missing or empty whatever the agent wrote. Nothing here can detect it, so the
+  caller (`probeLaunchTranscript` in `cmd/gc`) consults a translated root only
+  when its `projects` dir exists, also reads the declared config dir as the pod
+  names it, and reads "not probeable", never "absent", when no consulted root
+  exists. Do not tighten the translation to guess at undeclared volumes.
 - The root is a Claude-family root: the keyed probe of another family never
   searches it (`workertranscript.KeyedProbeHonorsRoots`), so the caller applies
   it to a Claude-family provider only.

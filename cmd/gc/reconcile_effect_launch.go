@@ -103,6 +103,10 @@ type preWakeFold struct {
 	reset      session.MetadataPatch
 	transcript sessTranscriptState
 	notResumed error
+	// consulted and dir are where the transcript probe looked, for the line
+	// that says a key was thrown (launchPass.staleKeyReset).
+	consulted []string
+	dir       string
 }
 
 // verifyWorktree is worktree.Verify; a test injects its own.
@@ -154,7 +158,7 @@ func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error
 	next = foldInfo(next, f.repair)
 	// Only a key whose transcript is gone and that staleResumeKeyClears is
 	// reset; an allocated key no start committed yet is kept.
-	if f.transcript = transcriptOf(r, v.World, next, tp); f.transcript == sessTranscriptAbsent && staleResumeKeyClears(next, tp.ResolvedProvider) {
+	if f.transcript, f.consulted, f.dir = transcriptProbeOf(r, v.World, next, tp); f.transcript == sessTranscriptAbsent && staleResumeKeyClears(next, tp.ResolvedProvider) {
 		f.reset = clearStaleResumeKeyMetadata("", nil) // its patch only
 	}
 	return f, nil
@@ -172,6 +176,10 @@ type launchPass struct {
 	undo       preWakeUndo // what the PreWake wrote, for a capacity refusal's restore (S3)
 	relaunched bool        // the PreWake found the row creating (#7570)
 	notResumed error       // why the PreWake re-derived a parked resume's kept work dir
+	// staleKeyReset is the journal line for a committed key the PreWake threw
+	// away because its transcript read absent; empty when none was. The launch
+	// Call prints it on entry, so a start the runtime refuses still says it.
+	staleKeyReset string
 }
 
 // preWakeStep is the PreWake's Decide: the ticket admitted, START-012's
@@ -226,11 +234,14 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 	launch := launchRow{w: v.World, row: next, tp: boundTemplate(tp, next), agent: ticket.launch.agent}
 	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
 	pass.undo.token, pass.relaunched = f.token, creating(v.Row)
+	if len(f.reset) > 0 {
+		pass.staleKeyReset = staleKeyReset(base.SessionKey, f.consulted, f.dir)
+	}
 	facts := effectFacts{Work: f.work}
 	if heal := v.It.Heal; heal != nil && heal.Reason == decideDeadRuntimeHeal && heal.Event != nil { // the death's record, its write folded into this one
 		facts.Events = append(facts.Events, *heal.Event)
 	}
-	if len(f.reset) > 0 && session.HasStartedManualConversation(base) { // recorded once the PreWake lands
+	if len(f.reset) > 0 && staleKeyResetIsRecorded(base) { // recorded once the PreWake lands
 		facts.Events = append(facts.Events, staleKeyConversationResetEvent(base, tp))
 	}
 	return txStep{Write: patch, Class: class, Facts: facts, Pass: pass}
@@ -320,6 +331,9 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 		in.tp, in.agent = res.TP, res.Agent
 	case res.Err != nil && c.start.stderr != nil:
 		fmt.Fprintf(c.start.stderr, "v2 start %s: resolving its template at launch: %v; launching the pass's\n", in.row.ID, res.Err) //nolint:errcheck // best-effort stderr
+	}
+	if in.staleKeyReset != "" && c.start.stderr != nil {
+		fmt.Fprintf(c.start.stderr, "v2 start %s (%s): %s\n", in.row.ID, in.row.SessionName, in.staleKeyReset) //nolint:errcheck // best-effort stderr
 	}
 	if in.notResumed != nil && c.start.stderr != nil {
 		fmt.Fprintf(c.start.stderr, "v2 start %s: not resuming in its recorded work dir: %v; starting fresh in the derived one\n", in.row.ID, in.notResumed) //nolint:errcheck // best-effort stderr

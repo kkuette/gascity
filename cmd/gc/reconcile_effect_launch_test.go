@@ -1800,6 +1800,14 @@ func podResumeCity(t *testing.T, slug string) (string, *config.City, TemplatePar
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", "")
 	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	// The declared config dir is read through podPathOnController (gascity#42).
+	// Rebase it onto an empty directory so these tests never read the host's own
+	// /workspace/.claude/projects: the declared root is then always absent, and
+	// only the translated root is consulted, as in the base behavior.
+	emptyPodView := t.TempDir()
+	prevPodPath := podPathOnController
+	podPathOnController = func(podPath string) string { return filepath.Join(emptyPodView, podPath) }
+	t.Cleanup(func() { podPathOnController = prevPodPath })
 	city := filepath.Join(t.TempDir(), "gc", "cities", "ville")
 	projects := filepath.Join(city, ".claude", "projects")
 	if slug != "" {
@@ -1851,5 +1859,125 @@ func TestPodSessionResumeProbeV2PreWake(t *testing.T) {
 	}
 	if k.meta("continuation_reset_pending") != "" || k.meta("continuation_epoch") != "5" {
 		t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
+	}
+}
+
+// Kills a v2 PreWake that clears a pod session's key because the translated
+// root names only a mount point (gascity#42, BR-004, EX-007): on a layout whose
+// config dir sits on a volume gc does not declare, the transcript the pod's
+// agent wrote is found at the declared config dir, so the committed key is
+// kept and resumed with the epoch untouched, also when the row carries the
+// work_dir of a previous installation.
+func TestPodSessionUndeclaredVolumeV2PreWake(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		rowWorkDir func(t *testing.T) string
+	}{
+		{"the transcript the pod wrote is kept", nil},
+		{"stale row work dir", staleRowWorkDir},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+			meta := []string{"session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5"}
+			if c.rowWorkDir != nil {
+				meta = append(meta, "work_dir", c.rowWorkDir(t))
+			}
+			k, leaf := launchKit(t, "asleep", meta...)
+			k.p.Clock.(*fakePlannerClock).auto = true
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg = cfg
+			row := k.p.World.Census.Rows[k.it.Key]
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			if s := k.runKind(); s.Outcome != settledLanded || len(leaf.cfgs) != 1 {
+				t.Fatalf("settlement %+v, want one landed launch", s)
+			}
+			if got := k.meta("session_key"); got != "k-1" {
+				t.Errorf("session_key = %q, want the committed key k-1 kept", got)
+			}
+			if !strings.Contains(leaf.cfgs[0].Command, "--resume k-1") {
+				t.Errorf("launch command %q, want it to resume k-1", leaf.cfgs[0].Command)
+			}
+			if k.meta("continuation_reset_pending") != "" || k.meta("continuation_epoch") != "5" {
+				t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
+			}
+		})
+	}
+}
+
+// Kills a v2 PreWake that throws a committed key without a word, also when the
+// runtime then refuses the start (gascity#42, BR-006): the launch Call prints
+// the line on entry, with the session, the key and the roots consulted, before
+// the Start that `session already exists` refuses; a kept key prints nothing.
+func TestPodSessionStaleKeyIsJournaledV2(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		declared   string
+		wantLine   bool
+		refuseName bool
+	}{
+		{"a thrown key", layoutProjectsEmpty, true, false},
+		{"a thrown key whose start is refused", layoutProjectsEmpty, true, true},
+		{"a kept key", layoutFull, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, c.declared, "")
+			k, leaf := launchKit(t, "asleep", "session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5")
+			k.p.Clock.(*fakePlannerClock).auto = true
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg = cfg
+			row := k.p.World.Census.Rows[k.it.Key]
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			var stderr bytes.Buffer
+			k.p.held.start.stderr = &stderr
+			if c.refuseName {
+				leaf.onStart = func(context.Context) { k.runtimeAs("gc-2", "theirs", nil) }
+			}
+			if s := k.runKind(); c.refuseName && s.Outcome != settledRefused {
+				t.Fatalf("settlement %+v, want the start refused", s)
+			}
+			got := stderr.String()
+			if c.wantLine {
+				for _, want := range []string{"v2 start ", "resume key k-1 judged stale", "no transcript under [", "for work dir /workspace", "starting a fresh conversation"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("stderr %q lacks %q", got, want)
+					}
+				}
+				if strings.Count(got, ".claude/projects") != 2 {
+					t.Errorf("stderr %q, want the two roots consulted", got)
+				}
+			} else if strings.Contains(got, "judged stale") {
+				t.Errorf("stderr %q says a key was judged stale, want nothing", got)
+			}
+		})
+	}
+}
+
+// Kills a v2 PreWake that starts a committed always-named conversation fresh
+// without an event (gascity#42, BR-007): its landed stale-key reset carries one
+// session.conversation_reset{reason:stale-key}; a named session of another
+// mode and a key no start committed carry none.
+func TestStaleKeyResetRecordsConversationResetOfAlwaysNamed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		meta []string
+		want int
+	}{
+		{"a committed always-named conversation", []string{"configured_named_session", "true", "configured_named_mode", "always", "session_key", "k-1", "started_config_hash", "h-1"}, 1},
+		{"a committed on-demand named conversation", []string{"configured_named_session", "true", "configured_named_mode", "on_demand", "session_key", "k-1", "started_config_hash", "h-1"}, 0},
+		{"an allocated always-named key", []string{"configured_named_session", "true", "configured_named_mode", "always", "session_key", "k-1"}, 0},
+	} {
+		stubTranscript(t, false)
+		k, _ := launchKit(t, "asleep", c.meta...)
+		k.p.Clock.(*fakePlannerClock).auto = true // the stale-key wait
+		row := k.p.World.Census.Rows[k.it.Key]
+		tp := TemplateParams{TemplateName: "worker", Command: "agent", WorkDir: t.TempDir(), ResolvedProvider: &config.ResolvedProvider{Name: "claude", SessionIDFlag: "--session-id"}}
+		k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+		s := k.runKind()
+		if s.Outcome != settledLanded {
+			t.Fatalf("%s: settlement %+v, want landed", c.name, s)
+		}
+		if got := conversationResets(t, s.Facts.Events, "gc-1", tp); got != c.want {
+			t.Errorf("%s: %d session.conversation_reset events, want %d", c.name, got, c.want)
+		}
 	}
 }

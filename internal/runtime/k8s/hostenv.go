@@ -126,9 +126,18 @@ type ConversationLocation struct {
 	// directory the agent's project name derives from.
 	AgentWorkDir string
 	// ProjectsRoot is the controller-side <config dir>/projects the agent
-	// writes its transcripts under. It is empty when the controller cannot see
-	// that directory: the config dir is pod-local, or on a volume the
-	// controller does not mount.
+	// writes its transcripts under, when the declared mounts put the config dir
+	// on the city volume. It is empty when the controller cannot see that
+	// directory: the config dir is pod-local, or on a declared volume that is
+	// not the city's.
+	//
+	// It is a translation, not an observation. A volume the mounts do not
+	// declare (an admission rule can mount one, per agent, below /workspace)
+	// is invisible here: the translation then names only that volume's mount
+	// point as the city volume shows it, where projects may be absent or
+	// empty whatever the agent wrote. A caller therefore treats a translated
+	// projects dir that does not exist as unknown, and also reads the
+	// declared config dir as the pod names it (cmd/gc probeLaunchTranscript).
 	ProjectsRoot string
 }
 
@@ -142,8 +151,10 @@ type ConversationLocation struct {
 // buildPod uses, so the pod spec and the controller's probe cannot disagree.
 // The city volume mounted at /workspace is the controller's own city, so a
 // config dir that volume holds translates exactly to the same place under
-// ctrlCity. A config dir held by another volume nested below /workspace is not
-// the controller's city, so it names no root (ProjectsRoot stays empty). env is the launch environment (LINUX_USERNAME), operatorEnv the
+// ctrlCity. A config dir held by another declared volume nested below
+// /workspace is not the controller's city, so it names no root (ProjectsRoot
+// stays empty); a volume nested below it that the mounts do not declare cannot
+// be told apart from the city volume here (see ProjectsRoot). env is the launch environment (LINUX_USERNAME), operatorEnv the
 // operator-declared one (CLAUDE_CONFIG_DIR), mounts the resolved volume mounts.
 func ControllerConversationLocation(ctrlCity, workDir string, env, operatorEnv map[string]string, mounts []runtime.K8sVolumeMount) (ConversationLocation, bool) {
 	ctrlCity = strings.TrimSpace(ctrlCity)

@@ -337,7 +337,7 @@ const (
 	// envelope's Subject carries the session name.
 	SessionColdStartTimeout = "session.cold_start_timeout"
 	// SessionConversationReset fires when the reconciler resets a committed
-	// manual conversation, so that its next start is a fresh conversation
+	// manual or always-named conversation, so that its next start is a fresh conversation
 	// rather than a resume. The payload's reason names the cause: stale-key,
 	// the keyed transcript a resume needs is gone. Emitted once per reset by
 	// the start path (legacy prepare, v2 PreWake); the envelope's Subject is
