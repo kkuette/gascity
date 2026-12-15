@@ -31,6 +31,15 @@ type HostCapabilities struct {
 	// PreStart commands on the controller host before launching the agent,
 	// failing the start when one fails.
 	RunsHostPreStart bool
+	// SharesCityVolume is true when the session reads the controller's city
+	// directory through a volume it shares with the controller, mounted at a
+	// projected path (the city root appears at /workspace in a pod). Files
+	// the controller writes under a scope root inside the city directory are
+	// what the agent reads there; paths outside it (a pack cache, a rig kept
+	// elsewhere) are not visible, and absolute paths differ, so a link into
+	// them dangles. It is distinct from SharesHostFilesystem (same paths on
+	// the same host) and from RunsHostPreStart, and its zero value is false.
+	SharesCityVolume bool
 }
 
 // ProviderCapabilities describes what a runtime provider can report.
