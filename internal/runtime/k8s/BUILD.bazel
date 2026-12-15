@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "k8s",
     srcs = [
+        "city_volume.go",
         "cutover.go",
         "exec.go",
         "hostenv.go",
@@ -47,6 +48,7 @@ go_test(
     name = "k8s_test",
     srcs = [
         "beads_script_test.go",
+        "city_volume_test.go",
         "claude_config_dir_test.go",
         "client_rate_limit_test.go",
         "controller_script_test.go",
