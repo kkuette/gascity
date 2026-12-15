@@ -62,6 +62,8 @@ type ProxiedBackupCoverageCheck struct {
 	deadline time.Duration
 	maxAge   time.Duration
 	now      func() time.Time
+	// backupMode is the city's [dolt] backup owner; "" behaves as "managed".
+	backupMode string
 }
 
 type proxiedBackupScope struct {
@@ -94,14 +96,15 @@ func NewProxiedBackupCoverageCheckForConfig(cityPath string, cfg *config.City, c
 		return nil
 	}
 	return &ProxiedBackupCoverageCheck{
-		cityPath:  cityPath,
-		scopes:    scopes,
-		bdBin:     bdBin,
-		proxyLive: proxiedScopeProxyLive,
-		status:    readBdBackupStatus,
-		deadline:  proxiedBackupCoverageDeadline,
-		maxAge:    defaultBackupFreshnessMaxAge,
-		now:       time.Now,
+		cityPath:   cityPath,
+		scopes:     scopes,
+		bdBin:      bdBin,
+		proxyLive:  proxiedScopeProxyLive,
+		status:     readBdBackupStatus,
+		deadline:   proxiedBackupCoverageDeadline,
+		maxAge:     defaultBackupFreshnessMaxAge,
+		now:        time.Now,
+		backupMode: doltBackupModeForConfig(cfg, cfgErr),
 	}
 }
 
@@ -151,6 +154,9 @@ type proxiedBackupAnswer struct {
 // Run asks bd for the backup status of each proxied scope whose proxy is
 // already running, and reports the result.
 func (c *ProxiedBackupCoverageCheck) Run(cc *CheckContext) *CheckResult {
+	if c.backupMode == config.DoltBackupExternal {
+		return externalDoltBackupResult(c.Name())
+	}
 	now := c.now()
 	var live []proxiedBackupScope
 	var notRunning []string
