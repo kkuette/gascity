@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -818,6 +819,97 @@ func TestClientKillSession(t *testing.T) {
 	}
 	if gotPath != "/v0/city/alpha/session/sess-123/kill" {
 		t.Errorf("path = %q, want /v0/city/alpha/session/sess-123/kill", gotPath)
+	}
+}
+
+// TestClientSessionLifecycleMethods covers the session wake, reset and kill
+// methods: each posts to its existing route with the anti-CSRF header, sends
+// an Idempotency-Key only when asked, and keeps a 409's detail in its error.
+func TestClientSessionLifecycleMethods(t *testing.T) {
+	type seen struct{ method, path, query, xgc, key string }
+	var (
+		mu   sync.Mutex
+		last seen
+	)
+	ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		last = seen{
+			method: r.Method,
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			xgc:    r.Header.Get("X-GC-Request"),
+			key:    r.Header.Get("Idempotency-Key"),
+		}
+		mu.Unlock()
+		if strings.Contains(r.URL.Path, "/sess-conflict/") {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				"title":  "Conflict",
+				"status": http.StatusConflict,
+				"detail": "conflict: session is held by an operator",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "id": "sess-a"}) //nolint:errcheck
+	})))
+	defer ts.Close()
+
+	c := NewCityScopedClient(ts.URL, "pod-city")
+	calls := []struct {
+		name      string
+		call      func(id string) error
+		route     string
+		wantQuery string
+		wantKey   string
+	}{
+		{"wake", func(id string) error { return c.WakeSessionWithKey(id, "") }, "wake", "", ""},
+		{"wake with key", func(id string) error { return c.WakeSessionWithKey(id, "k-1") }, "wake", "", "k-1"},
+		{"reset", func(id string) error { return c.ResetSessionWithKey(id, "") }, "reset", "", ""},
+		{"reset with key", func(id string) error { return c.ResetSessionWithKey(id, "k-2") }, "reset", "", "k-2"},
+		{"kill", func(id string) error { return c.KillSessionWithOptions(id, false, "") }, "kill", "", ""},
+		{"kill forced", func(id string) error { return c.KillSessionWithOptions(id, true, "") }, "kill", "force=true", ""},
+		{"kill forced with key", func(id string) error { return c.KillSessionWithOptions(id, true, "k-3") }, "kill", "force=true", "k-3"},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call("sess-a"); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			mu.Lock()
+			got := last
+			mu.Unlock()
+			want := seen{
+				method: http.MethodPost,
+				path:   "/v0/city/pod-city/session/sess-a/" + tc.route,
+				query:  tc.wantQuery,
+				xgc:    "true",
+				key:    tc.wantKey,
+			}
+			if got != want {
+				t.Errorf("request = %+v, want %+v", got, want)
+			}
+
+			err := tc.call("sess-conflict")
+			if err == nil || !strings.Contains(err.Error(), "session is held by an operator") {
+				t.Errorf("409 error = %v, want one carrying the server's detail", err)
+			}
+			if IsConnError(err) {
+				t.Errorf("IsConnError = true for a 409: %v", err)
+			}
+		})
+	}
+
+	// KillSession is unchanged: a plain kill, no force.
+	if err := c.KillSession("sess-a"); err != nil {
+		t.Fatalf("KillSession: %v", err)
+	}
+	mu.Lock()
+	got := last
+	mu.Unlock()
+	if got.path != "/v0/city/pod-city/session/sess-a/kill" || got.query != "" {
+		t.Errorf("KillSession request = %+v, want a plain kill", got)
 	}
 }
 

@@ -1845,7 +1845,7 @@ calls = 1
 [[count]]
 path = "internal/api/client_test.go"
 resource = "http_test_server"
-calls = 74
+calls = 75
 
 [[count]]
 path = "internal/api/client_waits_test.go"

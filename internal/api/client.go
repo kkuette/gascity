@@ -1623,10 +1623,59 @@ func (c *Client) postRigAction(name, action string) error {
 
 // KillSession force-kills a session via POST /v0/session/{id}/kill.
 func (c *Client) KillSession(id string) error {
+	return c.KillSessionWithOptions(id, false, "")
+}
+
+// KillSessionWithOptions is KillSession with the route's own options: force
+// asks the server to kill past live background subagents or a hung holder of
+// the session's runtime lease (as gc session kill --force does), and a
+// non-empty key is sent as the request's Idempotency-Key. KillSession is the
+// call with neither.
+func (c *Client) KillSessionWithOptions(id string, force bool, key string) error {
 	if err := c.requireCityScope(); err != nil {
 		return err
 	}
-	resp, err := c.cw.PostV0CityByCityNameSessionByIdKillWithResponse(context.Background(), c.cityName, id, nil)
+	params := &genclient.PostV0CityByCityNameSessionByIdKillParams{XGCRequest: "true"}
+	if force {
+		params.Force = &force
+	}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdKillWithResponse(context.Background(), c.cityName, id, params)
+	return checkMutation(resp, err)
+}
+
+// WakeSessionWithKey wakes a session via POST /v0/city/{cityName}/session/{id}/wake,
+// the route behind gc session wake. A non-empty key is sent as the request's
+// Idempotency-Key. A refusal (409, e.g. a session the controller will not
+// wake) keeps the server's detail in the error.
+func (c *Client) WakeSessionWithKey(id, key string) error {
+	if err := c.requireCityScope(); err != nil {
+		return err
+	}
+	params := &genclient.PostV0CityByCityNameSessionByIdWakeParams{XGCRequest: "true"}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdWakeWithResponse(context.Background(), c.cityName, id, params)
+	return checkMutation(resp, err)
+}
+
+// ResetSessionWithKey records a fresh restart of a session via
+// POST /v0/city/{cityName}/session/{id}/reset, the route behind gc session
+// reset. A non-empty key is sent as the request's Idempotency-Key, so a retry
+// under the same key is answered from the first request instead of resetting
+// again.
+func (c *Client) ResetSessionWithKey(id, key string) error {
+	if err := c.requireCityScope(); err != nil {
+		return err
+	}
+	params := &genclient.PostV0CityByCityNameSessionByIdResetParams{XGCRequest: "true"}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdResetWithResponse(context.Background(), c.cityName, id, params)
 	return checkMutation(resp, err)
 }
 
