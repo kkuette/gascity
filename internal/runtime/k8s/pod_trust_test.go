@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -22,15 +24,7 @@ import (
 // for ga-61pa5gih.6. Only the assigned pod workspace may become trusted.
 func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 	run := func(f podTrustFixture, args []string, dir string, requireTrust bool) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c"}, args...)...)
-		cmd.Dir = dir
-		cmd.Env = append(append([]string(nil), f.environment...),
-			"K8S_TRUST_PROBE=1", "K8S_TRUST_BINARY="+os.Args[0],
-			"K8S_EXPECTED_WORKDIR="+f.workDir, fmt.Sprintf("K8S_REQUIRE_TRUST=%d", boolInt(requireTrust)))
-		output, err := cmd.CombinedOutput()
-		return string(output), err
+		return runPodTrustFixture(f, args, dir, requireTrust)
 	}
 	for _, tc := range []struct {
 		name, rel                  string
@@ -92,7 +86,20 @@ func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 
 type podTrustRunner func(podTrustFixture, []string, string, bool) (string, error)
 
-func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, optOut bool) {
+func runPodTrustFixture(f podTrustFixture, args []string, dir string, requireTrust bool) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(append([]string(nil), f.environment...),
+		"K8S_TRUST_PROBE=1", "K8S_TRUST_BINARY="+os.Args[0],
+		"K8S_EXPECTED_WORKDIR="+f.workDir, fmt.Sprintf("K8S_REQUIRE_TRUST=%d", boolInt(requireTrust)))
+	cmd.Env = append(cmd.Env, f.extraEnv...)
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
+func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, optOut bool, expectAutoupdater ...string) {
 	t.Helper()
 	fixture := newPodTrustFixture(t, "rigs/team", true)
 	before, err := os.ReadFile(fixture.statePath)
@@ -114,6 +121,9 @@ func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, 
 	}
 	fixture.bindContainerEnv(t, pod.Spec.Containers[0].Env)
 	fixture.releaseStoreGate(t, pod)
+	if len(expectAutoupdater) > 0 {
+		fixture.extraEnv = append(fixture.extraEnv, "K8S_EXPECT_AUTOUPDATER="+expectAutoupdater[0])
+	}
 	args := append([]string(nil), pod.Spec.Containers[0].Args...)
 	args[0] = fixture.remap(args[0])
 	if out, err := run(fixture, args, fixture.workspace, false); err != nil {
@@ -132,10 +142,18 @@ func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, 
 // carry the trust record; $HOME/.claude/.claude.json is not read.
 func checkPodTrustDynamicUser(t *testing.T, run podTrustRunner) {
 	t.Helper()
+	checkPodTrustDynamicUserWithAutoupdater(t, run, "")
+}
+
+func checkPodTrustDynamicUserWithAutoupdater(t *testing.T, run podTrustRunner, expectAutoupdater string) {
+	t.Helper()
 	fixture := newPodTrustFixture(t, "rigs/team", true)
 	fixture.statePath = filepath.Join(fixture.home, ".claude.json")
 	if err := os.Remove(filepath.Join(fixture.home, ".claude", ".claude.json")); err != nil {
 		t.Fatal(err)
+	}
+	if expectAutoupdater != "" {
+		fixture.extraEnv = append(fixture.extraEnv, "K8S_EXPECT_AUTOUPDATER="+expectAutoupdater)
 	}
 	data, err := json.Marshal(fixture.original)
 	if err != nil {
@@ -153,6 +171,7 @@ if [ "$1" != "-" ] || [ "$2" != "gcagent" ] || [ "$3" != "-c" ]; then
 fi
 exec env -i HOME="$HOME" PATH="$PATH" K8S_TRUST_PROBE="$K8S_TRUST_PROBE" K8S_TRUST_BINARY="$K8S_TRUST_BINARY" \
 	K8S_EXPECTED_WORKDIR="$K8S_EXPECTED_WORKDIR" K8S_REQUIRE_TRUST="$K8S_REQUIRE_TRUST" K8S_SU_WORKDIR="$K8S_SU_WORKDIR" \
+	${K8S_EXPECT_AUTOUPDATER:+K8S_EXPECT_AUTOUPDATER=$K8S_EXPECT_AUTOUPDATER} \
 	/bin/sh -c 'cd() { command cd "$K8S_SU_WORKDIR"; }; eval "$1"' sh "$4"
 `,
 	} {
@@ -227,6 +246,10 @@ func TestPodTrustProbe(_ *testing.T) {
 			os.Exit(42)
 		}
 	}
+	if expected, ok := os.LookupEnv("K8S_EXPECT_AUTOUPDATER"); ok && os.Getenv("DISABLE_AUTOUPDATER") != expected {
+		fmt.Println("unexpected DISABLE_AUTOUPDATER")
+		os.Exit(44)
+	}
 	fmt.Println("provider ready")
 	os.Exit(0)
 }
@@ -236,6 +259,7 @@ type podTrustFixture struct {
 	workspace, workDir, home, secret, bin, markers, statePath, credentials string
 	original                                                               map[string]any
 	environment                                                            []string
+	extraEnv                                                               []string
 }
 
 func newPodTrustFixture(t *testing.T, rel string, existing bool) podTrustFixture {
@@ -392,8 +416,323 @@ func (f podTrustFixture) assertPreserved(t *testing.T) {
 	}
 }
 
+func claudeStateConfig(fixture podTrustFixture) runtime.Config {
+	return runtime.Config{Command: "claude", WorkDir: "/controller-city/rigs/team", Env: map[string]string{
+		"GC_CITY": "/controller-city", "GC_AGENT": "test-worker", "HOME": fixture.home,
+	}, ProcessNames: []string{"claude"}}
+}
+
+func runPodClaudeStateFixture(t *testing.T, fixture podTrustFixture, cfg runtime.Config, requireTrust bool, extraEnv ...string) (string, error) {
+	t.Helper()
+	p := newProviderWithOps(newFakeK8sOps())
+	p.prebaked = true
+	pod, err := buildPod("claude-state-test", cfg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.bindContainerEnv(t, pod.Spec.Containers[0].Env)
+	fixture.releaseStoreGate(t, pod)
+	fixture.extraEnv = append(fixture.extraEnv, extraEnv...)
+	args := append([]string(nil), pod.Spec.Containers[0].Args...)
+	args[0] = fixture.remap(args[0])
+	return runPodTrustFixture(fixture, args, fixture.workspace, requireTrust)
+}
+
+func readClaudeStateFile(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading Claude state %s: %v", path, err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("decoding Claude state %s: %v", path, err)
+	}
+	return state
+}
+
+func writeClaudeStateFile(t *testing.T, path string, state map[string]any, mode os.FileMode) []byte {
+	t.Helper()
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// TestPodClaudeStateDefaults runs the real pod entrypoint for a Claude pod
+// whose credentials Secret carries only .credentials.json and whose config
+// directory is empty: gc fills the unattended defaults and the provider sees
+// the autoupdater disabled.
+func TestPodClaudeStateDefaults(t *testing.T) {
+	fixture := newPodTrustFixture(t, "rigs/team", false)
+	out, err := runPodClaudeStateFixture(t, fixture, claudeStateConfig(fixture), true, "K8S_EXPECT_AUTOUPDATER=1")
+	if err != nil {
+		t.Fatalf("launch: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "provider ready") {
+		t.Fatalf("provider never ran:\n%s", out)
+	}
+	state := readClaudeStateFile(t, fixture.statePath)
+	if state["hasCompletedOnboarding"] != true {
+		t.Errorf("hasCompletedOnboarding = %v, want true", state["hasCompletedOnboarding"])
+	}
+	if state["theme"] != "dark" {
+		t.Errorf("theme = %v, want dark", state["theme"])
+	}
+	if state["bypassPermissionsModeAccepted"] != true {
+		t.Errorf("bypassPermissionsModeAccepted = %v, want true", state["bypassPermissionsModeAccepted"])
+	}
+	projects, _ := state["projects"].(map[string]any)
+	project, _ := projects[fixture.workDir].(map[string]any)
+	if project["hasTrustDialogAccepted"] != true {
+		t.Errorf("projects[%s].hasTrustDialogAccepted = %v, want true", fixture.workDir, project["hasTrustDialogAccepted"])
+	}
+	info, err := os.Stat(fixture.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("state mode = %o, want 600", info.Mode().Perm())
+	}
+	fixture.assertPreserved(t)
+}
+
+// TestPodClaudeStateKeepsExistingValues checks the defaults only fill absent
+// keys: present values (including false, empty string and null) and unrelated
+// projects stay, and the existing file mode is kept.
+func TestPodClaudeStateKeepsExistingValues(t *testing.T) {
+	t.Run("keeps present values and fills missing defaults", func(t *testing.T) {
+		fixture := newPodTrustFixture(t, "rigs/team", true)
+		state := readClaudeStateFile(t, fixture.statePath)
+		state["hasCompletedOnboarding"] = false
+		state["custom"] = "keep"
+		writeClaudeStateFile(t, fixture.statePath, state, 0o640)
+		out, err := runPodClaudeStateFixture(t, fixture, claudeStateConfig(fixture), true, "K8S_EXPECT_AUTOUPDATER=1")
+		if err != nil {
+			t.Fatalf("launch: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "provider ready") {
+			t.Fatalf("provider never ran:\n%s", out)
+		}
+		after := readClaudeStateFile(t, fixture.statePath)
+		if after["theme"] != "keep" {
+			t.Errorf("theme = %v, want keep", after["theme"])
+		}
+		if got, ok := after["hasCompletedOnboarding"]; !ok || got != false {
+			t.Errorf("hasCompletedOnboarding = %v (present %v), want false", got, ok)
+		}
+		if after["bypassPermissionsModeAccepted"] != true {
+			t.Errorf("bypassPermissionsModeAccepted = %v, want true", after["bypassPermissionsModeAccepted"])
+		}
+		if after["custom"] != "keep" {
+			t.Errorf("custom = %v, want keep", after["custom"])
+		}
+		projects, _ := after["projects"].(map[string]any)
+		project, _ := projects[fixture.workDir].(map[string]any)
+		if project["hasTrustDialogAccepted"] != true {
+			t.Errorf("projects[%s].hasTrustDialogAccepted = %v, want true", fixture.workDir, project["hasTrustDialogAccepted"])
+		}
+		if project["customSetting"] != "assigned-keep" {
+			t.Errorf("projects[%s].customSetting = %v, want assigned-keep", fixture.workDir, project["customSetting"])
+		}
+		wantOutside := fixture.original["projects"].(map[string]any)["/outside/keep"]
+		if !reflect.DeepEqual(projects["/outside/keep"], wantOutside) {
+			t.Errorf("unrelated project changed: got %v, want %v", projects["/outside/keep"], wantOutside)
+		}
+		info, err := os.Stat(fixture.statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o640 {
+			t.Errorf("state mode = %o, want 640", info.Mode().Perm())
+		}
+		fixture.assertPreserved(t)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		theme any
+		want  any
+	}{
+		{"adds dark theme when absent", nil, "dark"},
+		{"keeps empty theme", "", ""},
+		{"keeps null theme", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPodTrustFixture(t, "rigs/team", true)
+			state := map[string]any{
+				"projects": map[string]any{
+					fixture.workDir: map[string]any{"hasTrustDialogAccepted": false, "customSetting": "assigned-keep"},
+				},
+			}
+			if tc.name != "adds dark theme when absent" {
+				state["theme"] = tc.theme
+			}
+			writeClaudeStateFile(t, fixture.statePath, state, 0o600)
+			out, err := runPodClaudeStateFixture(t, fixture, claudeStateConfig(fixture), true)
+			if err != nil {
+				t.Fatalf("launch: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "provider ready") {
+				t.Fatalf("provider never ran:\n%s", out)
+			}
+			after := readClaudeStateFile(t, fixture.statePath)
+			got, ok := after["theme"]
+			if !ok || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("theme = %v (present %v), want %v", got, ok, tc.want)
+			}
+			if after["hasCompletedOnboarding"] != true {
+				t.Errorf("hasCompletedOnboarding = %v, want true", after["hasCompletedOnboarding"])
+			}
+			if after["bypassPermissionsModeAccepted"] != true {
+				t.Errorf("bypassPermissionsModeAccepted = %v, want true", after["bypassPermissionsModeAccepted"])
+			}
+		})
+	}
+}
+
+// TestPodClaudeStateIdempotentSecondLaunch checks a second real launch on an
+// unchanged config directory leaves the state file untouched: same bytes,
+// mode, inode and mtime, no temporary file and no new gc: line.
+func TestPodClaudeStateIdempotentSecondLaunch(t *testing.T) {
+	fixture := newPodTrustFixture(t, "rigs/team", false)
+	cfg := claudeStateConfig(fixture)
+	out, err := runPodClaudeStateFixture(t, fixture, cfg, true)
+	if err != nil {
+		t.Fatalf("first launch: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "provider ready") {
+		t.Fatalf("first launch never reached the provider:\n%s", out)
+	}
+	first, err := os.ReadFile(fixture.statePath)
+	if err != nil {
+		t.Fatalf("first launch did not write Claude state: %v\n%s", err, out)
+	}
+	before, err := os.Lstat(fixture.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	out, err = runPodClaudeStateFixture(t, fixture, cfg, true)
+	if err != nil {
+		t.Fatalf("second launch: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "provider ready") {
+		t.Fatalf("second launch never reached the provider:\n%s", out)
+	}
+	if strings.Contains(out, "gc:") {
+		t.Errorf("second launch logged a gc: line:\n%s", out)
+	}
+	second, err := os.ReadFile(fixture.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Errorf("second launch changed state content:\nfirst:  %s\nsecond: %s", first, second)
+	}
+	after, err := os.Lstat(fixture.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode() != after.Mode() {
+		t.Errorf("mode changed: %v -> %v", before.Mode(), after.Mode())
+	}
+	if !os.SameFile(before, after) {
+		t.Error("second launch replaced the state file (inode changed)")
+	}
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Errorf("mtime changed: %v -> %v", before.ModTime(), after.ModTime())
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(fixture.statePath), ".claude.json.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Errorf("temporary files left in config dir: %v", matches)
+	}
+}
+
+// TestPodClaudeStateFailureWarnsWithoutBlocking checks a failing jq warns on
+// stderr without blocking the provider, without changing the existing file,
+// without leaving a temporary file and without printing state content.
+func TestPodClaudeStateFailureWarnsWithoutBlocking(t *testing.T) {
+	fixture := newPodTrustFixture(t, "rigs/team", true)
+	state := readClaudeStateFile(t, fixture.statePath)
+	const sentinel = "state-content-must-not-be-printed"
+	state["custom"] = sentinel
+	before := writeClaudeStateFile(t, fixture.statePath, state, 0o600)
+	if err := os.WriteFile(filepath.Join(fixture.bin, "jq"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runPodClaudeStateFixture(t, fixture, claudeStateConfig(fixture), false)
+	if err != nil {
+		t.Fatalf("provider was blocked: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "provider ready") {
+		t.Fatalf("provider never ran:\n%s", out)
+	}
+	want := "gc: could not prepare Claude state in " + fixture.statePath
+	if !strings.Contains(out, want) {
+		t.Errorf("output does not contain %q:\n%s", want, out)
+	}
+	after, err := os.ReadFile(fixture.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("existing state changed:\nbefore: %s\nafter:  %s", before, after)
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(fixture.statePath), ".claude.json.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Errorf("temporary files left in config dir: %v", matches)
+	}
+	if strings.Contains(out, sentinel) {
+		t.Errorf("state content appeared in output:\n%s", out)
+	}
+}
+
+// TestPodClaudeDisableAutoupdater checks DISABLE_AUTOUPDATER=1 reaches every
+// Claude pod process (image user, dynamic user under su -, and the opt-out
+// case without writing state) and never reaches a non-Claude pod.
+func TestPodClaudeDisableAutoupdater(t *testing.T) {
+	run := podTrustRunner(runPodTrustFixture)
+	t.Run("image user process", func(t *testing.T) {
+		fixture := newPodTrustFixture(t, "rigs/team", true)
+		out, err := runPodClaudeStateFixture(t, fixture, claudeStateConfig(fixture), true, "K8S_EXPECT_AUTOUPDATER=1")
+		if err != nil {
+			t.Fatalf("launch: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "provider ready") {
+			t.Fatalf("provider never ran:\n%s", out)
+		}
+	})
+	t.Run("dynamic user login shell", func(t *testing.T) {
+		checkPodTrustDynamicUserWithAutoupdater(t, run, "1")
+	})
+	t.Run("non-Claude pod", func(t *testing.T) {
+		checkPodUnpreparedLaunch(t, run, "codex", false, "")
+		cfg := runtime.Config{Command: "codex", WorkDir: "/controller-city/rigs/team", Env: map[string]string{"GC_CITY": "/controller-city"}}
+		if script := buildAgentLaunchCommand(cfg, "tmux new-session -d -s main", true, ""); strings.Contains(script, "DISABLE_AUTOUPDATER") {
+			t.Fatalf("non-Claude launch command exports DISABLE_AUTOUPDATER:\n%s", script)
+		}
+	})
+	t.Run("Claude opt-out", func(t *testing.T) {
+		checkPodUnpreparedLaunch(t, run, "claude", true, "1")
+	})
+}
+
 // TestClaudeTrustPrepHasNoSingleQuote keeps claudeTrustPrep safe inside the
-// single-quoted printf argument of agentLaunchFileWriteTrusted.
+// single-quoted printf argument of the launch file write.
 func TestClaudeTrustPrepHasNoSingleQuote(t *testing.T) {
 	if strings.Contains(claudeTrustPrep, "'") {
 		t.Fatal("claudeTrustPrep must not contain a single quote")

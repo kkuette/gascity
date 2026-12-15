@@ -44,28 +44,46 @@ const (
 	// launching user's home directory and leaves its path in $f.
 	agentLaunchFileWrite = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf 'exec %s\n' "$CMD" > "$f" && chmod 0700 "$f"`
 
-	// agentLaunchFileWriteTrusted is agentLaunchFileWrite with claudeTrustPrep
-	// written ahead of the exec, so the launcher marks its own working
-	// directory trusted immediately before it starts the provider.
-	agentLaunchFileWriteTrusted = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf '%s\nexec %s\n' '` + claudeTrustPrep + `' "$CMD" > "$f" && chmod 0700 "$f"`
-
 	// claudeTrustPrep records the current directory as trusted in Claude's
-	// state file, so the first-run trust dialog (whose default answer exits the
-	// session) never appears for the pod work directory. It runs inside the
-	// launcher, so it sees the provider's own user, HOME, CLAUDE_CONFIG_DIR and
-	// working directory, and it also covers a respawn. Claude keeps its state
-	// in $CLAUDE_CONFIG_DIR/.claude.json, or in $HOME/.claude.json (beside the
+	// state file and fills the unattended-agent defaults there, so the
+	// first-run trust dialog (whose default answer exits the session),
+	// onboarding, theme picker and bypass-permissions confirmation never
+	// appear for a pod. It runs inside the launcher, so it sees the provider's
+	// own user, HOME, CLAUDE_CONFIG_DIR and working directory, and it also
+	// covers a respawn. Claude keeps its state in
+	// $CLAUDE_CONFIG_DIR/.claude.json, or in $HOME/.claude.json (beside the
 	// .claude directory, not inside it) when that variable is unset, as it is
-	// under su -, which clears the container environment. Only the entry for
-	// the current directory is set; the rest of the file keeps its content and
-	// mode.
+	// under su -, which clears the container environment. A default is only
+	// written when its key is absent, so false, null, an empty string or any
+	// other existing value stays; only the entry for the current directory is
+	// trusted, and the rest of the file keeps its content and mode. The jq
+	// output is compared with the file: an identical rendering removes the
+	// temporary and leaves the file, its inode and its mtime untouched.
 	// The text holds no single quote, so it can sit inside a single-quoted
 	// printf argument. A failure warns and still launches the provider.
 	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME}"; s="$d/.claude.json"; ` +
 		`mkdir -p "$d" && { [ -s "$s" ] || (umask 077; echo "{}" > "$s"); } && t=$(mktemp "$d/.claude.json.XXXXXX") && ` +
-		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true" "$s" > "$t" && ` +
-		`{ chmod --reference="$s" "$t"; mv -f "$t" "$s"; } || { rm -f "$t"; echo "gc: could not pre-trust $PWD in $s" >&2; }`
+		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true | if has(\"hasCompletedOnboarding\") then . else .hasCompletedOnboarding = true end | if has(\"theme\") then . else .theme = \"dark\" end | if has(\"bypassPermissionsModeAccepted\") then . else .bypassPermissionsModeAccepted = true end" "$s" > "$t" && ` +
+		`{ chmod --reference="$s" "$t"; if cmp -s "$t" "$s"; then rm -f "$t"; else mv -f "$t" "$s"; fi; } || ` +
+		`{ rm -f "$t"; echo "gc: could not prepare Claude state in $s" >&2; }`
 )
+
+// agentLaunchFileWriteFor returns the shell that writes the launcher script
+// for cfg. A Claude pod exports DISABLE_AUTOUPDATER=1 ahead of the exec (the
+// autoupdater must not run inside a pod), and, unless startup dialog handling
+// is opted out, runs claudeTrustPrep first. Other providers keep the plain
+// launcher. The multi-line body is shell-quoted as one printf argument, so
+// the printf format never interprets its content.
+func agentLaunchFileWriteFor(cfg runtime.Config) string {
+	if !podRunsClaude(cfg) {
+		return agentLaunchFileWrite
+	}
+	lines := "export DISABLE_AUTOUPDATER=1"
+	if podPreTrustsClaude(cfg) {
+		lines += "\n" + claudeTrustPrep
+	}
+	return fmt.Sprintf(`f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf '%%s\nexec %%s\n' %s "$CMD" > "$f" && chmod 0700 "$f"`, shellquote.Quote(lines))
+}
 
 func controllerCityPath(cfgEnv map[string]string) string {
 	ctrlCity := strings.TrimSpace(cfgEnv["GC_CITY"])
@@ -207,10 +225,7 @@ func agentCommandShellArgs(script string, cfg runtime.Config) []string {
 // record it writes before respawn. tmuxCommand is a fixed command selected by
 // the caller.
 func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suExports string) string {
-	launchFileWrite := agentLaunchFileWrite
-	if podPreTrustsClaude(cfg) {
-		launchFileWrite = agentLaunchFileWriteTrusted
-	}
+	launchFileWrite := agentLaunchFileWriteFor(cfg)
 	keepAliveSuffix := ""
 	if keepAlive {
 		keepAliveSuffix = " && sleep infinity"
@@ -233,18 +248,21 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 	)
 }
 
-// podPreTrustsClaude reports whether the launcher should pre-trust the pod
-// work directory in Claude's state file: the command is Claude (by resolved
-// provider or executable name) and startup dialog handling is not opted out.
-func podPreTrustsClaude(cfg runtime.Config) bool {
-	if !runtime.ShouldAcceptStartupDialogs(cfg) {
-		return false
-	}
+// podRunsClaude reports whether the pod's agent process is Claude, by
+// resolved provider or executable name, regardless of startup dialog policy.
+func podRunsClaude(cfg runtime.Config) bool {
 	if cfg.ProviderName == "claude" {
 		return true
 	}
 	args := shellquote.Split(cfg.Command)
 	return len(args) > 0 && filepath.Base(args[0]) == "claude"
+}
+
+// podPreTrustsClaude reports whether the launcher should prepare Claude's
+// state file: the process is Claude (podRunsClaude) and startup dialog
+// handling is not opted out.
+func podPreTrustsClaude(cfg runtime.Config) bool {
+	return runtime.ShouldAcceptStartupDialogs(cfg) && podRunsClaude(cfg)
 }
 
 // podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR,
