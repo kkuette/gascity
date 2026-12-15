@@ -10749,3 +10749,329 @@ func TestPodSessionResumeProbeNonClaudeKeyedProvider(t *testing.T) {
 		})
 	}
 }
+
+// The layouts below name what the supervisor sees at the two places a pod
+// session's transcripts can be looked for (gascity#42): the translated root,
+// which is the supervisor's own city path plus the pod's config dir, and the
+// declared root, the pod's config dir read as the pod names it.
+const (
+	// layoutProjectsEmpty: the projects dir exists and holds nothing (the
+	// mount point of a volume the supervisor's city does not hold, created at
+	// install time).
+	layoutProjectsEmpty = "projects empty"
+	// layoutAbsent: nothing exists at the root.
+	layoutAbsent = "absent"
+	// layoutBareMount: the translated root's mount point exists with no
+	// .claude/projects under it.
+	layoutBareMount = "bare mount"
+	// layoutFull: the declared root holds the transcript of key k-1 under the
+	// project of the pod's /workspace.
+	layoutFull = "full"
+	// layoutFullRowProject: the declared root holds k-1 only under the project
+	// name a stale row work dir derives, never under the pod's.
+	layoutFullRowProject = "full under the row's project"
+)
+
+// staleRowWorkDir is the work_dir a session row can carry from a previous
+// installation: an absolute path outside the supervisor's city.
+func staleRowWorkDir(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "previous-install", "ville")
+}
+
+// podUndeclaredVolumeCity builds the layout of a pod session whose config dir
+// is on a volume gc does not know (gascity#42): a supervisor city at
+// <tmp>/gc/cities/ville, one declared mount (the city volume at /workspace),
+// an agent declaring work_dir /workspace and CLAUDE_CONFIG_DIR
+// /workspace/.home/agent/.claude, and podPathOnController rebasing the pod's
+// /workspace onto <tmp>/podview, where the declared root is read. Roots are
+// real directories; nothing about the probe is simulated. rowWorkDir, when
+// set, is the stale project dir the full-under-the-row layout derives its
+// project name from.
+func podUndeclaredVolumeCity(t *testing.T, translated, declared, rowWorkDir string) (string, *config.City, TemplateParams) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	t.Setenv("GC_SESSION", "")
+	tmp := t.TempDir()
+	city := filepath.Join(tmp, "gc", "cities", "ville")
+	podview := filepath.Join(tmp, "podview")
+	if err := os.MkdirAll(city, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(city, ".home", "agent")
+	switch translated {
+	case layoutProjectsEmpty:
+		if err := os.MkdirAll(filepath.Join(home, ".claude", "projects"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	case layoutBareMount:
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	case layoutAbsent:
+	default:
+		t.Fatalf("unknown translated layout %q", translated)
+	}
+	declaredProjects := filepath.Join(podview, ".home", "agent", ".claude", "projects")
+	writeKey := func(slug string) {
+		dir := filepath.Join(declaredProjects, slug)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "k-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switch declared {
+	case layoutFull:
+		writeKey("-workspace")
+	case layoutFullRowProject:
+		writeKey(sessionlog.ProjectSlug(rowWorkDir))
+	case layoutProjectsEmpty:
+		if err := os.MkdirAll(declaredProjects, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	case layoutAbsent:
+	default:
+		t.Fatalf("unknown declared layout %q", declared)
+	}
+	prev := podPathOnController
+	podPathOnController = func(podPath string) string {
+		if rest, ok := strings.CutPrefix(podPath, "/workspace"); ok {
+			return filepath.Join(podview, rest)
+		}
+		return podPath
+	}
+	t.Cleanup(func() { podPathOnController = prev })
+	cfg := &config.City{Session: config.SessionConfig{
+		Provider: "k8s",
+		K8s:      config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}},
+	}}
+	tp := TemplateParams{
+		TemplateName: "worker", SessionName: "worker", Command: "agent", WorkDir: "/workspace",
+		OperatorEnv:              map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.home/agent/.claude"},
+		EffectiveSessionProvider: "k8s",
+		ResolvedProvider:         claudeResumeProvider(),
+	}
+	return city, cfg, tp
+}
+
+// preparePodResumeAt prepares the legacy start of the committed key k-1 of tp
+// with a row carrying rowWorkDir (empty: no work_dir), and returns the launch
+// command and the row's metadata after the preparation.
+func preparePodResumeAt(t *testing.T, city string, cfg *config.City, tp TemplateParams, rowWorkDir string) (string, map[string]string) {
+	t.Helper()
+	store := beads.NewMemStore()
+	meta := map[string]string{
+		"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+		"session_key": "k-1", "started_config_hash": "h-1",
+	}
+	if rowWorkDir != "" {
+		meta["work_dir"] = rowWorkDir
+	}
+	created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+		city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepareStartCandidateForCity: %v", err)
+	}
+	stored, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared.cfg.Command, stored.Metadata
+}
+
+// keptAndResumed reports whether the preparation kept key k-1 untouched and
+// launched a resume of it.
+func keptAndResumed(command string, meta map[string]string) (kept, resumed bool) {
+	return meta["session_key"] == "k-1" && meta["started_config_hash"] == "h-1" && meta["continuation_reset_pending"] == "",
+		strings.Contains(command, "--resume k-1")
+}
+
+// Characterizes the translation the defect lives in (gascity#42, BR-001 a):
+// for a pod whose config dir sits on a volume gc does not declare, mounted
+// below the declared city volume, launchTranscriptTarget answers with the
+// supervisor-side translation of that dir, which names only the mount point.
+// It passes on the base; it fixes what the fix keeps, and the target the
+// probe rule below reads.
+func TestPodSessionUndeclaredVolumeTarget(t *testing.T) {
+	city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+	roots, dir, probeable := launchTranscriptTarget(cfg, city, tp, "worker", "/workspace")
+	want := filepath.Join(city, ".home", "agent", ".claude", "projects")
+	if len(roots) != 1 || roots[0] != want || dir != "/workspace" || !probeable {
+		t.Fatalf("launchTranscriptTarget = (%v, %q, %v), want ([%s], /workspace, true)", roots, dir, probeable, want)
+	}
+}
+
+// Kills a probe that reads a pod session's transcript only under the
+// translation of its config dir (gascity#42, BR-001 b, BR-003): the
+// translated root exists and is empty (the mount point of the volume the
+// supervisor's city does not hold) while the declared config dir, which the
+// supervisor reads as the pod names it, holds the transcript. The committed
+// key is kept and resumed. Without the declared root the probe reads "absent"
+// and the conversation is thrown away.
+func TestPodSessionUndeclaredVolumeKeepsKey(t *testing.T) {
+	for _, c := range []struct{ name, translated string }{
+		{"translated projects exists and is empty", layoutProjectsEmpty},
+		{"translated projects absent", layoutAbsent},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, c.translated, layoutFull, "")
+			command, meta := preparePodResumeAt(t, city, cfg, tp, "")
+			if kept, resumed := keptAndResumed(command, meta); !kept || !resumed {
+				t.Fatalf("kept %v, resumed %v (metadata %v, command %q); want the key kept and resumed", kept, resumed, meta, command)
+			}
+		})
+	}
+}
+
+// Kills a probe that reads "absent" from a place the supervisor does not see
+// (gascity#42, BR-002): when no root names a projects dir where the agent is
+// known to write, the transcript is not probeable, the key is kept, and the
+// resume backstop resets a resume that is really lost.
+func TestPodSessionUndeclaredVolumeUnprobeableKeepsKey(t *testing.T) {
+	for _, c := range []struct{ name, translated string }{
+		{"translated absent, declared absent", layoutAbsent},
+		{"translated bare mount point, declared absent", layoutBareMount},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, c.translated, layoutAbsent, "")
+			command, meta := preparePodResumeAt(t, city, cfg, tp, "")
+			if kept, resumed := keptAndResumed(command, meta); !kept || !resumed {
+				t.Fatalf("kept %v, resumed %v (metadata %v, command %q); want the key kept and resumed", kept, resumed, meta, command)
+			}
+		})
+	}
+}
+
+// Characterizes the legitimate "absent" (gascity#42, BR-005): every root the
+// supervisor consulted exists and none holds the transcript, so the committed
+// key is cleared and the start is fresh. It passes on the base and after the
+// fix.
+func TestPodSessionUndeclaredVolumeDeclaredEmptyClears(t *testing.T) {
+	city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutProjectsEmpty, "")
+	command, meta := preparePodResumeAt(t, city, cfg, tp, "")
+	if kept, resumed := keptAndResumed(command, meta); kept || resumed {
+		t.Fatalf("kept %v, resumed %v (metadata %v, command %q); want the stale key cleared", kept, resumed, meta, command)
+	}
+}
+
+// Kills a probe that derives a pod session's project dir from the row's
+// work_dir (gascity#42, second precision): a row carrying a work_dir of a
+// previous installation, outside the supervisor's city, still runs in the
+// pod's /workspace and writes under that project, so the key whose transcript
+// sits there is kept. A transcript only under the project the row's work_dir
+// derives is not the one the pod's agent resumes: the key is cleared.
+func TestPodSessionStaleRowWorkDirKeepsKey(t *testing.T) {
+	t.Run("transcript under the pod's project", func(t *testing.T) {
+		rowDir := staleRowWorkDir(t)
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, rowDir)
+		command, meta := preparePodResumeAt(t, city, cfg, tp, rowDir)
+		if kept, resumed := keptAndResumed(command, meta); !kept || !resumed {
+			t.Fatalf("kept %v, resumed %v (metadata %v, command %q); want the key kept and resumed", kept, resumed, meta, command)
+		}
+	})
+	t.Run("row project dir not probed", func(t *testing.T) {
+		rowDir := staleRowWorkDir(t)
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFullRowProject, rowDir)
+		command, meta := preparePodResumeAt(t, city, cfg, tp, rowDir)
+		if kept, resumed := keptAndResumed(command, meta); kept || resumed {
+			t.Fatalf("kept %v, resumed %v (metadata %v, command %q); want the key cleared", kept, resumed, meta, command)
+		}
+	})
+}
+
+// Kills a fork-parent probe that judges the parent brain missing from the
+// translated root alone (gascity#42, BR-004): a warm arm whose parent's
+// transcript the pod's agent wrote under the declared config dir forks off it
+// instead of failing "parent is missing on disk".
+func TestPodSessionUndeclaredVolumeForkParent(t *testing.T) {
+	city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+	// forkClaude names no command, so the target would not read it as a
+	// claude-family provider and would not honor the pod's roots.
+	tp.ResolvedProvider = forkClaude()
+	tp.ResolvedProvider.Command = "claude"
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: map[string]string{
+		"template": "worker", "session_name": "worker", "state": "asleep", "provider": "claude",
+		beadmeta.BrainParentSIDMetadataKey: "k-1",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+		city, "ville", cfg, nil, store, &clock.Fake{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}, io.Discard, nil, dispatchOptionSources{})
+	if err != nil {
+		t.Fatalf("prepareStartCandidateForCity: %v, want the fork to launch", err)
+	}
+	if !strings.Contains(prepared.cfg.Command, "--resume k-1 --fork-session") {
+		t.Fatalf("launch command %q, want a fork off k-1", prepared.cfg.Command)
+	}
+}
+
+// Pins the one keyed probe rule of a launch target (gascity#42, TS-001): for a
+// translated target a root is consulted only when its projects dir exists,
+// the declared root is consulted as well, present wins, a consulted root that
+// holds nothing reads absent, and no consulted root at all is "not probeable",
+// never absent. A target that is not a translation is probed as before.
+func TestProbeLaunchTranscriptRule(t *testing.T) {
+	mk := func(t *testing.T, translated, declared string) launchProbeTarget {
+		t.Helper()
+		city, cfg, tp := podUndeclaredVolumeCity(t, translated, declared, "")
+		return launchTranscriptLocation(cfg, city, tp, "worker", "/workspace")
+	}
+	for _, c := range []struct {
+		name                 string
+		translated, declared string
+		wantPresent          bool
+		wantProbeable        bool
+		wantConsulted        int
+	}{
+		{"translated empty, declared full: present", layoutProjectsEmpty, layoutFull, true, true, 2},
+		{"translated absent, declared full: present", layoutAbsent, layoutFull, true, true, 1},
+		{"translated empty, declared empty: absent", layoutProjectsEmpty, layoutProjectsEmpty, false, true, 2},
+		{"translated empty, declared absent: absent", layoutProjectsEmpty, layoutAbsent, false, true, 1},
+		{"translated absent, declared empty: absent", layoutAbsent, layoutProjectsEmpty, false, true, 1},
+		{"translated absent, declared absent: not probeable", layoutAbsent, layoutAbsent, false, false, 0},
+		{"translated bare mount, declared absent: not probeable", layoutBareMount, layoutAbsent, false, false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			target := mk(t, c.translated, c.declared)
+			present, probeable, consulted := probeLaunchTranscript(target, "claude", "k-1")
+			if present != c.wantPresent || probeable != c.wantProbeable || len(consulted) != c.wantConsulted {
+				t.Fatalf("probeLaunchTranscript = (%v, %v, %v), want present %v, probeable %v, %d roots consulted", present, probeable, consulted, c.wantPresent, c.wantProbeable, c.wantConsulted)
+			}
+		})
+	}
+
+	t.Run("an unprobeable target is not probed", func(t *testing.T) {
+		present, probeable, consulted := probeLaunchTranscript(launchProbeTarget{}, "claude", "k-1")
+		if present || probeable || consulted != nil {
+			t.Fatalf("probeLaunchTranscript = (%v, %v, %v), want (false, false, nil)", present, probeable, consulted)
+		}
+	})
+
+	t.Run("a target that is not a translation is probed as before, whatever exists", func(t *testing.T) {
+		root := t.TempDir() // exists, holds nothing: the pre-#42 probe reads absent here
+		target := launchProbeTarget{roots: []string{root, filepath.Join(root, "missing")}, dir: "/workspace", probeable: true}
+		present, probeable, consulted := probeLaunchTranscript(target, "claude", "k-1")
+		if present || !probeable || len(consulted) != 2 {
+			t.Fatalf("probeLaunchTranscript = (%v, %v, %v), want (false, true, both roots)", present, probeable, consulted)
+		}
+	})
+
+	t.Run("a provider outside the claude family is not probed in the pod's roots", func(t *testing.T) {
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+		tp.ResolvedProvider = &config.ResolvedProvider{Name: "codex", Command: "codex"}
+		target := launchTranscriptLocation(cfg, city, tp, "worker", "/workspace")
+		if target.translated || len(target.declared) != 0 {
+			t.Fatalf("target %+v, want no translated roots for a provider that ignores them", target)
+		}
+	})
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1503,17 +1504,17 @@ func buildPreparedStartWithTranscript(
 	transcriptRoots := launchTranscriptRoots(cfg, tp)
 	// The roots and dir the probes below search, in the path space the agent
 	// writes in (a pod session's differs from the controller's).
-	probeRoots, probeDir, probeReadable := transcriptRoots, agentCfg.WorkDir, true
+	probeTarget := launchProbeTarget{roots: transcriptRoots, dir: agentCfg.WorkDir, probeable: true}
 	if agentCfg.WorkDir != "" {
-		probeRoots, probeDir, probeReadable = launchTranscriptTarget(cfg, cityPath, tp, candidate.info.SessionName, agentCfg.WorkDir)
+		probeTarget = launchTranscriptLocation(cfg, cityPath, tp, candidate.info.SessionName, agentCfg.WorkDir)
 	}
 	wakeProbe := wakeProbeTargetFor(cfg, cityPath, tp, candidate.info)
 	conversationReset, resumed := false, false
 	if transcript != nil {
 		transcriptState = *transcript
-	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" && probeReadable {
+	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" && probeTarget.probeable {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
-		present, probeable := staleResumeKeyProbe(probeRoots, provider, probeDir, sk)
+		present, probeable, _ := probeLaunchTranscript(probeTarget, provider, sk)
 		if probeable {
 			if present {
 				transcriptState = sessTranscriptPresent
@@ -1587,9 +1588,9 @@ func buildPreparedStartWithTranscript(
 	parentSID := strings.TrimSpace(candidate.info.BrainParentSID)
 	if parentSID != "" {
 		parentStale := false
-		if firstStart && !forceFresh && tp.ResolvedProvider != nil && agentCfg.WorkDir != "" && probeReadable {
+		if firstStart && !forceFresh && tp.ResolvedProvider != nil && agentCfg.WorkDir != "" && probeTarget.probeable {
 			provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
-			if present, probeable := staleResumeKeyProbe(probeRoots, provider, probeDir, parentSID); probeable && !present {
+			if present, probeable, _ := probeLaunchTranscript(probeTarget, provider, parentSID); probeable && !present {
 				parentStale = true
 			}
 		}
@@ -3579,29 +3580,111 @@ func launchTranscriptRoots(cfg *config.City, tp TemplateParams) []string {
 // provider is the one tp resolves to (sessionTranscriptProvider); a city at
 // /workspace on both sides is probed in the supervisor's roots, whatever it is.
 func launchTranscriptTarget(cfg *config.City, cityPath string, tp TemplateParams, sessionName, workDir string) (roots []string, dir string, probeable bool) {
-	roots, dir, probeable = launchTranscriptRoots(cfg, tp), workDir, true
+	t := launchTranscriptLocation(cfg, cityPath, tp, sessionName, workDir)
+	return t.roots, t.dir, t.probeable
+}
+
+// launchProbeTarget is what launchTranscriptTarget answers, with what the keyed
+// probe needs to apply one rule to every consumer of the target
+// (probeLaunchTranscript, gascity#42).
+type launchProbeTarget struct {
+	// roots, dir and probeable are launchTranscriptTarget's three answers.
+	roots     []string
+	dir       string
+	probeable bool
+	// translated: roots are the controller's translation of the pod's config
+	// dir (sessionk8s.ControllerConversationLocation). The translation cannot
+	// tell a config dir on the city volume from one on a volume gc does not
+	// declare, mounted below it: of the latter it names only the mount point,
+	// whose projects dir may be absent or empty whatever the agent wrote.
+	translated bool
+	// declared: the declared CLAUDE_CONFIG_DIR's projects dir as the pod names
+	// it, read where the controller sees that pod path (podPathOnController).
+	// Set with translated.
+	declared []string
+}
+
+// launchTranscriptLocation is launchTranscriptTarget with the facts the keyed
+// probe rule reads (translated, declared).
+func launchTranscriptLocation(cfg *config.City, cityPath string, tp TemplateParams, sessionName, workDir string) launchProbeTarget {
+	t := launchProbeTarget{roots: launchTranscriptRoots(cfg, tp), dir: workDir, probeable: true}
 	if !launchRunsInPod(cfg, tp, sessionName) {
-		return roots, dir, probeable
+		return t
 	}
 	_, secretMounts := k8sSecretProjectionFromConfig(cfg.Session.K8s)
 	mounts, err := sessionk8s.ResolveVolumeMounts(k8sVolumeMountsFromConfig(cfg.Session.K8s), secretMounts)
 	if err != nil {
-		return roots, dir, false
+		t.probeable = false
+		return t
 	}
 	loc, ok := sessionk8s.ControllerConversationLocation(cityPath, workDir, tp.Env, tp.OperatorEnv, mounts)
 	provider := sessionTranscriptProvider(tp.ResolvedProvider, sessionpkg.Info{})
 	switch {
 	case !ok:
-		return roots, dir, probeable
+		return t
 	case loc.ProjectsRoot != "" && workertranscript.KeyedProbeHonorsRoots(provider):
-		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
+		t.roots, t.dir, t.translated = []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
+		if root, ok := workertranscript.ClaudeConfigProjectsRoot(tp.OperatorEnv); ok {
+			t.declared = []string{podPathOnController(root)}
+		}
+		return t
 	case samePath(cityPath, "/workspace"):
-		return roots, loc.AgentWorkDir, true
+		t.dir = loc.AgentWorkDir
+		return t
 	case loc.ProjectsRoot != "" && !workertranscript.ProviderHasKeyedTranscript(provider):
-		return []string{loc.ProjectsRoot}, loc.AgentWorkDir, true
+		t.roots, t.dir = []string{loc.ProjectsRoot}, loc.AgentWorkDir
+		return t
 	}
-	return nil, "", false
+	return launchProbeTarget{}
 }
+
+// probeLaunchTranscript is the one keyed probe of a launch target (gascity#42):
+// whether the keyed transcript sessionKey names is present, whether it can be
+// told at all (probeable: false is "not probeable", never "absent", so the key
+// is kept and the resume backstop resets a resume that is really lost), and the
+// roots it consulted. provider is the one the calling site probed with.
+//
+// A target that is not a translation is probed as it always was. For a
+// translated one, a root is consulted only when its projects dir exists, since
+// a translated root whose projects dir is missing names nowhere the agent is
+// known to write; the declared config dir is consulted as well, as the
+// controller reads it, and present wins. Every consulted root is probed in the
+// pod's path space (t.dir), never the row's work dir, because the pod writes
+// under the project of its own work dir. Only a consulted root that exists and
+// holds no such transcript reads absent.
+func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (present, probeable bool, consulted []string) {
+	switch {
+	case !t.probeable:
+		return false, false, nil
+	case !t.translated:
+		present, probeable = staleResumeKeyProbe(t.roots, provider, t.dir, sessionKey)
+		return present, probeable, t.roots
+	}
+	for _, root := range append(slices.Clone(t.roots), t.declared...) {
+		if isDir(root) && !slices.Contains(consulted, root) {
+			consulted = append(consulted, root)
+		}
+	}
+	if len(consulted) == 0 {
+		return false, false, nil
+	}
+	present, probeable = staleResumeKeyProbe(consulted, provider, t.dir, sessionKey)
+	return present, probeable, consulted
+}
+
+// isDir reports whether path is an existing directory.
+func isDir(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+// podPathOnController is where the controller reads a path as the pod names
+// it: a pod's declared CLAUDE_CONFIG_DIR lives on a volume that an admission
+// rule may mount at the same path in the controller's own pod, where it can be
+// read as given. In production it is the identity; it is a package var only so
+// a test can rebase the pod's /workspace onto a temporary directory, with real
+// files under it, without simulating the keyed probe itself.
+var podPathOnController = func(podPath string) string { return podPath }
 
 // launchRunsInPod reports whether the launch of tp as sessionName runs in a
 // Kubernetes pod, by the rule the runtime routes by. The agent's transport must
