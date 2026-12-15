@@ -2068,6 +2068,10 @@
           ],
           "description": "FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated\nagent pods and applies only when fs_group is set. \"OnRootMismatch\" makes\nkubelet skip the recursive ownership and mode change when the volume root\nalready matches fs_group; \"Always\" keeps the Kubernetes default of\nchanging every file at every pod start. When unset, the pod does not set\nthe field."
         },
+        "api_url": {
+          "type": "string",
+          "description": "APIURL is the base address of the city supervisor's HTTP API, as session\npods reach it: http or https, a host and an optional port, with no\ncredentials, path, query or fragment. When set, every session pod gets it\nin GC_REMOTE_STAGE_API_URL; when unset, nothing is set. The environment\nvariable GC_K8S_API_URL overrides it. It is one address per city, not per\nsession, and a literal value: an address is not a secret."
+        },
         "cpu_request": {
           "type": "string",
           "description": "CPURequest is the pod CPU request. Default: \"500m\".",

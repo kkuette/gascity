@@ -136,6 +136,30 @@ forwarded environment. Pod definitions are readable by anyone who can `get`
 pods, so keep credential values out of every serialized field of the pod, and
 test for the value in the whole marshaled pod, not only in `env`.
 
+## Supervisor API address
+
+`[session.k8s] api_url` (or `GC_K8S_API_URL`, which wins when non-blank) is the
+base address of the city supervisor's HTTP API as session Pods reach it, one per
+city. `resolveSupervisorAPIURL` is its one resolver: the environment alone in
+`NewProviderWithConfig`, then again in `NewSeamBackedWithConfig` once
+`WithSupervisorAPIURL` has carried the configured value (options cannot fail,
+so the refusal waits for them). `config.ValidateK8sAPIURL` is the one rule set,
+run at configuration load and by the provider for either source. Keep these
+invariants:
+
+- **The variable is `GC_REMOTE_STAGE_API_URL`**, set by `remoteStageEnv` beside
+  `GC_REMOTE_STAGE_CONTROLLER` and `GC_REMOTE_STAGE_CITY` and only with them (a
+  pod without a controller city carries no address), re-exported by
+  `suRemoteStageExports` for `LINUX_USERNAME` pods and kept by the cleared-env
+  `gc init` of `initCityInPod`. With no address, no name appears anywhere in the
+  pod or the init command. Keep the name in step with `cmd/gc`.
+- **A literal value, never a `secretKeyRef`.** An address is not a secret, and
+  the form `http(s)://<host>[:<port>]` refuses credentials, a path, a query and
+  a fragment precisely because a pod definition is readable by anyone who can
+  `get` pods. An error message names the setting and the rule, never the value.
+- **Created pods keep their environment.** A pod started before the key was set
+  has no address until it is recreated; nothing patches a running pod.
+
 ## Pod informer (controller only)
 
 Five session-pod reads are served from one shared, namespaced pod informer

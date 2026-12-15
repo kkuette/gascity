@@ -72,6 +72,7 @@ go_test(
         "seams_test.go",
         "session_script_test.go",
         "staging_test.go",
+        "supervisor_api_url_test.go",
         "testenv_helpers_test.go",
         "testenv_import_test.go",
         "volume_mounts_test.go",

@@ -3539,7 +3539,7 @@ func TestBuildPodServiceAccount(t *testing.T) {
 func TestInitCityInPodSkipsDolt(t *testing.T) {
 	fake := newFakeK8sOps()
 
-	err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", nil)
+	err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", nil, "")
 	if err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
@@ -3903,7 +3903,7 @@ func TestInitCityInPodUsesCanonicalHQHostedIdentity(t *testing.T) {
 		Host:      "hq.dolt.example",
 		Port:      "4406",
 	}
-	if err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", identity); err != nil {
+	if err := initCityInPod(context.Background(), fake, "gc-mayor", absentHostPath(t, "city"), "", identity, ""); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	if write, _, init := podCityPrefixWrite(fake); write < 0 || init < 0 || write > init {
@@ -4028,7 +4028,7 @@ func TestInitCityInPodRemovesPartialCopyAfterUploadFailure(t *testing.T) {
 	uploadErr := errors.New("pod upload failed")
 	ops := &cleanupCaptureOps{fakeK8sOps: newFakeK8sOps(), cancel: cancel, uploadErr: uploadErr}
 
-	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir(), "", nil)
+	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir(), "", nil, "")
 	if !errors.Is(err, uploadErr) {
 		t.Fatalf("initCityInPod error = %v, want %v", err, uploadErr)
 	}

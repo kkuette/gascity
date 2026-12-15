@@ -64,6 +64,8 @@ type Provider struct {
 	prebaked           bool                    // skip staging + init container for prebaked images
 	podSecurity        PodSecurityConfig       // optional pod-level UID/GID/fsGroup
 	cityName           string                  // the controller's city name, for the pod's remote-stage record
+	supervisorAPIURL   string                  // GC_K8S_API_URL else [session.k8s] api_url, validated; set in every pod as GC_REMOTE_STAGE_API_URL
+	configuredAPIURL   string                  // [session.k8s] api_url as WithSupervisorAPIURL carried it, before the environment overrides it
 	nodeSelector       map[string]string       // GC_K8S_NODE_SELECTOR (JSON)
 	tolerations        []corev1.Toleration     // GC_K8S_TOLERATIONS (JSON)
 	affinity           *corev1.Affinity        // GC_K8S_AFFINITY (JSON)
@@ -112,6 +114,7 @@ type schedulingFields struct {
 //   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
 //   - GC_K8S_FS_GROUP_CHANGE_POLICY — optional fsGroupChangePolicy ("Always" or "OnRootMismatch"), used with an fsGroup
 //   - GC_K8S_OWNER_REFERENCE — optional JSON owner reference set on every session pod
+//   - GC_K8S_API_URL — optional base address of the city supervisor's API, set in every session pod as GC_REMOTE_STAGE_API_URL
 //   - GC_K8S_CLIENT_QPS, GC_K8S_CLIENT_BURST — API client rate limit (default: 50, 100)
 //
 // The in-cluster Dolt service alias defaults to the provider defaults
@@ -138,6 +141,13 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		return nil, err
 	}
 	volumeMounts, err = resolveVolumeMounts(volumeMounts, secretMounts)
+	if err != nil {
+		return nil, err
+	}
+	// The environment alone is resolved here, so every constructor refuses a
+	// bad GC_K8S_API_URL; NewSeamBackedWithConfig resolves again once
+	// WithSupervisorAPIURL has carried the configured value.
+	supervisorAPIURL, err := resolveSupervisorAPIURL("")
 	if err != nil {
 		return nil, err
 	}
@@ -202,12 +212,38 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		secretEnv:          append([]runtime.K8sSecretEnv(nil), secretEnv...),
 		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
 		volumeMounts:       volumeMounts,
+		supervisorAPIURL:   supervisorAPIURL,
 	}
 	if err := p.validateVolumeMountsForCity("", ""); err != nil {
 		return nil, err
 	}
 	attachPodInformer(p, ops)
 	return p, nil
+}
+
+// supervisorAPIURLEnv overrides [session.k8s] api_url, as GC_K8S_RUN_AS_USER
+// overrides run_as_user: the environment belongs to whoever launches the
+// controller.
+const supervisorAPIURLEnv = "GC_K8S_API_URL"
+
+// resolveSupervisorAPIURL returns the address session pods get for the
+// supervisor's API: GC_K8S_API_URL when set and not blank, else configured
+// ([session.k8s] api_url), trimmed and without a trailing slash; empty when
+// neither is set. Either source is validated the way configuration load
+// validates it, and an error names the setting, never the value.
+func resolveSupervisorAPIURL(configured string) (string, error) {
+	value, source := configured, "session.k8s.api_url"
+	if raw := strings.TrimSpace(os.Getenv(supervisorAPIURLEnv)); raw != "" {
+		value, source = raw, supervisorAPIURLEnv
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if err := config.ValidateK8sAPIURL(value, source); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(value, "/"), nil
 }
 
 // volumeMountsEnv holds the JSON form of [session.k8s] volume_mounts. When set
@@ -526,7 +562,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity); err != nil {
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity, p.supervisorAPIURL); err != nil {
 				cleanup("City initialization failed")
 				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
 			}
@@ -1529,7 +1565,11 @@ func resolvePodHostedDoltIdentity(env map[string]string, prefix, managedHost, ma
 }
 
 // initCityInPod copies the city directory and runs gc init inside the pod.
-func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity) error {
+//
+// supervisorAPIURL is the address the pod publishes for the supervisor's API
+// ("" when the city sets none); the cleared-environment `gc init` keeps the
+// variable only then, so a city without the key never names it.
+func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity, supervisorAPIURL string) error {
 	// Streaming may leave a partial directory if the source or pod exec fails.
 	// Use a bounded cleanup context even when the caller has been canceled.
 	defer func() {
@@ -1554,9 +1594,13 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 	// plus the remote-stage identity that fences storage genesis before the
 	// on-disk record exists; HQ hosted identity is supplied below through
 	// explicit init flags.
+	launcher := `exec env -i PATH="$PATH" HOME="$HOME" GC_DOLT=skip GC_REMOTE_STAGE_CONTROLLER="$GC_REMOTE_STAGE_CONTROLLER" GC_REMOTE_STAGE_CITY="$GC_REMOTE_STAGE_CITY"`
+	if supervisorAPIURL != "" {
+		launcher += ` ` + remoteStageAPIURLEnv + `="$` + remoteStageAPIURLEnv + `"`
+	}
+	launcher += ` "$0" "$@"`
 	args := []string{
-		"sh", "-c",
-		`exec env -i PATH="$PATH" HOME="$HOME" GC_DOLT=skip GC_REMOTE_STAGE_CONTROLLER="$GC_REMOTE_STAGE_CONTROLLER" GC_REMOTE_STAGE_CITY="$GC_REMOTE_STAGE_CITY" "$0" "$@"`,
+		"sh", "-c", launcher,
 		"gc", "init", "--from", "/tmp/city-src", "/workspace",
 	}
 	if identity != nil {
@@ -1844,10 +1888,14 @@ const remoteStageRecordPath = podWorkspaceRoot + "/.gc/remote-stage.toml"
 
 // The remote-stage environment cmd/gc's remote_stage.go honors from process
 // start. Keep the names in step with cmd/gc (remoteStageControllerEnv,
-// remoteStageCityEnv).
+// remoteStageCityEnv, remoteStageAPIURLEnv).
 const (
 	remoteStageControllerEnv = "GC_REMOTE_STAGE_CONTROLLER"
 	remoteStageCityEnv       = "GC_REMOTE_STAGE_CITY"
+	// remoteStageAPIURLEnv carries the base address of the city supervisor's
+	// API, a literal value (an address is not a secret). It is set only when
+	// the city names one ([session.k8s] api_url or GC_K8S_API_URL).
+	remoteStageAPIURLEnv = "GC_REMOTE_STAGE_API_URL"
 )
 
 // remoteStageCityName is the controller's city name, else its path's base.
@@ -1863,15 +1911,20 @@ func remoteStageCityName(cityName, ctrlCity string) string {
 // entrypoint, the agent and its tmux server (re-exported through su for
 // LINUX_USERNAME pods: suRemoteStageExports), and kubectl exec'd commands. A
 // process started with a deliberately cleared environment relies on the
-// on-disk record.
-func remoteStageEnv(cityName, ctrlCity string) []corev1.EnvVar {
+// on-disk record. A non-empty supervisorAPIURL adds the supervisor's API
+// address; an empty one adds nothing, not even the name.
+func remoteStageEnv(cityName, ctrlCity, supervisorAPIURL string) []corev1.EnvVar {
 	if strings.TrimSpace(ctrlCity) == "" {
 		return nil
 	}
-	return []corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: remoteStageControllerEnv, Value: ctrlCity},
 		{Name: remoteStageCityEnv, Value: remoteStageCityName(cityName, ctrlCity)},
 	}
+	if supervisorAPIURL != "" {
+		env = append(env, corev1.EnvVar{Name: remoteStageAPIURLEnv, Value: supervisorAPIURL})
+	}
+	return env
 }
 
 // remoteStageRecord renders the record cmd/gc's remote_stage.go reads.

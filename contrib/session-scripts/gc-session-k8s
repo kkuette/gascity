@@ -312,13 +312,14 @@ case "$op" in
     # instruction, so none of them can create a pod-local storage binding
     # before the on-disk record below exists. This script never switches
     # users, so the agent inherits the environment. Names match
-    # cmd/gc/remote_stage.go.
+    # cmd/gc/remote_stage.go. GC_K8S_API_URL, when set, is the base address of
+    # the city supervisor's API and is published as GC_REMOTE_STAGE_API_URL.
     stage_city_name=""
     if [ -n "$ctrl_city" ]; then
       stage_city_name=$(remote_stage_city_name "$ctrl_city")
     fi
 
-    env_array=$(echo "$env_json" | jq       --arg stage_ctrl "$ctrl_city"       --arg stage_city "$stage_city_name"       --argjson dolt_env "$dolt_env_json"       --arg mcp_mail_url "http://${MCP_MAIL_HOST}:${MCP_MAIL_PORT}"       --arg mcp_mail_project "$mail_project"       --arg tmux_session "$TMUX_SESSION"       --arg pod_dir "$pod_work_dir" '
+    env_array=$(echo "$env_json" | jq       --arg stage_ctrl "$ctrl_city"       --arg stage_city "$stage_city_name"       --arg stage_api_url "${GC_K8S_API_URL:-}"       --argjson dolt_env "$dolt_env_json"       --arg mcp_mail_url "http://${MCP_MAIL_HOST}:${MCP_MAIL_PORT}"       --arg mcp_mail_project "$mail_project"       --arg tmux_session "$TMUX_SESSION"       --arg pod_dir "$pod_work_dir" '
       del(.BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT,
           .GC_BEADS, .GC_SESSION, .GC_EVENTS,
           .GC_DOLT_HOST, .GC_DOLT_PORT, .GC_DOLT_MANAGED_LOCAL,
@@ -336,6 +337,7 @@ case "$op" in
       + (if $stage_ctrl != "" then
            [{name: "GC_REMOTE_STAGE_CONTROLLER", value: $stage_ctrl},
             {name: "GC_REMOTE_STAGE_CITY", value: $stage_city}]
+           + (if $stage_api_url != "" then [{name: "GC_REMOTE_STAGE_API_URL", value: $stage_api_url}] else [] end)
          else [] end)
     ')
     # Determine the working directory for the main container.
