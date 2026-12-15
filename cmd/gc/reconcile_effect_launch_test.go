@@ -1895,3 +1895,51 @@ func TestPodSessionUndeclaredVolumeV2PreWake(t *testing.T) {
 		})
 	}
 }
+
+// Kills a v2 PreWake that throws a committed key without a word, also when the
+// runtime then refuses the start (gascity#42, BR-006): the launch Call prints
+// the line on entry, with the session, the key and the roots consulted, before
+// the Start that `session already exists` refuses; a kept key prints nothing.
+func TestPodSessionStaleKeyIsJournaledV2(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		declared   string
+		wantLine   bool
+		refuseName bool
+	}{
+		{"a thrown key", layoutProjectsEmpty, true, false},
+		{"a thrown key whose start is refused", layoutProjectsEmpty, true, true},
+		{"a kept key", layoutFull, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, c.declared, "")
+			k, leaf := launchKit(t, "asleep", "session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5")
+			k.p.Clock.(*fakePlannerClock).auto = true
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg = cfg
+			row := k.p.World.Census.Rows[k.it.Key]
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			var stderr bytes.Buffer
+			k.p.held.start.stderr = &stderr
+			if c.refuseName {
+				leaf.onStart = func(context.Context) { k.runtimeAs("gc-2", "theirs", nil) }
+			}
+			if s := k.runKind(); c.refuseName && s.Outcome != settledRefused {
+				t.Fatalf("settlement %+v, want the start refused", s)
+			}
+			got := stderr.String()
+			if c.wantLine {
+				for _, want := range []string{"v2 start ", "resume key k-1 judged stale", "no transcript under [", "for work dir /workspace", "starting a fresh conversation"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("stderr %q lacks %q", got, want)
+					}
+				}
+				if strings.Count(got, ".claude/projects") != 2 {
+					t.Errorf("stderr %q, want the two roots consulted", got)
+				}
+			} else if strings.Contains(got, "judged stale") {
+				t.Errorf("stderr %q says a key was judged stale, want nothing", got)
+			}
+		})
+	}
+}

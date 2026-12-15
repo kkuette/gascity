@@ -1514,7 +1514,7 @@ func buildPreparedStartWithTranscript(
 		transcriptState = *transcript
 	} else if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" && probeTarget.probeable {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
-		present, probeable, _ := probeLaunchTranscript(probeTarget, provider, sk)
+		present, probeable, consulted := probeLaunchTranscript(probeTarget, provider, sk)
 		if probeable {
 			if present {
 				transcriptState = sessTranscriptPresent
@@ -1540,6 +1540,9 @@ func buildPreparedStartWithTranscript(
 			// Info.ApplyPatch's switch), so no re-Get is needed for the post-prep
 			// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
 			conversationReset = sessionpkg.HasStartedManualConversation(candidate.info) // read before the clear empties the key
+			// The loss is on the journal, whoever the session is (gascity#42):
+			// the event below is for a manual conversation only.
+			log.Printf("session reconciler: session %s (%s): %s", candidate.info.ID, candidate.info.SessionName, staleKeyReset(sk, consulted, probeTarget.dir))
 			candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
 		}
 	}
@@ -3672,6 +3675,13 @@ func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (pr
 	}
 	present, probeable = staleResumeKeyProbe(consulted, provider, t.dir, sessionKey)
 	return present, probeable, consulted
+}
+
+// staleKeyReset is the journal line for a committed resume key judged stale:
+// the probe consulted roots, in the path space of the dir the agent writes in,
+// and found no transcript for key. The roots are the supervisor's own paths.
+func staleKeyReset(key string, roots []string, dir string) string {
+	return fmt.Sprintf("resume key %s judged stale: no transcript under [%s] for work dir %s; starting a fresh conversation", key, strings.Join(roots, ", "), dir)
 }
 
 // isDir reports whether path is an existing directory.

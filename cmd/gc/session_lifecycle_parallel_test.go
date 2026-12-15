@@ -11175,3 +11175,48 @@ func TestPodSessionUndeclaredVolumeWakeFailure(t *testing.T) {
 		})
 	}
 }
+
+// Kills a stale resume key thrown away without a word (gascity#42, BR-006):
+// when the probe consulted roots that exist and none holds the transcript, the
+// supervisor's journal says which session lost which key, where it looked and
+// for what work dir. A key the probe kept says nothing of the kind.
+func TestPodSessionStaleKeyIsJournaled(t *testing.T) {
+	capture := func(t *testing.T) *bytes.Buffer {
+		t.Helper()
+		var buf bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(prev) })
+		return &buf
+	}
+	t.Run("a thrown key", func(t *testing.T) {
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutProjectsEmpty, "")
+		out := capture(t)
+		command, meta := preparePodResumeAt(t, city, cfg, tp, "")
+		if kept, _ := keptAndResumed(command, meta); kept {
+			t.Fatalf("the key was kept (metadata %v), want it thrown", meta)
+		}
+		translated := filepath.Join(city, ".home", "agent", ".claude", "projects")
+		declared := filepath.Join(filepath.Dir(city), "..", "..", "podview", ".home", "agent", ".claude", "projects")
+		declared = filepath.Clean(declared)
+		for _, want := range []string{
+			"session reconciler: session ", "(worker)", "resume key k-1 judged stale", "no transcript under [" + translated + ", " + declared + "]",
+			"for work dir /workspace", "starting a fresh conversation",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("journal %q lacks %q", out.String(), want)
+			}
+		}
+	})
+	t.Run("a kept key", func(t *testing.T) {
+		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+		out := capture(t)
+		command, meta := preparePodResumeAt(t, city, cfg, tp, "")
+		if kept, resumed := keptAndResumed(command, meta); !kept || !resumed {
+			t.Fatalf("kept %v, resumed %v, want the key kept", kept, resumed)
+		}
+		if strings.Contains(out.String(), "judged stale") {
+			t.Errorf("journal %q says a key was judged stale, want nothing", out.String())
+		}
+	})
+}
