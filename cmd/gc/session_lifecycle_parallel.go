@@ -3656,7 +3656,9 @@ func probeLaunchTranscript(t launchProbeTarget, provider, sessionKey string) (pr
 	switch {
 	case !t.probeable:
 		return false, false, nil
-	case !t.translated:
+	case !t.translated || !workertranscript.KeyedProbeHonorsRoots(provider):
+		// A provider of another family searches its own roots whatever it is
+		// handed (KeyedProbeRoots): there is no translated root to judge.
 		present, probeable = staleResumeKeyProbe(t.roots, provider, t.dir, sessionKey)
 		return present, probeable, t.roots
 	}

@@ -1853,3 +1853,45 @@ func TestPodSessionResumeProbeV2PreWake(t *testing.T) {
 		t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
 	}
 }
+
+// Kills a v2 PreWake that clears a pod session's key because the translated
+// root names only a mount point (gascity#42, BR-004, EX-007): on a layout whose
+// config dir sits on a volume gc does not declare, the transcript the pod's
+// agent wrote is found at the declared config dir, so the committed key is
+// kept and resumed with the epoch untouched, also when the row carries the
+// work_dir of a previous installation.
+func TestPodSessionUndeclaredVolumeV2PreWake(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		rowWorkDir func(t *testing.T) string
+	}{
+		{"the transcript the pod wrote is kept", nil},
+		{"stale row work dir", staleRowWorkDir},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+			meta := []string{"session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5"}
+			if c.rowWorkDir != nil {
+				meta = append(meta, "work_dir", c.rowWorkDir(t))
+			}
+			k, leaf := launchKit(t, "asleep", meta...)
+			k.p.Clock.(*fakePlannerClock).auto = true
+			k.p.World.CityPath = city
+			k.p.World.Env.Cfg = cfg
+			row := k.p.World.Census.Rows[k.it.Key]
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			if s := k.runKind(); s.Outcome != settledLanded || len(leaf.cfgs) != 1 {
+				t.Fatalf("settlement %+v, want one landed launch", s)
+			}
+			if got := k.meta("session_key"); got != "k-1" {
+				t.Errorf("session_key = %q, want the committed key k-1 kept", got)
+			}
+			if !strings.Contains(leaf.cfgs[0].Command, "--resume k-1") {
+				t.Errorf("launch command %q, want it to resume k-1", leaf.cfgs[0].Command)
+			}
+			if k.meta("continuation_reset_pending") != "" || k.meta("continuation_epoch") != "5" {
+				t.Errorf("reset pending %q, epoch %q; want the conversation untouched", k.meta("continuation_reset_pending"), k.meta("continuation_epoch"))
+			}
+		})
+	}
+}

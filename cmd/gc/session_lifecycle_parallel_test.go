@@ -11066,6 +11066,14 @@ func TestProbeLaunchTranscriptRule(t *testing.T) {
 		}
 	})
 
+	t.Run("a translated target probed for another family keeps the roots it was given", func(t *testing.T) {
+		target := mk(t, layoutAbsent, layoutAbsent)
+		present, probeable, consulted := probeLaunchTranscript(target, "codex", "k-1")
+		if present || len(consulted) != len(target.roots) {
+			t.Fatalf("probeLaunchTranscript = (%v, %v, %v), want the target's own roots %v and no transcript", present, probeable, consulted, target.roots)
+		}
+	})
+
 	t.Run("a provider outside the claude family is not probed in the pod's roots", func(t *testing.T) {
 		city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
 		tp.ResolvedProvider = &config.ResolvedProvider{Name: "codex", Command: "codex"}
@@ -11074,4 +11082,96 @@ func TestProbeLaunchTranscriptRule(t *testing.T) {
 			t.Fatalf("target %+v, want no translated roots for a provider that ignores them", target)
 		}
 	})
+}
+
+// Kills a wake failure that judges a pod session's conversation gone because
+// the translated root names only a mount point (gascity#42, BR-004, EX-005):
+// on a layout whose config dir sits on a volume gc does not declare, the
+// transcript the pod's agent wrote is found at the declared config dir, so the
+// failure of a rapid crash, a legacy start or a v2 start leaves the key alone,
+// whatever work_dir the row carries. A provider outside the claude family is
+// not probed in the pod's roots, so its answer is the one it always had.
+func TestPodSessionUndeclaredVolumeWakeFailure(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		rowWorkDir func(t *testing.T, city string) string
+		provider   string
+		wantKept   bool
+	}{
+		{name: "the transcript the pod wrote is kept", rowWorkDir: func(_ *testing.T, city string) string { return city }, provider: "claude", wantKept: true},
+		{name: "stale row work dir", rowWorkDir: func(t *testing.T, _ string) string { return staleRowWorkDir(t) }, provider: "claude", wantKept: true},
+		{name: "non-claude provider", rowWorkDir: func(_ *testing.T, city string) string { return city }, provider: "codex"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			city, cfg, tp := podUndeclaredVolumeCity(t, layoutProjectsEmpty, layoutFull, "")
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			clk := &clock.Fake{Time: now}
+			meta := map[string]string{
+				"template": "worker", "session_name": "worker", "state": "asleep", "provider": c.provider,
+				"session_key": "k-1", "started_config_hash": "h-1", "work_dir": c.rowWorkDir(t, city), "wake_attempts": "0",
+			}
+			keptOf := func(m map[string]string) bool {
+				return m["session_key"] == "k-1" && m["started_config_hash"] == "h-1"
+			}
+
+			t.Run("rapid crash", func(t *testing.T) {
+				store := beads.NewMemStore()
+				m := maps.Clone(meta)
+				m["last_woke_at"] = now.Add(-10 * time.Second).Format(time.RFC3339)
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: m})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := sessiontest.SeedBead(t, created)
+				if _, stab := checkStabilityAt(info, cfg, false, newDrainTracker(), sessionFrontDoor(store), t.TempDir(), clk, nil, wakeProbeTargetFor(cfg, city, tp, info), nil); !stab {
+					t.Fatal("rapid exit not recorded")
+				}
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := keptOf(stored.Metadata); got != c.wantKept || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("kept %v, wake_attempts %q (metadata %v); want kept %v and the attempt accrued", got, stored.Metadata["wake_attempts"], stored.Metadata, c.wantKept)
+				}
+			})
+
+			t.Run("legacy failed start", func(t *testing.T) {
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: maps.Clone(meta)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				prepared, err := prepareStartCandidateForCity(startCandidate{info: sessiontest.SeedBead(t, created), tp: tp},
+					city, "ville", cfg, nil, store, clk, io.Discard, nil, dispatchOptionSources{})
+				if err != nil {
+					t.Fatalf("prepareStartCandidateForCity: %v", err)
+				}
+				commitStartFailure(startResult{prepared: *prepared, err: errors.New("boom"), outcome: TraceOutcomeProviderError}, sessionFrontDoor(store), clk, events.Discard, 0, io.Discard, nil)
+				stored, err := store.Get(created.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The prepared start itself may clear a key it judges stale
+				// before the failure is recorded: the pair is what is judged.
+				if got := keptOf(stored.Metadata); got != c.wantKept || stored.Metadata["wake_attempts"] != "1" {
+					t.Fatalf("kept %v, wake_attempts %q (metadata %v); want kept %v and the attempt accrued", got, stored.Metadata["wake_attempts"], stored.Metadata, c.wantKept)
+				}
+			})
+
+			t.Run("v2 failure read", func(t *testing.T) {
+				store := beads.NewMemStore()
+				created, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:worker"}, Metadata: maps.Clone(meta)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := sessiontest.SeedBead(t, created)
+				read := readStartFailure(context.Background(), txCaps{}, startFailure{
+					cause: causeStartError, err: errors.New("boom"), row: row, cfg: cfg, cityPath: city, launch: tp, name: "worker", display: "worker",
+				})
+				if read.keeps != c.wantKept {
+					t.Fatalf("keeps = %v, want %v", read.keeps, c.wantKept)
+				}
+			})
+		})
+	}
 }
