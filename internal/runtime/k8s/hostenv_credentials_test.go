@@ -48,10 +48,13 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 				if err := os.WriteFile(tool, []byte(credentialCopyTool4a), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				for _, name := range []string{"cp", "mkdir", "git", "id", "useradd", "chmod", "chown", "sleep", "base64", "su"} {
+				for _, name := range []string{"cp", "mkdir", "git", "id", "useradd", "chmod", "chown", "sleep", "base64", "su", "cmp"} {
 					if err := os.Symlink(tool, filepath.Join(bin, name)); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if err := os.WriteFile(filepath.Join(root, "secret", ".credentials.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
 				}
 				cfg := runtime.Config{Command: "fixture-agent", Env: map[string]string{}}
 				imageHome := "/home/gcagent"
@@ -114,7 +117,8 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 				prepTrace := filepath.Join(root, "directory-preparation")
 				env = append(env, "PATH="+bin, "TMPDIR="+filepath.Join(root, "tmp"),
 					"COPY_TEST_LOG="+trace, "COPY_TEST_GIT_LOG="+gitTrace, "COPY_TEST_PREP_LOG="+prepTrace,
-					"COPY_TEST_SOURCE="+filepath.Join(root, "secret")+"/.", "COPY_TEST_PIN="+expected,
+					"COPY_TEST_SOURCE="+filepath.Join(root, "secret"), "COPY_TEST_DEST="+filepath.Join(expected, ".credentials.json"),
+					"COPY_TEST_PIN="+expected,
 					"COPY_TEST_PIN_PARENT="+filepath.Dir(expected), "COPY_TEST_WORKSPACE="+workspace)
 				if len(container.Command) != 2 || container.Command[0] != "/bin/sh" || container.Command[1] != "-c" {
 					t.Fatal("extend fixture for the changed entrypoint interpreter")
@@ -145,7 +149,7 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 					t.Fatalf("credential copy was not observed: %v", err)
 				}
 				lines := strings.Split(strings.TrimSpace(string(copied)), "\n")
-				if len(lines) != 1 || filepath.Clean(lines[0]) != filepath.Clean(expected) {
+				if len(lines) != 1 || filepath.Clean(lines[0]) != filepath.Join(filepath.Clean(expected), ".credentials.json") {
 					t.Errorf("credential destination %q differs from pinned CLAUDE_CONFIG_DIR %q for %s", lines, expected, shape)
 				}
 				gitSetup, err := os.ReadFile(gitTrace)
@@ -160,9 +164,9 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 const credentialCopyTool4a = `#!/bin/sh
 case "${0##*/}" in
   cp)
-    # Accept the shipped recursive/dereference copy of Secret contents.
-    # Reject a wrong/missing source without reading any source or destination.
-    if [ "$#" -ne 3 ] || [ "$1" != -rL ] || [ "$2" != "$COPY_TEST_SOURCE" ]; then
+    # Accept a dereferenced copy of one visible Secret key into its pinned
+    # destination. Reject a wrong/missing source without reading any file.
+    if [ "$#" -ne 3 ] || [ "$1" != -fL ] || [ "$2" != "$COPY_TEST_SOURCE/.credentials.json" ]; then
       printf 'invalid-source\n' >> "$COPY_TEST_LOG"
       exit 64
     fi
@@ -191,7 +195,15 @@ case "${0##*/}" in
       printf 'safe-directory\n' >> "$COPY_TEST_GIT_LOG"
     fi
     ;;
-  id|useradd|chmod|chown|sleep) exit 0 ;;
+  chmod)
+    if [ "$#" -eq 2 ] && { { [ "$1" = 0600 ] && [ "$2" = "$COPY_TEST_DEST" ]; } || [ "$1" = 0440 ]; }; then
+      exit 0
+    fi
+    printf 'invalid-chmod\n' >> "$COPY_TEST_LOG"
+    exit 64
+    ;;
+  cmp) exit 1 ;;
+  id|useradd|chown|sleep) exit 0 ;;
   *) exit 62 ;;
 esac
 `
