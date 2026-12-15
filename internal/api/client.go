@@ -2153,6 +2153,41 @@ func apiErrorFromResponse(status int, pd *genclient.ErrorModel) error {
 	if status >= 200 && status < 300 {
 		return nil
 	}
+	var detail string
+	if pd != nil && pd.Detail != nil {
+		detail = *pd.Detail
+	}
+	return &statusError{status: status, detail: detail, err: classifyAPIError(status, pd)}
+}
+
+// statusError carries the HTTP status and Problem Details detail of an error
+// response next to the error the client already classified for it. It changes
+// neither the message nor what errors.As finds below it; it only lets
+// ErrorStatus read the status back.
+type statusError struct {
+	status int
+	detail string
+	err    error
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
+
+// ErrorStatus reports the HTTP status and the Problem Details detail of an
+// error the server answered with (a 4xx or 5xx response). ok is false for an
+// error that is not a server answer: a transport failure, a client that could
+// not be built, or nil. The detail is the server's text, empty when the
+// response carried none; the title is not substituted for it.
+func ErrorStatus(err error) (status int, detail string, ok bool) {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return 0, "", false
+	}
+	return se.status, se.detail, true
+}
+
+// classifyAPIError maps a non-2xx response to the client's error types.
+func classifyAPIError(status int, pd *genclient.ErrorModel) error {
 	var detail, title string
 	if pd != nil {
 		if pd.Detail != nil {

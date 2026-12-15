@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/api/genclient"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/session"
@@ -2357,5 +2358,50 @@ func TestListWaitsViaBeadsCarriesPartial(t *testing.T) {
 	}
 	if !res.Body.Partial || !slices.Equal(res.Body.PartialErrors, []string{"rig x: down"}) {
 		t.Fatalf("WaitList = %+v, want Partial with [rig x: down]", res.Body)
+	}
+}
+
+func TestErrorStatusReadsTheServerAnswer(t *testing.T) {
+	detail := func(d string) *genclient.ErrorModel { return &genclient.ErrorModel{Detail: &d} }
+	title := "Forbidden"
+	tests := []struct {
+		name       string
+		status     int
+		pd         *genclient.ErrorModel
+		wantDetail string
+		wantMsg    string
+	}{
+		{"grant refused", http.StatusForbidden, detail("write grant rejected"), "write grant rejected", "API error: write grant rejected"},
+		{"read only", http.StatusForbidden, detail("read_only: mutations disabled"), "read_only: mutations disabled", "read_only: mutations disabled"},
+		{"not found", http.StatusNotFound, detail("not_found: city not found or not running: pod-city"), "not_found: city not found or not running: pod-city", "API error: not_found: city not found or not running: pod-city"},
+		{"conflict", http.StatusConflict, detail("live_subagents: sess-a has 1 live subagent"), "live_subagents: sess-a has 1 live subagent", "API error: live_subagents: sess-a has 1 live subagent"},
+		{"server error", http.StatusBadGateway, detail("upstream"), "upstream", "API error: upstream"},
+		{"no detail, a title", http.StatusForbidden, &genclient.ErrorModel{Title: &title}, "", "API error: Forbidden"},
+		{"no body", http.StatusUnauthorized, nil, "", "API returned 401"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := apiErrorFromResponse(tt.status, tt.pd)
+			if err == nil || err.Error() != tt.wantMsg {
+				t.Fatalf("apiErrorFromResponse(%d) = %v, want message %q", tt.status, err, tt.wantMsg)
+			}
+			status, gotDetail, ok := ErrorStatus(err)
+			if !ok || status != tt.status || gotDetail != tt.wantDetail {
+				t.Fatalf("ErrorStatus = (%d, %q, %v), want (%d, %q, true)", status, gotDetail, ok, tt.status, tt.wantDetail)
+			}
+			// The classification a caller already relies on is still found below the wrapper.
+			if got, want := IsServerError(err), tt.status >= 500; got != want {
+				t.Fatalf("IsServerError = %v, want %v", got, want)
+			}
+		})
+	}
+	if err := apiErrorFromResponse(http.StatusOK, nil); err != nil {
+		t.Fatalf("a 2xx answer is not an error, got %v", err)
+	}
+	if _, _, ok := ErrorStatus(&connError{err: errors.New("refused")}); ok {
+		t.Fatal("a transport failure is not a server answer")
+	}
+	if _, _, ok := ErrorStatus(nil); ok {
+		t.Fatal("nil is not a server answer")
 	}
 }
