@@ -367,7 +367,14 @@ func cmdHandoffRemoteWithForce(args []string, target string, force bool, stdout,
 		if sessionID == "" {
 			sessionID = targetInfo.sessionName
 		}
-		return doHandoffRemoteViaSupervisor(sup, client, msgStore, sessStore, rec, targetInfo.sessionName, sessionID, targetInfo.display, sender, args, force, stdout, stderr)
+		restartable := func() (bool, error) { return sessionRestartableByController(sessStore, targetInfo.sessionName) }
+		sendMail := func() (mail.Message, bool) {
+			return createHandoffMail(msgStore, sessStore, rec, sender, targetInfo.display, args, "HANDOFF: context cycle", []string{"priority:1"}, stderr)
+		}
+		clearRestart := func() error {
+			return clearRestartRequest(sessStore, nil, targetInfo.sessionName, targetInfo.sessionName)
+		}
+		return doHandoffRemoteViaSupervisor(sup, client, sessionID, targetInfo.display, restartable, sendMail, clearRestart, force, stdout, stderr)
 	}
 	sp, err := newSessionProvider()
 	if err != nil {
@@ -689,33 +696,38 @@ func doHandoffRemoteWithForce(cityPath string, msgStore, sessStore beads.Store, 
 // gives the real state of the target and proves it answers, and a pod that
 // cannot reach it sends no mail, as a worker site refuses before any write.
 // Restartability is the shared registry's, unchanged; the mail is the base's.
-// The stop is POST /session/{id}/kill, with force when the operator gave
+// The caller binds the registry and mail work, which runs only once the
+// supervisor answered: restartable reads whether the controller restarts the
+// target, sendMail creates the handoff mail (reporting its own failure on
+// stderr) and clearRestart clears a stale restart request on a target the
+// controller cannot restart. The stop is POST /session/{id}/kill, with force when the operator gave
 // --force: the server applies the refusal for live background subagents of
 // gc session kill and its 409 is returned as it is, so the pod does not guess
 // it. That refusal comes after the mail, which the message says: a retry
 // with --force sends the mail again. The supervisor writes the session.stopped
 // event of the kill itself, so the pod does not write one.
-func doHandoffRemoteViaSupervisor(sup podSupervisor, client *api.Client, msgStore, sessStore beads.Store, rec events.Recorder,
-	sessionName, sessionID, targetAddress, sender string, args []string, force bool, stdout, stderr io.Writer,
+func doHandoffRemoteViaSupervisor(sup podSupervisor, client *api.Client, sessionID, targetAddress string,
+	restartable func() (bool, error), sendMail func() (mail.Message, bool), clearRestart func() error,
+	force bool, stdout, stderr io.Writer,
 ) int {
 	view, err := client.GetSession(sessionID, false, 0)
 	if err != nil {
 		fmt.Fprintln(stderr, podSupervisorError("handoff", "GET /session/{id}", sup, err)) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	restartable, err := sessionRestartableByController(sessStore, sessionName)
+	canRestart, err := restartable()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc handoff: checking session type: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	running := restartable && view.Body.Running
+	running := canRestart && view.Body.Running
 
-	b, ok := createHandoffMail(msgStore, sessStore, rec, sender, targetAddress, args, "HANDOFF: context cycle", []string{"priority:1"}, stderr)
+	b, ok := sendMail()
 	if !ok {
 		return 1
 	}
-	if !restartable {
-		if err := clearRestartRequest(sessStore, nil, sessionName, sessionName); err != nil {
+	if !canRestart {
+		if err := clearRestart(); err != nil {
 			fmt.Fprintf(stderr, "gc handoff: clearing stale restart request: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}

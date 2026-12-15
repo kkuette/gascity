@@ -102,7 +102,8 @@ func cmdSessionWake(args []string, key string, stdout, stderr io.Writer, asJSON 
 		fmt.Fprintf(stderr, "gc session wake: %v\n", podErr) //nolint:errcheck // best-effort stderr
 		return 1
 	case viaSupervisor:
-		return wakeSessionThroughSupervisor(sup, store, cityPath, cfg, args[0], key, asJSON, stdout, stderr)
+		resolveID := func() (string, error) { return resolveSessionIDWithConfig(cityPath, cfg, store, args[0]) }
+		return wakeSessionThroughSupervisor(sup, resolveID, args[0], key, asJSON, stdout, stderr)
 	}
 	if note := podSupervisorNoAPINote("session wake", sup); note != "" {
 		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr

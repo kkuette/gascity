@@ -92,7 +92,19 @@ func cmdSessionReset(args []string, key string, stdout, stderr io.Writer, asJSON
 		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
 	}
 	if viaSupervisor {
-		return cmdSessionResetViaSupervisor(sup, store, cityPath, args[0], key, stdout, stderr, asJSON)
+		cfg, _ := loadCityConfig(cityPath, stderr)
+		sessStore := cliSessionStore(store, cfg, cityPath)
+		sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, args[0])
+		if err != nil {
+			fmt.Fprintf(stderr, "gc session reset: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		bead, err := sessStore.Get(sessionID)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc session reset: loading session %s: %v\n", sessionID, err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		return cmdSessionResetViaSupervisor(sup, sessionID, namedSessionIdentity(bead), key, stdout, stderr, asJSON)
 	}
 	if !cityUsesManagedReconciler(cityPath) {
 		fmt.Fprintln(stderr, "gc session reset: a managed controller must be running") //nolint:errcheck // best-effort stderr
@@ -200,25 +212,15 @@ func cmdSessionReset(args []string, key string, stdout, stderr io.Writer, asJSON
 // cmdSessionResetViaSupervisor is "gc session reset" from a session pod: the
 // pod has no controller socket and no runtime for the target, so the reset is
 // the supervisor's POST /session/{id}/reset, the route the controller's own
-// host takes. The target is resolved on the shared registry, as on a host; key
-// (empty sends none) is the request's Idempotency-Key, under which the
-// supervisor records the restart op, so the pod writes no op of its own, opens
-// no session provider and touches neither the circuit breaker nor the row. The
-// output is the host's, a rollback of an unfinished create aside: the
-// supervisor decides that and the route does not say which it did.
-func cmdSessionResetViaSupervisor(sup podSupervisor, store beads.Store, cityPath, target, key string, stdout, stderr io.Writer, asJSON bool) int {
-	cfg, _ := loadCityConfig(cityPath, stderr)
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, target)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session reset: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	bead, err := sessStore.Get(sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session reset: loading session %s: %v\n", sessionID, err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
+// host takes. The caller resolves the target on the shared registry, as on a
+// host, and loads its row before calling: sessionID is the resolved session
+// and identity its named-session identity, for the output. key (empty sends
+// none) is the request's Idempotency-Key, under which the supervisor records
+// the restart op, so the pod writes no op of its own, opens no session
+// provider and touches neither the circuit breaker nor the row. The output is
+// the host's, a rollback of an unfinished create aside: the supervisor decides
+// that and the route does not say which it did.
+func cmdSessionResetViaSupervisor(sup podSupervisor, sessionID, identity, key string, stdout, stderr io.Writer, asJSON bool) int {
 	client, err := sup.client()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session reset: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -228,7 +230,7 @@ func cmdSessionResetViaSupervisor(sup podSupervisor, store beads.Store, cityPath
 		fmt.Fprintln(stderr, podSupervisorError("session reset", "POST /session/{id}/reset", sup, err)) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	return emitSessionResetResult(stdout, stderr, asJSON, sessionID, namedSessionIdentity(bead), false, nil)
+	return emitSessionResetResult(stdout, stderr, asJSON, sessionID, identity, false, nil)
 }
 
 // emitSessionResetResult prints a reset's success output, a replay's included.

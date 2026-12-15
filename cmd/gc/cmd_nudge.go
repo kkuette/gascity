@@ -2304,7 +2304,14 @@ func deliverMailNotifyLegacy(target nudgeTarget, store beads.Store, sp runtime.P
 	// controller socket of its own answers there. Any other recipient, and any
 	// process that is not a pod of a city that publishes the supervisor's
 	// address, takes the path below unchanged.
-	if handled, queued, err := notifyDormantThroughSupervisor(target, store, opts, msg, messageID); handled {
+	var podFront *session.Store
+	if store != nil {
+		podFront = sessionFrontDoor(sessStore)
+	}
+	queueOnVolume := func() (session.WakeRequestOutcome, error) {
+		return enqueueManagedNudgeThenWake(target, store, newQueuedNudgeWithOptions(target.agentKey(), msg, "mail", time.Now(), opts))
+	}
+	if handled, queued, err := notifyDormantThroughSupervisor(target, podFront, queueOnVolume, msg, messageID); handled {
 		return queued, err
 	}
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)

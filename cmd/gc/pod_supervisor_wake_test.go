@@ -42,8 +42,8 @@ func closedSupervisorURL(t *testing.T) string {
 }
 
 // answerSubmit is the supervisor's answer to a submit: the 202 and, on the
-// event stream, the request's result with the given will_start verdict.
-func answerSubmit(t *testing.T, queued bool, willStart *bool, why string) func(w http.ResponseWriter, r *http.Request) {
+// event stream, the request's result, queued, with the given will_start verdict.
+func answerSubmit(t *testing.T, willStart *bool, why string) func(w http.ResponseWriter, r *http.Request) {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -56,7 +56,7 @@ func answerSubmit(t *testing.T, queued bool, willStart *bool, why string) func(w
 				"seq":  2,
 				"type": events.RequestResultSessionSubmit,
 				"payload": map[string]any{
-					"request_id": "req-1", "session_id": "sess-a", "queued": queued,
+					"request_id": "req-1", "session_id": "sess-a", "queued": true,
 					"intent": string(session.SubmitIntentFollowUp), "will_start": willStart,
 					"will_not_start_reason": why,
 				},
@@ -250,7 +250,7 @@ func setSessionMetadata(t *testing.T, cityDir, id string, meta map[string]string
 // message's key; nothing is queued on the volume and no "no managed wake"
 // line is written.
 func TestPodMailNotifyToADormantRecipientAsksTheSupervisor(t *testing.T) {
-	fake := newFakeSupervisor(t, answerSubmit(t, true, boolPtr(true), ""))
+	fake := newFakeSupervisor(t, answerSubmit(t, boolPtr(true), ""))
 	cityDir, id := podWakeCity(t, func() string { return fake.server.URL })
 	target, store := podNotifyTarget(t, cityDir)
 	warnings := notifyWarnings(t)
@@ -286,7 +286,7 @@ func TestPodMailNotifyToADormantRecipientAsksTheSupervisor(t *testing.T) {
 // follow_up intent and no resume (a resume would consume an operator's hold).
 func TestPodMailNotifySendsNoResumeAndNoReference(t *testing.T) {
 	var body map[string]any
-	answer := answerSubmit(t, true, boolPtr(true), "")
+	answer := answerSubmit(t, boolPtr(true), "")
 	fake := newFakeSupervisor(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -314,7 +314,7 @@ func TestPodMailNotifySendsNoResumeAndNoReference(t *testing.T) {
 // notice is sent, the supervisor says it will not start the session, and the
 // output says the recipient is held. The row's hold is untouched.
 func TestPodMailNotifyToAHeldRecipientWakesNothing(t *testing.T) {
-	fake := newFakeSupervisor(t, answerSubmit(t, true, boolPtr(false), "an operator holds the session"))
+	fake := newFakeSupervisor(t, answerSubmit(t, boolPtr(false), "an operator holds the session"))
 	cityDir, id := podWakeCity(t, func() string { return fake.server.URL })
 	setSessionMetadata(t, cityDir, id, map[string]string{"sleep_intent": string(session.SleepReasonUserHold)})
 	target, store := podNotifyTarget(t, cityDir)
@@ -338,7 +338,7 @@ func TestPodMailNotifyToAHeldRecipientWakesNothing(t *testing.T) {
 // TestPodMailNotifyWontStartSaysWhy: a dormant recipient the controller will not
 // start for a reason that is not a hold gets that reason in the output.
 func TestPodMailNotifyWontStartSaysWhy(t *testing.T) {
-	fake := newFakeSupervisor(t, answerSubmit(t, true, boolPtr(false), "its agent is suspended"))
+	fake := newFakeSupervisor(t, answerSubmit(t, boolPtr(false), "its agent is suspended"))
 	cityDir, _ := podWakeCity(t, func() string { return fake.server.URL })
 	target, store := podNotifyTarget(t, cityDir)
 	warnings := notifyWarnings(t)
@@ -357,7 +357,7 @@ func TestPodMailNotifyWontStartSaysWhy(t *testing.T) {
 func TestPodMailNotifyToAnAwakeRecipientKeepsTheVolumeQueue(t *testing.T) {
 	for _, key := range []string{"", "msg-1"} {
 		t.Run("message id "+key, func(t *testing.T) {
-			fake := newFakeSupervisor(t, answerSubmit(t, true, boolPtr(true), ""))
+			fake := newFakeSupervisor(t, answerSubmit(t, boolPtr(true), ""))
 			cityDir, id := podWakeCity(t, func() string { return fake.server.URL })
 			setSessionMetadata(t, cityDir, id, map[string]string{"state": string(session.StateActive)})
 			target, store := podNotifyTarget(t, cityDir)

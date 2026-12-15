@@ -12,7 +12,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/api/genclient"
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -164,18 +163,20 @@ func transportMessage(sup podSupervisor, err error) string {
 // registry and starts nothing itself. The supervisor records the wake, clears
 // the operator holds a wake clears and pushes the controller, as it does for
 // the same command on its own host. The target is resolved on the shared
-// registry, as the host's command resolves it; one the registry does not know
+// registry, as the host's command resolves it: resolveID is that resolution
+// of target, which the caller binds to the registry and which runs once the
+// client is built; one the registry does not know (session.ErrSessionNotFound)
 // is sent as given, for the supervisor to resolve (it also materializes a
 // configured named session). A 200 prints what the host's command prints; a
 // wake the supervisor recorded but the controller will not start is code 1
 // with the host's own sentence; anything else is podSupervisorError.
-func wakeSessionThroughSupervisor(sup podSupervisor, store beads.Store, cityPath string, cfg *config.City, target, key string, asJSON bool, stdout, stderr io.Writer) int {
+func wakeSessionThroughSupervisor(sup podSupervisor, resolveID func() (string, error), target, key string, asJSON bool, stdout, stderr io.Writer) int {
 	client, err := sup.client()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session wake: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	id, err := resolveSessionIDWithConfig(cityPath, cfg, store, target)
+	id, err := resolveID()
 	switch {
 	case errors.Is(err, session.ErrSessionNotFound):
 		id = target
@@ -255,7 +256,12 @@ func podNotifyRowDormant(front *session.Store, id string, now time.Time) (held, 
 // AC-4 asks for a non-zero code: the mail is on the ledger and the output
 // says what happened. A refusal of the supervisor that is not silence (grant,
 // read-only, unknown city) is a podNotifyError.
-func notifyDormantThroughSupervisor(target nudgeTarget, store beads.Store, opts queuedNudgeOptions, msg, messageID string) (handled, queued bool, err error) {
+//
+// front is the session front door over the recipient's registry, nil when the
+// caller has no store (the notice then takes the path of a host). queueOnVolume
+// records the wake and queues the notice on the shared volume; it runs only
+// when the supervisor did not answer.
+func notifyDormantThroughSupervisor(target nudgeTarget, front *session.Store, queueOnVolume func() (session.WakeRequestOutcome, error), msg, messageID string) (handled, queued bool, err error) {
 	sup, ok, err := podSupervisorTarget()
 	switch {
 	case err != nil:
@@ -266,10 +272,9 @@ func notifyDormantThroughSupervisor(target nudgeTarget, store beads.Store, opts 
 			fmt.Fprintln(nudgeWarningWriter, note) //nolint:errcheck // best-effort warning
 		}
 		return false, false, nil
-	case store == nil || target.sessionID == "":
+	case front == nil || target.sessionID == "":
 		return false, false, nil
 	}
-	front := sessionFrontDoor(cliSessionStore(store, target.cfg, target.cityPath))
 	held, dormant := podNotifyRowDormant(front, target.sessionID, time.Now().UTC())
 	if !dormant {
 		return false, false, nil
@@ -295,7 +300,7 @@ func notifyDormantThroughSupervisor(target nudgeTarget, store beads.Store, opts 
 	if !api.IsConnError(err) {
 		why = "the city's supervisor at " + sup.url + " could not take the notice (" + err.Error() + ")"
 	}
-	outcome, ferr := enqueueManagedNudgeThenWake(target, store, newQueuedNudgeWithOptions(target.agentKey(), msg, "mail", time.Now(), opts))
+	outcome, ferr := queueOnVolume()
 	if ferr != nil {
 		return true, false, podNotifyError{msg: fmt.Sprintf("%s, and queueing the notice on the volume failed: %v", why, ferr)}
 	}
