@@ -10,9 +10,11 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 )
 
-func writeOrderBackupExternalTestOrder(t *testing.T, cityPath, name string) {
+// writeOrderBackupExternalTestOrder writes the order "backup-order", which
+// requires gc-managed Dolt backups.
+func writeOrderBackupExternalTestOrder(t *testing.T, cityPath string) {
 	t.Helper()
-	writeOrderFiringRawOrder(t, cityPath, name, `[order]
+	writeOrderFiringRawOrder(t, cityPath, "backup-order", `[order]
 exec = "true"
 trigger = "cooldown"
 interval = "30s"
@@ -29,7 +31,7 @@ func TestOrderFiringCurrent_DoltBackupExternalOrderInapplicable(t *testing.T) {
 	t.Run("external reports inapplicable and stays OK", func(t *testing.T) {
 		cityPath, cfg := orderFiringTestCity(t)
 		cfg.Dolt.Backup = config.DoltBackupExternal
-		writeOrderBackupExternalTestOrder(t, cityPath, "backup-order")
+		writeOrderBackupExternalTestOrder(t, cityPath)
 		writeOrderFiringTestEvents(t, cityPath, events.Event{
 			Type: events.ControllerStarted,
 			Ts:   now.Add(-8 * time.Hour),
@@ -51,7 +53,7 @@ func TestOrderFiringCurrent_DoltBackupExternalOrderInapplicable(t *testing.T) {
 	t.Run("external leaves other orders monitored", func(t *testing.T) {
 		cityPath, cfg := orderFiringTestCity(t)
 		cfg.Dolt.Backup = config.DoltBackupExternal
-		writeOrderBackupExternalTestOrder(t, cityPath, "backup-order")
+		writeOrderBackupExternalTestOrder(t, cityPath)
 		writeOrderFiringTestOrder(t, cityPath, "ordinary", "cooldown", "30s")
 		writeOrderFiringTestEvents(t, cityPath, events.Event{
 			Type: events.ControllerStarted,
@@ -79,7 +81,7 @@ func TestOrderFiringCurrent_DoltBackupExternalOrderInapplicable(t *testing.T) {
 		t.Run(name+" monitors the order as today", func(t *testing.T) {
 			cityPath, cfg := orderFiringTestCity(t)
 			cfg.Dolt.Backup = backup
-			writeOrderBackupExternalTestOrder(t, cityPath, "backup-order")
+			writeOrderBackupExternalTestOrder(t, cityPath)
 			writeOrderFiringTestEvents(t, cityPath, events.Event{
 				Type: events.ControllerStarted,
 				Ts:   now.Add(-8 * time.Hour),
@@ -104,7 +106,7 @@ func TestOrderDispatchFloor_DoltBackupExternalOrderOutOfRing(t *testing.T) {
 		t.Helper()
 		cityPath, cfg := orderDispatchFloorCity(t, "30s", 0)
 		cfg.Dolt.Backup = backup
-		writeOrderBackupExternalTestOrder(t, cityPath, "backup-order")
+		writeOrderBackupExternalTestOrder(t, cityPath)
 		writeOrderDispatchFloorFillers(t, filepath.Join(cityPath, "orders"), "ring", 4)
 		return runOrderDispatchFloorTest(t, cfg, cityPath)
 	}
