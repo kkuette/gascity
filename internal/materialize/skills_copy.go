@@ -180,11 +180,11 @@ func fingerprintEntries(entries []treeEntry) string {
 	for _, e := range entries {
 		switch {
 		case e.Dir:
-			fmt.Fprintf(h, "d %s\n", strconv.Quote(e.Rel))
+			fmt.Fprintf(h, "d %s\n", strconv.Quote(e.Rel)) //nolint:errcheck // hash.Write never errors
 		case e.Exec:
-			fmt.Fprintf(h, "f %s x %s\n", strconv.Quote(e.Rel), e.Sum)
+			fmt.Fprintf(h, "f %s x %s\n", strconv.Quote(e.Rel), e.Sum) //nolint:errcheck // hash.Write never errors
 		default:
-			fmt.Fprintf(h, "f %s - %s\n", strconv.Quote(e.Rel), e.Sum)
+			fmt.Fprintf(h, "f %s - %s\n", strconv.Quote(e.Rel), e.Sum) //nolint:errcheck // hash.Write never errors
 		}
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))

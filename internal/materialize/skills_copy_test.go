@@ -88,7 +88,7 @@ type fsNode struct {
 func snapshotTree(t *testing.T, root string) map[string]fsNode {
 	t.Helper()
 	out := map[string]fsNode{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -333,21 +333,23 @@ func TestRunCopyModeRefreshesChangedSkillOnly(t *testing.T) {
 }
 
 func TestRunCopyModeRefreshesDamagedCopy(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, dir string){
-		"file removed":  func(t *testing.T, dir string) { _ = os.Remove(filepath.Join(dir, "sub", "x.md")) },
-		"skill missing": func(t *testing.T, dir string) { _ = os.Remove(filepath.Join(dir, "SKILL.md")) },
-		"file resized": func(t *testing.T, dir string) {
-			_ = os.WriteFile(filepath.Join(dir, "sub", "x.md"), []byte("longer than before\n"), 0o644)
+	for name, damage := range map[string]func(dir string) error{
+		"file removed":  func(dir string) error { return os.Remove(filepath.Join(dir, "sub", "x.md")) },
+		"skill missing": func(dir string) error { return os.Remove(filepath.Join(dir, "SKILL.md")) },
+		"file resized": func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, "sub", "x.md"), []byte("longer than before\n"), 0o644)
 		},
-		"extra file": func(t *testing.T, dir string) { _ = os.WriteFile(filepath.Join(dir, "stray"), nil, 0o644) },
-		"exec bit":   func(t *testing.T, dir string) { _ = os.Chmod(filepath.Join(dir, "sub", "x.md"), 0o755) },
+		"extra file": func(dir string) error { return os.WriteFile(filepath.Join(dir, "stray"), nil, 0o644) },
+		"exec bit":   func(dir string) error { return os.Chmod(filepath.Join(dir, "sub", "x.md"), 0o755) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newCopyFixture(t)
 			alpha := f.skill("alpha", map[string]string{"SKILL.md": "one\n", "sub/x.md": "xx\n"})
 			req := f.request(DeliverCopy, alpha)
 			f.run(req)
-			damage(t, filepath.Join(f.sink, "alpha"))
+			if err := damage(filepath.Join(f.sink, "alpha")); err != nil {
+				t.Fatal(err)
+			}
 			res := f.run(req)
 			if want := []string{"alpha"}; !reflect.DeepEqual(res.Refreshed, want) {
 				t.Fatalf("Refreshed = %v, want %v", res.Refreshed, want)
@@ -670,7 +672,7 @@ func TestRunCopyModeDryRunWritesNothing(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(f.sink, "beta")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(beta.Source), filepath.Join(f.sink, "beta")); err != nil {
+	if err := os.Symlink(beta.Source, filepath.Join(f.sink, "beta")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(alpha.Source, "SKILL.md"), []byte("changed\n"), 0o644); err != nil {
