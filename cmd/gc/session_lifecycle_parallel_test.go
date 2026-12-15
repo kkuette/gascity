@@ -10493,6 +10493,46 @@ func TestLaunchTranscriptTarget(t *testing.T) {
 	}
 }
 
+// Pins that launchTranscriptTarget routes by the session name it is handed
+// (gascity#42): under the hybrid rule one template is a pod session for one
+// name and a local session for another, and an empty name falls back to the
+// template's own.
+func TestLaunchTranscriptTargetRoutesBySessionName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("GC_K8S_VOLUME_MOUNTS", "")
+	t.Setenv("GC_SESSION", "")
+	t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+	city := "/gc/cities/ville"
+	cfg := &config.City{Session: config.SessionConfig{
+		Provider:    "hybrid",
+		RemoteMatch: "remote-",
+		K8s:         config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "city-volume", MountPath: "/workspace"}}},
+	}}
+	tp := TemplateParams{
+		SessionName:              "remote-worker",
+		OperatorEnv:              map[string]string{"CLAUDE_CONFIG_DIR": "/workspace/.claude"},
+		EffectiveSessionProvider: "hybrid",
+	}
+	for _, c := range []struct {
+		name        string
+		sessionName string
+		wantRoots   []string
+		wantDir     string
+	}{
+		{name: "a name the rule sends to k8s", sessionName: "remote-worker", wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace"},
+		{name: "a name the rule keeps local", sessionName: "local-worker", wantRoots: []string{"/workspace/.claude/projects"}, wantDir: city},
+		{name: "no name: the template's own", sessionName: "", wantRoots: []string{"/gc/cities/ville/.claude/projects"}, wantDir: "/workspace"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			roots, dir, ok := launchTranscriptTarget(cfg, city, tp, c.sessionName, city)
+			if !ok || dir != c.wantDir || !reflect.DeepEqual(roots, c.wantRoots) {
+				t.Fatalf("launchTranscriptTarget(%q) = (%v, %q, %v), want (%v, %q, true)", c.sessionName, roots, dir, ok, c.wantRoots, c.wantDir)
+			}
+		})
+	}
+}
+
 // Kills a wake failure that probes a pod session's conversation in the
 // supervisor's path space (gascity#28, WI-3b, BR-007, R-3): every entrance of
 // the wake failure (the stability check of a rapid crash, the legacy failed
