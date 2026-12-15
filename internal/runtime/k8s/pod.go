@@ -262,8 +262,10 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 // CLAUDE.md, settings and state: there the copy always replaces
 // .credentials.json from the Secret, seeds missing files in 0600, and keeps
 // existing files untouched in content and mode, writing one line on stderr
-// for each kept file whose content differs from the Secret. The step's exit
-// status is ignored either way.
+// for each kept file whose content differs from the Secret. The global git
+// safe.directory wildcard is added only when it is missing, so repeated
+// starts on a persistent HOME leave a single entry. The step's exit status is
+// ignored either way.
 func podCredCopy(cfg runtime.Config, configDir string) string {
 	user := cfg.Env["LINUX_USERNAME"]
 	claudeDir := shellquote.Quote(configDir)
@@ -271,7 +273,7 @@ func podCredCopy(cfg runtime.Config, configDir string) string {
 	if configDir != claudeConfigDir(user) {
 		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
 	}
-	script := fmt.Sprintf(`d=%s; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; %sdone; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, body)
+	script := fmt.Sprintf(`d=%s; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; %sdone; git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*' || git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, body)
 	if user != "" && podPreTrustsClaude(cfg) {
 		script += fmt.Sprintf(`chown -R %s %s; `, shellquote.Quote(user), claudeDir)
 	}

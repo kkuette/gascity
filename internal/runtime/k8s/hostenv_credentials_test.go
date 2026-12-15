@@ -153,8 +153,10 @@ func TestCredCopyAndClaudeConfigDirShareOneValue(t *testing.T) {
 					t.Errorf("credential destination %q differs from pinned CLAUDE_CONFIG_DIR %q for %s", lines, expected, shape)
 				}
 				gitSetup, err := os.ReadFile(gitTrace)
-				if err != nil || !strings.Contains(string(gitSetup), "safe-directory\n") {
+				if err != nil {
 					t.Errorf("credential setup lost its Git global safe.directory command: %v", err)
+				} else if got := strings.Count(string(gitSetup), "safe-directory\n"); got != 1 {
+					t.Errorf("Git global safe.directory command ran %d times, want once: %q", got, gitSetup)
 				}
 			})
 		}
@@ -190,10 +192,17 @@ case "${0##*/}" in
     ;;
   base64|su) exit 61 ;;
   git)
+    if [ "$#" -eq 4 ] && [ "$1" = config ] && [ "$2" = --global ] &&
+       [ "$3" = --get-all ] && [ "$4" = safe.directory ]; then
+      exit 0
+    fi
     if [ "$#" -eq 5 ] && [ "$1" = config ] && [ "$2" = --global ] &&
        [ "$3" = --add ] && [ "$4" = safe.directory ] && [ "$5" = '*' ]; then
       printf 'safe-directory\n' >> "$COPY_TEST_GIT_LOG"
+      exit 0
     fi
+    printf 'invalid-git\n' >> "$COPY_TEST_LOG"
+    exit 64
     ;;
   chmod)
     if [ "$#" -eq 2 ] && { { [ "$1" = 0600 ] && [ "$2" = "$COPY_TEST_DEST" ]; } || [ "$1" = 0440 ]; }; then

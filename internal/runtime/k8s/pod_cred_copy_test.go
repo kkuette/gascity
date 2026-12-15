@@ -119,6 +119,80 @@ func runCredCopyScript(t *testing.T, cfg runtime.Config, dir, destOverride strin
 	return credCopyExecution{Source: secret, Dest: dest, Home: home, Stdout: stdout.String(), Stderr: stderr.String(), Err: err}
 }
 
+// credCopyHome shares one HOME (and its global git configuration) across
+// several runs of the emitted command, so the git safe.directory guard can be
+// observed over successive starts.
+type credCopyHome struct {
+	Source string
+	Dest   string
+	Home   string
+}
+
+func newCredCopyHome(t *testing.T, dir string) credCopyHome {
+	t.Helper()
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return credCopyHome{
+		Source: secretVolumeFixture(t),
+		Dest:   filepath.Join(base, "claude"),
+		Home:   home,
+	}
+}
+
+// env returns a fresh environment for a shell or git command run against this
+// HOME, with path as PATH.
+func (h credCopyHome) env(path string) []string {
+	return []string{
+		"HOME=" + h.Home,
+		"PATH=" + path,
+		"GIT_CONFIG_GLOBAL=" + filepath.Join(h.Home, ".gitconfig"),
+	}
+}
+
+// run executes podCredCopy's script for dir once against this HOME, with the
+// Secret mount and destination remapped to the scratch tree. suffix is
+// appended verbatim inside the same sh -c; the emitted script already ends
+// with a separator, so the caller passes the next command itself.
+func (h credCopyHome) run(t *testing.T, cfg runtime.Config, dir, path, suffix string) credCopyExecution {
+	t.Helper()
+	script := strings.NewReplacer("/tmp/claude-secret", h.Source, dir, h.Dest).Replace(podCredCopy(cfg, dir)) + suffix
+	cmd := exec.Command("/bin/sh", "-c", "umask 022; "+script)
+	cmd.Env = h.env(path)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return credCopyExecution{Source: h.Source, Dest: h.Dest, Home: h.Home, Stdout: stdout.String(), Stderr: stderr.String(), Err: err}
+}
+
+// gitConfigGlobal reads every value of key from this HOME's global git
+// configuration with the real git binary.
+func (h credCopyHome) gitConfigGlobal(t *testing.T, path, key string) []string {
+	t.Helper()
+	cmd := exec.Command("git", "config", "--global", "--get-all", key)
+	cmd.Env = h.env(path)
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return nil
+		}
+		t.Fatalf("git config --global --get-all %s: %v", key, err)
+	}
+	return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+}
+
+func (h credCopyHome) addGitSafeDirectory(t *testing.T, path, value string) {
+	t.Helper()
+	cmd := exec.Command("git", "config", "--global", "--add", "safe.directory", value)
+	cmd.Env = h.env(path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seeding safe.directory = %s: %v: %s", value, err, out)
+	}
+}
+
 // TestCredCopySkipsSecretInternalsAndSets0600 runs the real entrypoint copy
 // against a Secret volume tree: the ..-prefixed volume internals never reach
 // the destination, every file written from the Secret is 0600, and the
@@ -540,6 +614,136 @@ func TestCredCopyEphemeralNeverLogs(t *testing.T) {
 		t.Errorf("stdout = %q, want empty", res.Stdout)
 	}
 	credCopyAssertNoSecretInternals(t, res.Dest)
+}
+
+// Two starts on a persistent HOME add safe.directory = * once (REQ-8, AC-5).
+func TestCredCopyAddsSafeDirectoryOnce(t *testing.T) {
+	credCopyRequireTools(t, "git", "grep")
+	cfg := runtime.Config{Command: "/bin/bash"}
+	path := os.Getenv("PATH")
+	h := newCredCopyHome(t, podLocalClaudeDir)
+	for run := 1; run <= 2; run++ {
+		res := h.run(t, cfg, podLocalClaudeDir, path, "")
+		if res.Err != nil {
+			t.Fatalf("run %d failed: %v\nstdout: %s\nstderr: %s", run, res.Err, res.Stdout, res.Stderr)
+		}
+		if res.Stdout != "" || res.Stderr != "" {
+			t.Errorf("run %d output: stdout=%q stderr=%q, want empty", run, res.Stdout, res.Stderr)
+		}
+	}
+	values := h.gitConfigGlobal(t, path, "safe.directory")
+	stars := 0
+	for _, value := range values {
+		if value == "*" {
+			stars++
+		}
+	}
+	if stars != 1 {
+		t.Errorf("safe.directory = * appears %d times after two starts (%v), want once", stars, values)
+	}
+	data, err := os.ReadFile(filepath.Join(h.Home, ".gitconfig"))
+	if err != nil {
+		t.Fatalf("$HOME/.gitconfig missing after two starts: %v", err)
+	}
+	starLines := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "directory = *" {
+			starLines++
+		}
+	}
+	if starLines != 1 {
+		t.Errorf("$HOME/.gitconfig has %d 'directory = *' entries, want 1:\n%s", starLines, data)
+	}
+}
+
+// Another safe.directory value already present is preserved while * is added
+// only once over two starts (REQ-8, AC-5).
+func TestCredCopyPreservesOtherSafeDirectoryValues(t *testing.T) {
+	credCopyRequireTools(t, "git", "grep")
+	cfg := runtime.Config{Command: "/bin/bash"}
+	path := os.Getenv("PATH")
+	h := newCredCopyHome(t, podLocalClaudeDir)
+	h.addGitSafeDirectory(t, path, "/workspace")
+	for run := 1; run <= 2; run++ {
+		res := h.run(t, cfg, podLocalClaudeDir, path, "")
+		if res.Err != nil {
+			t.Fatalf("run %d failed: %v\nstdout: %s\nstderr: %s", run, res.Err, res.Stdout, res.Stderr)
+		}
+		if res.Stdout != "" || res.Stderr != "" {
+			t.Errorf("run %d output: stdout=%q stderr=%q, want empty", run, res.Stdout, res.Stderr)
+		}
+	}
+	values := h.gitConfigGlobal(t, path, "safe.directory")
+	hasPath := false
+	stars := 0
+	for _, value := range values {
+		switch value {
+		case "/workspace":
+			hasPath = true
+		case "*":
+			stars++
+		}
+	}
+	if !hasPath {
+		t.Errorf("safe.directory = /workspace was not preserved: %v", values)
+	}
+	if stars != 1 {
+		t.Errorf("safe.directory = * appears %d times after two starts (%v), want once", stars, values)
+	}
+}
+
+// Git errors stay silent and never fail the entry command: the copy still
+// happens and the command continues (REQ-8, REQ-9, AC-5).
+func TestCredCopyIgnoresGitErrorsSilently(t *testing.T) {
+	credCopyRequireTools(t, "grep")
+	cfg := runtime.Config{Command: "/bin/bash"}
+	h := newCredCopyHome(t, podLocalClaudeDir)
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
+	res := h.run(t, cfg, podLocalClaudeDir, path, "echo continued")
+	if res.Err != nil {
+		t.Fatalf("credential copy failed with a failing git: %v\nstdout: %s\nstderr: %s", res.Err, res.Stdout, res.Stderr)
+	}
+	credPath := filepath.Join(res.Dest, ".credentials.json")
+	if got, want := credCopyReadFile(t, credPath), credCopyReadFile(t, filepath.Join(res.Source, ".credentials.json")); got != want {
+		t.Errorf(".credentials.json = %q, want the Secret's %q", got, want)
+	}
+	credCopyAssertMode(t, credPath, 0o600)
+	if res.Stdout != "continued\n" {
+		t.Errorf("stdout = %q, want only the continued marker", res.Stdout)
+	}
+	if res.Stderr != "" {
+		t.Errorf("stderr = %q, want empty (git and grep errors silenced)", res.Stderr)
+	}
+	for _, out := range []string{res.Stdout, res.Stderr} {
+		if strings.Contains(out, credCopySecretWitness) {
+			t.Errorf("Secret content witness leaked to the output: %q", out)
+		}
+	}
+}
+
+// The conditional git guard sits after the copy loop and before the dynamic
+// user's chown suffix, so AC-4's chown under LINUX_USERNAME is preserved.
+func TestCredCopyAddsSafeDirectoryOnlyWhenMissingInDeclaredDir(t *testing.T) {
+	const declaredDir = "/workspace/.claude-state/worker"
+	cfg := runtime.Config{Command: "/bin/claude", ProcessNames: []string{"claude"}, Env: map[string]string{"LINUX_USERNAME": "dev"}}
+	script := podCredCopy(cfg, declaredDir)
+	const guard = `git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*' || git config --global --add safe.directory '*' 2>/dev/null;`
+	if strings.Count(script, guard) != 1 {
+		t.Errorf("entrypoint lacks the single conditional safe.directory guard:\n%s", script)
+	}
+	if strings.Count(script, "--add safe.directory") != 1 {
+		t.Errorf("entrypoint adds safe.directory other than once through the guard:\n%s", script)
+	}
+	doneAt := strings.LastIndex(script, "done;")
+	guardAt := strings.Index(script, guard)
+	chownAt := strings.Index(script, "chown -R")
+	if doneAt < 0 || guardAt < doneAt || chownAt < guardAt {
+		t.Errorf("guard must follow the copy loop and precede the chown suffix (done=%d guard=%d chown=%d):\n%s", doneAt, guardAt, chownAt, script)
+	}
 }
 
 func credCopyReadFile(t *testing.T, path string) string {
