@@ -10285,7 +10285,7 @@ func TestPodSessionRecordsSessionKeyAcrossPathSpacesLegacyStart(t *testing.T) {
 // resumed, not cleared as stale for a project name derived from the
 // supervisor's /gc/cities/<ville>.
 func TestPodSessionResumeProbeLegacyStart(t *testing.T) {
-	city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+	city, cfg, tp := podResumeCity(t, "-workspace")
 	store := beads.NewMemStore()
 	created, err := store.Create(beads.Bead{
 		Title:  "worker",
@@ -10364,7 +10364,7 @@ func TestPodSessionResumeProbeLayouts(t *testing.T) {
 		{name: "a declared config dir on the volume holding no transcript clears the key (AC-004)", slug: func(string) string { return "" }},
 		{
 			name: "a transcript only under the supervisor-side project name is not counted (EX-006)",
-			slug: func(city string) string { return sessionlog.ProjectSlug(city) },
+			slug: sessionlog.ProjectSlug,
 		},
 		{
 			name: "a city with no volume mounted is probed as before (EX-007)",
@@ -10394,8 +10394,8 @@ func TestPodSessionResumeProbeLayouts(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			// The slug is derived from the city, which the helper makes: build it
 			// once to learn the city, then again with the slug that case wants.
-			city, _, _ := podResumeCity(t, "k-1", "")
-			city, cfg, tp := podResumeCity(t, "k-1", c.slug(city))
+			city, _, _ := podResumeCity(t, "")
+			city, cfg, tp := podResumeCity(t, c.slug(city))
 			if c.mutate != nil {
 				c.mutate(cfg, &tp)
 			}
@@ -10415,7 +10415,7 @@ func TestPodSessionResumeProbeLayouts(t *testing.T) {
 // only a keep. The probe is the one a pod session gets when its pod-local
 // config dir cannot be seen from the controller: not probeable, key kept.
 func TestPodSessionRefusedResumeStillResets(t *testing.T) {
-	city, cfg, tp := podResumeCity(t, "k-1", "")
+	city, cfg, tp := podResumeCity(t, "")
 	tp.OperatorEnv = nil
 	if _, _, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); probeable {
 		t.Fatal("a pod-local config dir reads probeable from the controller, want not probeable (key kept)")
@@ -10511,7 +10511,7 @@ func TestPodSessionResumeProbeWakeFailure(t *testing.T) {
 		{name: "a declared config dir on the volume holding no transcript resets", slug: func(string) string { return "" }},
 		{
 			name: "a transcript only under the supervisor-side project name resets",
-			slug: func(city string) string { return sessionlog.ProjectSlug(city) },
+			slug: sessionlog.ProjectSlug,
 		},
 		{
 			name:   "a city with no volume mounted is probed as before",
@@ -10535,8 +10535,8 @@ func TestPodSessionResumeProbeWakeFailure(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			city, _, _ := podResumeCity(t, "k-1", "")
-			city, cfg, tp := podResumeCity(t, "k-1", c.slug(city))
+			city, _, _ := podResumeCity(t, "")
+			city, cfg, tp := podResumeCity(t, c.slug(city))
 			if c.mutate != nil {
 				c.mutate(cfg, &tp)
 			}
@@ -10639,7 +10639,7 @@ func TestPodSessionResumeProbeFollowsTheRuntimeRoute(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("GC_SESSION", c.env)
-			city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+			city, cfg, tp := podResumeCity(t, "-workspace")
 			c.mutate(cfg, &tp)
 			if _, dir, probeable := launchTranscriptTarget(cfg, city, tp, "worker", city); !probeable || dir != "/workspace" {
 				t.Fatalf("launchTranscriptTarget dir %q, probeable %v; want the pod's /workspace, probeable", dir, probeable)
@@ -10709,7 +10709,7 @@ func TestLaunchTranscriptTargetByTranscriptProvider(t *testing.T) {
 func TestPodSessionResumeProbeNonClaudeKeyedProvider(t *testing.T) {
 	for _, command := range []string{"copilot", "pi"} {
 		t.Run(command, func(t *testing.T) {
-			city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+			city, cfg, tp := podResumeCity(t, "-workspace")
 			tp.ResolvedProvider = &config.ResolvedProvider{Name: command, Command: command, SessionIDFlag: "--session-id", ResumeFlag: "--resume", ResumeStyle: "flag"}
 
 			t.Run("start", func(t *testing.T) {

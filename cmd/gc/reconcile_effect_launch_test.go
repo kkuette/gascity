@@ -1790,12 +1790,12 @@ func TestPodSessionRecordsSessionKeyAcrossPathSpacesV2PreWake(t *testing.T) {
 // podResumeCity builds the layout of a named pod session whose conversation
 // survives the pod (gascity#28, WI-3): a /gc/cities/<ville>-shaped controller
 // city, the city volume mounted at /workspace, an operator-declared
-// CLAUDE_CONFIG_DIR on that volume, and the keyed transcript the agent wrote
+// CLAUDE_CONFIG_DIR on that volume, and the transcript of key k-1 the agent wrote
 // there under the project name its pod working dir (/workspace) gives, or
 // under slug when it is not "-workspace" (a name derived elsewhere), or nowhere
 // when slug is empty. It returns the city and the config whose [session.k8s]
 // mounts the volume, and the template params of the session.
-func podResumeCity(t *testing.T, key, slug string) (string, *config.City, TemplateParams) {
+func podResumeCity(t *testing.T, slug string) (string, *config.City, TemplateParams) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", "")
@@ -1809,7 +1809,7 @@ func podResumeCity(t *testing.T, key, slug string) (string, *config.City, Templa
 		t.Fatal(err)
 	}
 	if slug != "" {
-		if err := os.WriteFile(filepath.Join(projects, key+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(projects, "k-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1833,7 +1833,7 @@ func podResumeCity(t *testing.T, key, slug string) (string, *config.City, Templa
 // resumed, not cleared as stale for a project name derived from the
 // supervisor's /gc/cities/<ville>.
 func TestPodSessionResumeProbeV2PreWake(t *testing.T) {
-	city, cfg, tp := podResumeCity(t, "k-1", "-workspace")
+	city, cfg, tp := podResumeCity(t, "-workspace")
 	k, leaf := launchKit(t, "asleep", "session_key", "k-1", "started_config_hash", "h0", "continuation_epoch", "5")
 	k.p.Clock.(*fakePlannerClock).auto = true
 	k.p.World.CityPath = city

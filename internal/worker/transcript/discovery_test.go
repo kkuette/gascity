@@ -959,17 +959,21 @@ func TestClaudeConfigProjectsRoot(t *testing.T) {
 // (gascity#28, review R2): only a claude-family provider's keyed probe searches
 // the roots it is given.
 func TestKeyedProbeHonorsRoots(t *testing.T) {
-	for provider, want := range map[string]bool{
-		"claude":       true,
-		" Claude-Eco ": true,
-		"copilot":      false,
-		"kiro":         false,
-		"kimi":         false,
-		"pi":           false,
-		"antigravity":  false,
-		"codex":        false,
-		"":             false,
+	for _, tt := range []struct {
+		provider string
+		want     bool
+	}{
+		{"claude", true},
+		{" Claude-Eco ", true},
+		{"copilot", false},
+		{"kiro", false},
+		{"kimi", false},
+		{"pi", false},
+		{"antigravity", false},
+		{"codex", false},
+		{"", false},
 	} {
+		provider, want := tt.provider, tt.want
 		if got := KeyedProbeHonorsRoots(provider); got != want {
 			t.Errorf("KeyedProbeHonorsRoots(%q) = %v, want %v", provider, got, want)
 		}
