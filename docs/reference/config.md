@@ -94,7 +94,7 @@ Agent defines a configured agent in the city.
 | `pre_start` | []string |  |  | PreStart is a list of shell commands run before session creation. Commands run on the target filesystem: locally for tmux, inside the pod/container for exec providers, and on gc's host for an exec runtime whose handshake declares fs.host with locality local. Template variables same as session_setup. On failure, the last 4 KiB of the command's stdout/stderr is included in the error and may appear in controller and reconciler logs; avoid set -x or echoing secrets in setup commands. |
 | `prompt_template` | string |  |  | PromptTemplate is the path to this agent's prompt template file. Relative paths resolve against the directory of the file that declares the agent: the city directory for city.toml, the fragment's directory for an included fragment, and the pack directory for an agent a pack declares — in pack.toml or in agents/&lt;name&gt;/agent.toml alike. Paths prefixed with "//" resolve against the city root. |
 | `nudge` | string |  |  | Nudge is text typed into the agent's session after startup. Used for CLI agents that don't accept command-line prompts. Claim recovery never re-sends it: when a pool session's work stays unclaimed or unstarted past the 90-second recovery grace period, the controller sends its own built-in "gc hook --claim" instruction instead, whatever Nudge says. The legacy continuation-claim and unstarted-claim backstops still nudge only agents whose Nudge is non-empty; an empty or whitespace-only Nudge leaves those two silent. |
-| `session` | string |  |  | Session overrides the session transport for this agent. "" (default) uses the city-level session provider (typically tmux). "acp" uses the Agent Client Protocol (JSON-RPC over stdio). The agent's resolved provider must have supports_acp = true. Enum: `acp` |
+| `session` | string |  |  | Session overrides the session transport for this agent. "" (default) uses the city-level session provider (typically tmux). "acp" uses the Agent Client Protocol (JSON-RPC over stdio). The agent's resolved provider must have supports_acp = true. "tmux" pins the CLI transport for a provider that defaults to ACP (such as opencode); the city-level session provider still routes the session, so under hybrid or k8s it can land in a pod. Enum: `acp`, `tmux` |
 | `provider` | string |  |  | Provider names the provider preset to use for this agent. |
 | `context_advisory` | ContextAdvisory |  |  | ContextAdvisory overrides context-pressure guidance for this agent. |
 | `upstream` | string |  |  | Upstream selects the model-serving endpoint (a key in [upstreams]) for this agent — WHO serves the model. "" (default) falls back to agent_defaults.upstream; if still empty, no upstream env is injected (ambient behavior). Switching it relaunches the agent in the warm box. |
@@ -291,7 +291,7 @@ BeadPolicyConfig holds storage and retention defaults for a named bead use.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `storage` | string |  |  | Storage selects the intended persistence tier: "history", "no_history", or "ephemeral". Creation paths apply this incrementally as they opt in. Enum: `history`, `no_history`, `ephemeral` |
-| `delete_after_close` | string |  |  | DeleteAfterClose deletes matching GC-owned beads after they have been closed for this duration. Accepts Go duration syntax plus whole-day "d" units, e.g. "7d" or "1d12h". ApplyBeadPolicyDefaults fills in a non-empty default for recognized policy types (order_tracking: "7d"), so this field is populated after config load even when the city.toml omits it. |
+| `delete_after_close` | string |  |  | DeleteAfterClose deletes matching GC-owned beads after they have been closed for this duration. Accepts Go duration syntax plus whole-day "d" units, e.g. "7d" or "1d12h". ApplyBeadPolicyDefaults fills in a non-empty default for recognized policy types (order_tracking: "24h"), so this field is populated after config load even when the city.toml omits it. |
 
 ## BeadsConfig
 
@@ -428,6 +428,7 @@ DoltConfig holds optional dolt server overrides.
 | `write_timeout_millis` | integer |  | `300000` | WriteTimeoutMillis overrides the managed Dolt listener write_timeout_millis. 0 means use the managed default. |
 | `wait_timeout_seconds` | integer |  | `30` | WaitTimeoutSeconds overrides the managed server's wait_timeout system variable. Despite the name, wait_timeout does not currently reap idle connections -- measured inert on dolt 2.2.3 for #5383 (see DefaultDoltWaitTimeoutSeconds); read_timeout is the only reaper. The knob is kept and still emitted regardless: it is harmless, and becomes correct the moment dolt implements it. Before this field existed the only way to set it was GC_DOLT_WAIT_TIMEOUT in the supervisor's process environment, which no city.toml could express and no shell-invoked restart inherited — so a restart from an operator shell silently rewrote the value. 0 (omitted) means use the managed default. |
 | `dolt_lock_release_timeout` | string |  | `1m` | DoltLockReleaseTimeout is how long managed-dolt lifecycle operations wait for dolt's on-disk exclusive store locks (the root-level `&lt;data_dir&gt;/.dolt/noms/LOCK` and per-database `&lt;data_dir&gt;/&lt;db&gt;/.dolt/noms/LOCK` forms) to be released by a prior server process before failing closed. The start path refuses to launch a second `dolt sql-server` against a data_dir whose lock is still held — a prior instance that is shutting down holds the lock until its chunk journal is flushed, and binding before release corrupts the journal (see gastownhall/gascity#3174). The stop path uses the same window to wait for lock release after process exit before reporting success. Duration string (e.g., "1m", "90s"). Defaults to "1m", which covers the flush window of multi-GB journals on commodity SSDs. Set to "0s" to probe once with no wait (still fail-closed when held). Negative values are rejected at config load. The managed lifecycle also projects this value into the gc-beads-bd.sh shell fallback as GC_DOLT_LOCK_RELEASE_TIMEOUT_MS (milliseconds), so both paths honor the configured window. |
+| `backup` | string |  | `managed` | Backup says who owns the Dolt data backup. "managed" (the default when omitted) means gc owns it: the mol-dog-backup order registers and syncs backups, and gc doctor checks them. "external" means the Dolt data is backed up outside gc (for example by volume/PVC snapshots or a Dolt-managed backup): gc reports mol-dog-backup as inapplicable and every Dolt backup doctor check returns OK assuming a backup exists outside gc. Nothing is backed up, deleted or created by gc in this mode. Enum: `managed`, `external` |
 
 ## DoltMaintenance
 
@@ -564,13 +565,16 @@ K8sConfig holds native K8s session provider settings; identity fields run_as_use
 | `run_as_user` | integer |  |  | RunAsUser is an optional numeric UID for generated agent pods. When unset, Kubernetes admission may assign a UID; otherwise the image's numeric non-root fallback is used. Gas City does not allocate UIDs. |
 | `run_as_group` | integer |  |  | RunAsGroup is an optional primary GID for generated agent pods. When unset, the image or cluster policy supplies the group identity. For a nonzero value, generated pods also join supplementary group 0 so image-layer HOME and prebaked workspace paths remain writable without changing the primary GID. |
 | `fs_group` | integer |  |  | FSGroup is an optional supplemental filesystem GID. It lets kubelet make mounted workspace volumes writable by the pod's non-root identity. |
+| `fs_group_change_policy` | string |  |  | FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated agent pods and applies only when fs_group is set. "OnRootMismatch" makes kubelet skip the recursive ownership and mode change when the volume root already matches fs_group; "Always" keeps the Kubernetes default of changing every file at every pod start. When unset, the pod does not set the field. Enum: `Always`, `OnRootMismatch` |
+| `api_url` | string |  |  | APIURL is the base address of the city supervisor's HTTP API, as session pods reach it: http or https, a host and an optional port, with no credentials, path, query or fragment. When set, every session pod gets it in GC_REMOTE_STAGE_API_URL; when unset, nothing is set. The environment variable GC_K8S_API_URL overrides it. It is one address per city, not per session, and a literal value: an address is not a secret. |
 | `cpu_request` | string |  | `500m` | CPURequest is the pod CPU request. Default: "500m". |
 | `mem_request` | string |  | `1Gi` | MemRequest is the pod memory request. Default: "1Gi". |
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |
 | `mem_limit` | string |  | `4Gi` | MemLimit is the pod memory limit. Default: "4Gi". |
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
-| `secret_env` | []K8sSecretEnv |  |  | SecretEnv projects Kubernetes Secret keys into named container env vars. A non-empty list replaces the default GITHUB_TOKEN projection. |
+| `secret_env` | []K8sSecretEnv |  |  | SecretEnv projects Kubernetes Secret keys into named container env vars. A non-empty list replaces the default GITHUB_TOKEN projection. A variable listed here reaches the pod only as a Secret reference (valueFrom.secretKeyRef): the controller's own value for the same name is never also set as a literal, so the pod definition does not carry it. |
 | `secret_mounts` | []K8sSecretMount |  |  | SecretMounts mounts Kubernetes Secrets read-only into the agent container. A non-empty list replaces the default claude-credentials mount. |
+| `volume_mounts` | []K8sVolumeMount |  |  | VolumeMounts mounts existing PersistentVolumeClaims into the agent container. GC_K8S_VOLUME_MOUNTS (a JSON array of the same entries) replaces the whole list when set. A mount at /workspace holds the city itself, so those pods skip the copy of the city directory. |
 
 ## K8sSecretEnv
 
@@ -590,6 +594,17 @@ K8sSecretMount describes a Secret mounted read-only into an agent container.
 |-------|------|----------|---------|-------------|
 | `secret` | string | **yes** |  |  |
 | `mount_path` | string | **yes** |  |  |
+
+## K8sVolumeMount
+
+K8sVolumeMount describes a PersistentVolumeClaim of the session namespace mounted into an agent container.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `claim` | string | **yes** |  | Claim is the name of the PersistentVolumeClaim, in the namespace of the session pods. |
+| `mount_path` | string | **yes** |  | MountPath is the absolute path of the mount inside the container. |
+| `sub_path` | string |  |  | SubPath mounts a subdirectory of the volume instead of its root. It is relative and holds no "..". |
+| `read_only` | boolean |  |  | ReadOnly mounts the volume read-only. Default: false. |
 
 ## LocalDoctorCheck
 

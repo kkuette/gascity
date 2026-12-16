@@ -3285,8 +3285,9 @@ Use --rig to disambiguate same-name orders in different rigs.
 Use --var key=value (repeatable) to pass args to the order: formula orders
 receive them as formula vars, exec orders as environment variables. A param
 declared required in [order.params] must be supplied or the run fails.
-An order whose requires_backend does not name its scope's backend is
-refused; --force runs it anyway.
+An order that is inapplicable on its scope (its requires_backend rules out
+the scope's backend, or it sets requires_managed_dolt_backup and city.toml
+sets [dolt] backup = "external") is refused; --force runs it anyway.
 
 ```
 gc order run <name> [flags]
@@ -3294,7 +3295,7 @@ gc order run <name> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--force` | bool |  | run an order even when its requires_backend rules out its scope's backend |
+| `--force` | bool |  | run an order even when it is inapplicable on its scope (requires_backend or requires_managed_dolt_backup) |
 | `--json` | bool |  | JSON output (formula orders only; rejected for exec orders) |
 | `--rig` | string |  | rig name to disambiguate same-name orders |
 | `--var` | stringArray |  | order arg as key=value (repeatable): formula var / exec env |
@@ -3351,7 +3352,7 @@ Close stale open order-tracking beads and prune expired closed history.
 This is intended for maintenance exec orders. It only closes tracking beads
 older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
-[beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
+[beads.policies.order_tracking].delete_after_close, defaulting to 24h, while
 always retaining at least the latest 10 closed tracking beads per order.
 Expired history is deleted a chunk at a time as it clears its checks, so a
 run cut off part way keeps what it already deleted. Without --check-budget
