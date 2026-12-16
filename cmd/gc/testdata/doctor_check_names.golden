@@ -48,6 +48,8 @@ instructions-file
 service-secrets-perms
 skill-collision
 skill-dangling-sink
+skill-ignore
+commit-worthy-files
 order-firing-current
 order-outcome-healthy
 order-dispatch-floor
