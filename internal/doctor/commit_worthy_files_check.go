@@ -9,15 +9,16 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 )
 
 // CommitWorthyFilesCheck warns when files meant to be committed to a git
 // repository exist in the work tree but git does not track them (untracked
-// or ignored). It covers the city's packs.lock and .beads/identity.toml and
-// each rig's .beads/identity.toml. Missing files, tracked files and roots
-// outside a git repository are silent. It is warning-only: the operator
-// commits the files.
+// or ignored). It covers the city's packs.lock and beads project identity
+// file (contract.ProjectIdentityPath) and each rig's identity file. Missing
+// files, tracked files and roots outside a git repository are silent. It is
+// warning-only: the operator commits the files.
 type CommitWorthyFilesCheck struct {
 	roots []commitWorthyRoot
 }
@@ -47,7 +48,9 @@ func NewCommitWorthyFilesCheck(cityRoot string, rigs []config.Rig) *CommitWorthy
 		index[clean] = len(roots)
 		roots = append(roots, commitWorthyRoot{root: clean, files: append([]string{}, files...)})
 	}
-	identity := filepath.Join(".beads", "identity.toml")
+	// contract owns the identity file's location; an empty scope root yields
+	// its path relative to a scope root.
+	identity := contract.ProjectIdentityPath("")
 	add(cityRoot, "packs.lock", identity)
 	for _, rig := range rigs {
 		add(rig.Path, identity)
