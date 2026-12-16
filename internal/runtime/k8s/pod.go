@@ -591,7 +591,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		cfg,
 		fmt.Sprintf("tmux new-session -d -s %s", tmuxSession),
 		true,
-		suRemoteStageExports(p.cityName, ctrlCity),
+		suRemoteStageExports(p.cityName, ctrlCity, p.supervisorAPIURL),
 	)
 
 	// Build environment, remapping K8s-specific vars.
@@ -607,7 +607,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// first one included (also under LINUX_USERNAME, where su - clears the
 	// environment and the launch re-exports them), can run storage genesis
 	// before the on-disk record exists.
-	env = append(env, remoteStageEnv(p.cityName, controllerCityPath(cfg.Env))...)
+	env = append(env, remoteStageEnv(p.cityName, controllerCityPath(cfg.Env), p.supervisorAPIURL)...)
 	if rigProjectionMarker != "" {
 		env = append(env, corev1.EnvVar{Name: "GC_RIG_PROJECTION_MARKER", Value: rigProjectionMarker})
 	}
@@ -1207,9 +1207,9 @@ func boolPtr(b bool) *bool { return &b }
 // suRemoteStageExports returns shell statements that restore the remote-stage
 // variables inside the login-shell command passed to `su - <user> -c`. Values
 // are quoted as shell data so spaces and metacharacters remain unchanged.
-func suRemoteStageExports(cityName, ctrlCity string) string {
+func suRemoteStageExports(cityName, ctrlCity, supervisorAPIURL string) string {
 	var out strings.Builder
-	for _, e := range remoteStageEnv(cityName, ctrlCity) {
+	for _, e := range remoteStageEnv(cityName, ctrlCity, supervisorAPIURL) {
 		fmt.Fprintf(&out, "export %s=%s; ", e.Name, shellquote.Quote(e.Value))
 	}
 	return out.String()

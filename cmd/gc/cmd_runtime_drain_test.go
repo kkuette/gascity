@@ -2550,3 +2550,77 @@ func TestDoRuntimeDrainAckMirrorOnlyErrorSkipsReadBack(t *testing.T) {
 		t.Errorf("controller poked %d times, want 1", *pokes)
 	}
 }
+
+// TestRuntimeRequestRestartFindsItsRowByIDInAContainer pins REQ-12 for
+// gc runtime request-restart: in a session pod GC_TMUX_SESSION names the tmux
+// session inside the container ("main"), not the session row, so the request
+// is recorded on the row GC_SESSION_ID names. The runtime hint keeps the tmux
+// name. Kills: looking the row up by GC_TMUX_SESSION ("has no session row"),
+// and moving the hint off the local runtime's name.
+func TestRuntimeRequestRestartFindsItsRowByIDInAContainer(t *testing.T) {
+	fixture := newExplicitRestartFixture(t)
+	t.Setenv("GC_TMUX_SESSION", "main")
+	controllerSignal := startFakeControllerSocket(t, fixture.cityPath, "ok\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdRuntimeRequestRestart("", &stdout, &stderr); code != 0 {
+		t.Fatalf("request-restart = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	got, err := fixture.store.Get(fixture.sessionID)
+	if err != nil {
+		t.Fatalf("get session row: %v", err)
+	}
+	if got.Metadata["restart_requested"] != "true" {
+		t.Fatalf("restart_requested on row %s = %q, want true; stderr=%q", fixture.sessionID, got.Metadata["restart_requested"], stderr.String())
+	}
+	select {
+	case <-controllerSignal:
+	default:
+		t.Fatal("the controller was not poked after the request was recorded")
+	}
+	for _, call := range fixture.provider.Calls {
+		if call.Method == "SetMeta" && call.Key == "GC_RESTART_REQUESTED" && call.Name != "main" {
+			t.Errorf("runtime hint set on %q, want the local runtime's name %q", call.Name, "main")
+		}
+	}
+}
+
+// TestRuntimeDrainAckStrictFindsItsRowByIDInAContainer pins REQ-12 for
+// gc runtime drain-ack with no argument on a v2 city: the incarnation check,
+// the held-claim release and the row ack look the row up by GC_SESSION_NAME
+// (name only: GC_SESSION_ID can be stale), never by GC_TMUX_SESSION. The ack
+// lands on the row, and the held-claim release is given the row's name.
+// Kills: a row lookup by the tmux name ("has no session row"), and a release
+// asked for the tmux name.
+func TestRuntimeDrainAckStrictFindsItsRowByIDInAContainer(t *testing.T) {
+	cityPath, store, id := drainAckCityWith(t, "v2", "")
+	t.Setenv("GC_SESSION", "fake")
+	t.Setenv("GC_CITY", cityPath)
+	t.Setenv("GC_CITY_PATH", cityPath)
+	t.Setenv("GC_CEILING_DIRECTORIES", filepath.Dir(cityPath))
+	t.Setenv("GC_ALIAS", "worker-alias")
+	t.Setenv("GC_SESSION_ID", id)
+	t.Setenv("GC_SESSION_NAME", "worker")
+	t.Setenv("GC_TMUX_SESSION", "main")
+	t.Setenv("GC_INSTANCE_TOKEN", "tok-a")
+
+	var released []string
+	originalRelease, originalPoke := drainAckReleaseHeldClaims, drainAckPokeController
+	t.Cleanup(func() { drainAckReleaseHeldClaims, drainAckPokeController = originalRelease, originalPoke })
+	drainAckReleaseHeldClaims = func(_, sessionName string, _ drainAckCaller, _ io.Writer) string {
+		released = append(released, sessionName)
+		return ""
+	}
+	drainAckPokeController = func(string, reconcilekey.Key) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdRuntimeDrainAck(nil, false, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("drain-ack = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if ack := rowAck(t, store, id); !strings.HasPrefix(ack, "3@") {
+		t.Fatalf("row ack on %s = %q, want generation 3; stderr=%q", id, ack, stderr.String())
+	}
+	if !slices.Equal(released, []string{"worker"}) {
+		t.Fatalf("held-claim release asked for %q, want the row's name [worker]", released)
+	}
+}

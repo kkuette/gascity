@@ -62,6 +62,9 @@ func TestCarriedSessionLegs(t *testing.T) {
 			uid := int64(23456)
 			c.Session.K8s.RunAsUser = &uid
 		}), want: sessionLegs{acp: acp}},
+		{name: "k8s api url change", old: composed, oldName: "k8s", newName: "k8s", newCfg: city(func(c *config.City) {
+			c.Session.K8s.APIURL = "http://supervisor.test:8372"
+		}), want: sessionLegs{acp: acp}},
 		{name: "ACP config change", old: composed, oldName: "tmux", newName: "tmux", newCfg: city(func(c *config.City) { c.Session.ACP.StopGrace = "9s" }), want: sessionLegs{base: base}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

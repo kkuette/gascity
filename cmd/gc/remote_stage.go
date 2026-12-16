@@ -64,6 +64,10 @@ func remoteStagePath(cityPath string) string {
 const (
 	remoteStageControllerEnv = "GC_REMOTE_STAGE_CONTROLLER"
 	remoteStageCityEnv       = "GC_REMOTE_STAGE_CITY"
+	// remoteStageAPIURLEnv is the supervisor API address a pod carries when
+	// the operator set [session.k8s] api_url (internal/runtime/k8s
+	// remoteStageAPIURLEnv). podSupervisorTarget reads it.
+	remoteStageAPIURLEnv = "GC_REMOTE_STAGE_API_URL"
 )
 
 // remoteStageFromEnv reads the remote-stage environment; ok is false when the

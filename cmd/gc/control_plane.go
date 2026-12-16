@@ -116,6 +116,14 @@ var errWorkerSiteResetNeedsController = errors.New("worker site: reset needs the
 // the remote controller never reads, so no delivery mode reaches the session.
 var errWorkerSiteDeliveryNeedsController = errors.New("worker site: delivering text to a session needs the controller's runtime or nudge queue, and this box holds neither; nothing was recorded, so send it as mail (gc mail send) or run it where the controller runs")
 
+// errSessionPodLiveNudgeNeedsSupervisor refuses a live gc session nudge (--delivery
+// immediate or wait-idle) from a session pod that was not given the supervisor's
+// address (GC_REMOTE_STAGE_API_URL) when the target is another session. The pod
+// holds no runtime of that session: the terminal the nudge would type into is
+// the pod's own, so the command used to report success with nothing delivered.
+// The refusal is raised before anything is queued or typed.
+var errSessionPodLiveNudgeNeedsSupervisor = errors.New("a session pod cannot reach another session's runtime; nothing was sent: use --delivery queue, or gc mail send --notify")
+
 // errWorkerSiteDrainNeedsController refuses gc runtime drain and gc runtime
 // undrain on a worker site before they resolve the target or write anything.
 // The agent learns of a drain from the runtime drain flag, which only the

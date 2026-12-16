@@ -34,6 +34,34 @@ type eventsAPIScope struct {
 	// no-timeout stream client). client() returns it instead of the bare local
 	// genclient so `gc events --context` streams from a hosted city.
 	gen *genclient.ClientWithResponses
+	// pod, when set, is the city's supervisor as a session pod reaches it
+	// (GC_REMOTE_STAGE_API_URL): its failures are worded by podSupervisorMessage.
+	pod *podSupervisor
+	// noAPINote is the line openEventsScope writes when GC_NO_API kept a pod
+	// from using the supervisor it knows about.
+	noAPINote string
+}
+
+// failureText is how a command words err, a failure of a request to the scope's
+// API: the error as it is, except for a pod's supervisor, whose refusals and
+// silence get the words every pod command uses.
+func (s eventsAPIScope) failureText(err error) string {
+	if err == nil {
+		return ""
+	}
+	if s.pod == nil {
+		return err.Error()
+	}
+	f := podSupervisorFailure{err: err}
+	var apiErr *eventsAPIError
+	var transport *eventsAPITransportError
+	switch {
+	case errors.As(err, &apiErr):
+		f.status, f.detail, f.answered = apiErr.statusCode, apiErr.detail, true
+	case errors.As(err, &transport):
+		f.transport = true
+	}
+	return strings.TrimPrefix(podSupervisorMessage("events", "GET /events", *s.pod, f), "gc events: ")
 }
 
 type eventsAPIError struct {
@@ -333,6 +361,9 @@ func cmdEventsRotate(apiURLOverride string, wait bool, stdout, stderr io.Writer)
 
 func openEventsScope(apiURLOverride string, stderr io.Writer) (eventsAPIScope, int) {
 	scope, err := resolveEventsScope(apiURLOverride)
+	if scope.noAPINote != "" {
+		fmt.Fprintln(stderr, scope.noAPINote) //nolint:errcheck
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
 		return eventsAPIScope{}, 1
@@ -370,6 +401,31 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 		}, nil
 	}
 
+	// A session pod reads the city's events from the supervisor it was told
+	// about, before any discovery of a local one: it has no city directory, no
+	// supervisor socket and no context. --api, above, keeps its priority, and
+	// podSupervisorTarget is false whenever a flag or variable names another
+	// target.
+	sup, viaSupervisor, perr := podSupervisorTarget()
+	if perr != nil {
+		return eventsAPIScope{}, perr
+	}
+	noAPINote := podSupervisorNoAPINote("events", sup)
+	if viaSupervisor {
+		gen, gerr := sup.eventsClient()
+		if gerr != nil {
+			return eventsAPIScope{}, gerr
+		}
+		return eventsAPIScope{apiURL: sup.url, cityName: sup.city, gen: gen, pod: &sup}, nil
+	}
+	scope, err := resolveEventsScopeForTarget()
+	scope.noAPINote = noAPINote
+	return scope, err
+}
+
+// resolveEventsScopeForTarget is the rest of resolveEventsScope, for a caller
+// that is not a session pod reading through its supervisor.
+func resolveEventsScopeForTarget() (eventsAPIScope, error) {
 	// Remote target (--context/--city-url/env/sticky default): stream events from
 	// the hosted city with its context auth. Intercept here, before the local
 	// resolveDashboardContext path (which gates a remote target loudly). A
@@ -583,7 +639,7 @@ func doEvents(scope eventsAPIScope, typeFilter, sinceFlag string, payloadMatch m
 		if code, ok := printLocalCityEvents(scope, err, typeFilter, sinceFlag, payloadMatch, stdout, stderr); ok {
 			return code
 		}
-		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc events: %s\n", scope.failureText(err)) //nolint:errcheck
 		return 1
 	}
 	items = filterCityEvents(items, 0, typeFilter, payloadMatch)
@@ -633,7 +689,7 @@ func doEventsSeq(scope eventsAPIScope, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, fallback) //nolint:errcheck
 			return 0
 		}
-		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc events: %s\n", scope.failureText(err)) //nolint:errcheck
 		return 1
 	}
 	fmt.Fprintln(stdout, index) //nolint:errcheck
@@ -841,7 +897,7 @@ func requireStreamingCityAPI(ctx context.Context, client *genclient.ClientWithRe
 		printStreamingCityAPIRequirement(mode, stderr)
 		return "", false
 	}
-	fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+	fmt.Fprintf(stderr, "gc events: %s\n", scope.failureText(err)) //nolint:errcheck
 	return "", false
 }
 
@@ -851,7 +907,7 @@ func requireStreamingCityEventsReachable(ctx context.Context, client *genclient.
 			printStreamingCityAPIRequirement(mode, stderr)
 			return false
 		}
-		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc events: %s\n", scope.failureText(err)) //nolint:errcheck
 		return false
 	}
 	return true
@@ -1022,7 +1078,7 @@ func doEventsWatch(scope eventsAPIScope, typeFilter string, payloadMatch map[str
 				printStreamingCityAPIRequirement("--watch", stderr)
 				return 1
 			}
-			fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+			fmt.Fprintf(stderr, "gc events: %s\n", scope.failureText(err)) //nolint:errcheck
 			return 1
 		}
 		matches := filterCityEvents(items, resumeSeq, typeFilter, payloadMatch)

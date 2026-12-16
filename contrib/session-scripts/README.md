@@ -166,6 +166,18 @@ mounted volume at each Pod start; `OnRootMismatch` skips that when the volume
 root already has the expected owner and mode. Valid values are `Always` and
 `OnRootMismatch`; unset leaves the field out of the Pod.
 
+`[session.k8s] api_url` (or `GC_K8S_API_URL`, which overrides it) is the base
+address of the city supervisor's HTTP API as the session Pods reach it, for
+example `http://<service>.<namespace>.svc:<port>`. The provider sets it in every
+Pod as `GC_REMOTE_STAGE_API_URL`, next to `GC_REMOTE_STAGE_CONTROLLER` and
+`GC_REMOTE_STAGE_CITY`, and sets nothing when the key is unset. The form is
+`http(s)://<host>[:<port>]`: no credentials, path, query or fragment. The value
+is a literal in the Pod definition, which anyone who can `get` Pods can read, so
+it must not carry a secret. `gc-session-k8s` sets the variable from
+`GC_K8S_API_URL` the same way (it validates nothing), and `gc-controller-k8s`
+relays `GC_K8S_API_URL` to the controller Pod. A Pod created before the key was
+set keeps its environment: it has no address until it is recreated.
+
 `[session.k8s] volume_mounts` mounts existing PersistentVolumeClaims of the
 session namespace into the agent container, for example a persistent city
 directory:

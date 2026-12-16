@@ -264,6 +264,17 @@ func k8sPodIdentityChanged(oldCfg, newCfg *config.City, name string) bool {
 		oldK8s.FSGroupChangePolicy != newK8s.FSGroupChangePolicy
 }
 
+// k8sSupervisorAPIURLChanged reports whether a reload changes the supervisor
+// API address ([session.k8s] api_url) a k8s or hybrid provider captured at
+// construction. Pods that already exist keep the address they were created
+// with until they are recreated.
+func k8sSupervisorAPIURLChanged(oldCfg, newCfg *config.City, name string) bool {
+	if oldCfg == nil || newCfg == nil || (name != "k8s" && name != "hybrid") {
+		return false
+	}
+	return oldCfg.Session.K8s.APIURL != newCfg.Session.K8s.APIURL
+}
+
 // int64PtrEqual reports whether two optional values are both unset or both
 // set to the same value.
 func int64PtrEqual(a, b *int64) bool {
@@ -276,14 +287,15 @@ func int64PtrEqual(a, b *int64) bool {
 // sessionProviderRebuildNeeded reports whether a reload must rebuild the
 // session provider for reasons other than an ACP composition flip: the
 // selection name changed, the pack runtime declaration behind it changed, or
-// the k8s Secret projections or pod identity a k8s or hybrid provider
-// captured changed.
+// the k8s Secret projections, pod identity or supervisor API address a k8s or
+// hybrid provider captured changed.
 func sessionProviderRebuildNeeded(oldCfg, newCfg *config.City, oldName, newName string) bool {
 	return oldName != newName ||
 		packRuntimeDeclarationChanged(oldCfg, newCfg, newName) ||
 		k8sSecretProjectionChanged(oldCfg, newCfg, newName) ||
 		k8sVolumeMountsChanged(oldCfg, newCfg, newName) ||
-		k8sPodIdentityChanged(oldCfg, newCfg, newName)
+		k8sPodIdentityChanged(oldCfg, newCfg, newName) ||
+		k8sSupervisorAPIURLChanged(oldCfg, newCfg, newName)
 }
 
 // providerSwapSummaryFor describes a session provider swap for the reload
@@ -302,6 +314,8 @@ func providerSwapSummaryFor(oldCfg, newCfg *config.City, oldName, newName string
 		return fmt.Sprintf("%s volume mounts changed", displayProviderName(newName))
 	case k8sPodIdentityChanged(oldCfg, newCfg, newName):
 		return fmt.Sprintf("%s pod identity changed", displayProviderName(newName))
+	case k8sSupervisorAPIURLChanged(oldCfg, newCfg, newName):
+		return fmt.Sprintf("%s api url changed", displayProviderName(newName))
 	default:
 		return fmt.Sprintf("%s runtime declaration changed", displayProviderName(newName))
 	}

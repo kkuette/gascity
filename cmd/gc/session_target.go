@@ -16,6 +16,19 @@ type sessionRuntimeTarget struct {
 	display     string
 	sessionName string
 	sessionID   string // resolved session bead ID; empty for the env-derived current session
+	// rowName is the session row's name when it is not sessionName: the
+	// current session's GC_SESSION_NAME, while sessionName is the local
+	// runtime's name (GC_TMUX_SESSION, "main" inside a container). Empty
+	// means sessionName names the row too.
+	rowName string
+}
+
+// rowKey is the name the session's row is looked up by.
+func (t sessionRuntimeTarget) rowKey() string {
+	if t.rowName != "" {
+		return t.rowName
+	}
+	return t.sessionName
 }
 
 func defaultSessionDisplayIdentity() string {

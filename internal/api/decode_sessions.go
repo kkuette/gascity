@@ -23,6 +23,9 @@ type SessionView struct {
 	// ProgramStatus is the session program's own status report, as the API
 	// reports it; absent means unknown, never idle.
 	ProgramStatus *SessionProgramStatus `json:"program_status,omitempty"`
+	// SupportsFollowUp is the session's submit capability for the follow_up
+	// intent as the API reports it; nil means the API did not say.
+	SupportsFollowUp *bool `json:"supports_follow_up,omitempty"`
 }
 
 // sessionViewFromGen translates one genclient.SessionResponse into a
@@ -54,6 +57,10 @@ func sessionViewFromGen(g genclient.SessionResponse) SessionView {
 		out.LastOutput = *g.LastOutput
 	}
 	out.ProgramStatus = programStatusFromGen(g.ProgramStatus)
+	if g.SubmissionCapabilities != nil {
+		followUp := g.SubmissionCapabilities.SupportsFollowUp
+		out.SupportsFollowUp = &followUp
+	}
 	return out
 }
 

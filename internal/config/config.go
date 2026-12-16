@@ -2198,6 +2198,13 @@ type K8sConfig struct {
 	// changing every file at every pod start. When unset, the pod does not set
 	// the field.
 	FSGroupChangePolicy string `toml:"fs_group_change_policy,omitempty" jsonschema:"enum=Always,enum=OnRootMismatch"`
+	// APIURL is the base address of the city supervisor's HTTP API, as session
+	// pods reach it: http or https, a host and an optional port, with no
+	// credentials, path, query or fragment. When set, every session pod gets it
+	// in GC_REMOTE_STAGE_API_URL; when unset, nothing is set. The environment
+	// variable GC_K8S_API_URL overrides it. It is one address per city, not per
+	// session, and a literal value: an address is not a secret.
+	APIURL string `toml:"api_url,omitempty"`
 	// CPURequest is the pod CPU request. Default: "500m".
 	CPURequest string `toml:"cpu_request,omitempty" jsonschema:"default=500m"`
 	// MemRequest is the pod memory request. Default: "1Gi".

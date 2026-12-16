@@ -1205,6 +1205,11 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "cmd/gc/pod_supervisor_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
 path = "cmd/gc/pool_hook_processgroup_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -1845,7 +1850,7 @@ calls = 1
 [[count]]
 path = "internal/api/client_test.go"
 resource = "http_test_server"
-calls = 74
+calls = 77
 
 [[count]]
 path = "internal/api/client_waits_test.go"

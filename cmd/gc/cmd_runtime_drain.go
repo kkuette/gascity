@@ -904,6 +904,12 @@ func cmdRuntimeDrainAck(args []string, jsonOutput, operator bool, stdout, stderr
 		target, err = resolveSessionRuntimeTarget(args[0], stderr)
 	} else {
 		target, err = currentSessionRuntimeTarget()
+		if err == nil {
+			// The row is found by name only (sessionID stays empty: the
+			// env-derived GC_SESSION_ID can be stale); sessionName stays the
+			// local runtime's name, which the runtime flag is set on.
+			_, target.rowName = handoffRowRefs(target)
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -961,11 +967,11 @@ func runtimeDrainAck(dops drainOps, target sessionRuntimeTarget, operator bool, 
 	if !strict {
 		return doRuntimeDrainAck(dops, target.cityPath, target.display, target.sessionName, target.sessionID, caller, jsonOutput, stdout, stderr)
 	}
-	commit, code := checkDrainAckRowAt(target.cityPath, cfg, target.sessionName, target.sessionID, operator, envToken, stderr)
+	commit, code := checkDrainAckRowAt(target.cityPath, cfg, target.rowKey(), target.sessionID, operator, envToken, stderr)
 	if code != 0 {
 		return code
 	}
-	if refusal := drainAckReleaseHeldClaims(target.cityPath, target.sessionName, caller, stderr); refusal != "" {
+	if refusal := drainAckReleaseHeldClaims(target.cityPath, target.rowKey(), caller, stderr); refusal != "" {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %s\n", refusal) //nolint:errcheck // best-effort stderr
 		return drainAckRefused
 	}
@@ -1046,10 +1052,15 @@ func cmdRuntimeRequestRestart(key string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: %v\n", verb, err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// current.sessionName is the local runtime's name (the tmux session this
+	// process runs in, "main" in a container) and keys the hint; the row is
+	// found by rowRef and the controller poked by rowName, as gc handoff does.
+	rowRef, rowName := handoffRowRefs(current)
 	r := rowFirstRestart{
 		verb:        verb,
 		cityPath:    current.cityPath,
 		sessionName: current.sessionName,
+		rowName:     rowName,
 		display:     current.display,
 		token:       os.Getenv(runtime.InstanceTokenEnv),
 		poke:        pokeControllerForRestart,
@@ -1079,9 +1090,9 @@ func cmdRuntimeRequestRestart(key string, stdout, stderr io.Writer) int {
 	sessStore := cliSessionStore(store, routeCfg, current.cityPath)
 	rec := openCityRecorderAt(current.cityPath, stderr)
 	cfg, cfgErr := loadCityConfig(current.cityPath, stderr)
-	r.record = sessionRestartRecorder(current.cityPath, sessStore, sp, cfg, current.sessionName)
+	r.record = sessionRestartRecorder(current.cityPath, sessStore, sp, cfg, rowRef)
 	r.hint = restartHintOps(current.cityPath, sp)
-	r.ops = newRestartOps(cfg, cfgErr, sessStore, key, current.sessionName, current.display, false, stdout, stderr)
+	r.ops = newRestartOps(cfg, cfgErr, sessStore, key, rowRef, current.display, false, stdout, stderr)
 	return doRuntimeRequestRestart(r, rec, stdout)
 }
 
