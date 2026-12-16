@@ -74,6 +74,44 @@ these invariants when touching the staging or readiness path:
   mode, and each kept file whose content differs from the Secret writes one
   line on stderr naming the file and the directory, never its content.
   Documented in `contrib/session-scripts/README.md`.
+- The expected `claude-credentials` Secret carries `.credentials.json` only.
+  `podCredCopy` writes one line on stderr naming every other visible file of
+  the Secret, once per start on an ephemeral or declared directory alike, never
+  their content: `gc: claude-credentials Secret carries extra files: <name1>,
+  <name2>`. A Secret with extra files is still accepted and follows the copy
+  rules above.
+- The Claude launch file (`agentLaunchFileWriteFor`) exports
+  `DISABLE_AUTOUPDATER=1` ahead of the exec for pods only, never in the shared
+  default settings, and, unless startup dialog handling is opted out, runs
+  `claudePodStatePrep` first. That filter trusts the current directory and
+  fills the absent root keys of Claude's state file (`hasCompletedOnboarding =
+  true`, `theme = "dark"`, `bypassPermissionsModeAccepted = true`). Precedence,
+  strongest first: a value the city declares, the value the config directory
+  already holds (persistent directory, or a value the agent wrote), the `gc`
+  default. A declared value applies on every start, ephemeral or persistent; a
+  default fills only an absent key, and nothing is rewritten when the result is
+  identical to the file.
+- A city declares these values through the existing operator environment
+  layers (`[workspace.env]`, `[providers.*].env`, `[[agent]].env`, merged into
+  `runtime.Config.OperatorEnv`), not through the Secret: `GC_CLAUDE_THEME` (a
+  non-empty string), `GC_CLAUDE_HAS_COMPLETED_ONBOARDING` and
+  `GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED` (exact `"true"` or `"false"`
+  after trimming; any other value is ignored as undeclared), and
+  `DISABLE_AUTOUPDATER` (a non-empty value, e.g. `"0"` to re-enable the
+  autoupdater). The three `GC_CLAUDE_*` names are consumed when the pod is
+  built and stay out of the container environment.
+
+  ```toml
+  [workspace.env]
+  GC_CLAUDE_THEME = "light"
+  DISABLE_AUTOUPDATER = "0"
+
+  [[agent]]
+  name = "worker"
+  [agent.env]
+  GC_CLAUDE_HAS_COMPLETED_ONBOARDING = "true"
+  GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED = "true"
+  ```
 
 `ControllerConversationLocation` and `ResolveVolumeMounts` are the boundary
 between `cmd/gc` and this package for a pod session's conversation. A pod's agent

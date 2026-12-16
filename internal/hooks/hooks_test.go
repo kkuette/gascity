@@ -3135,3 +3135,43 @@ func TestInstallClaudeNoticeFailurePreservesRuntimeSettings(t *testing.T) {
 		t.Fatalf("failed notice replaced runtime settings: %s", got)
 	}
 }
+
+// TestDefaultClaudeSettingsHaveNoAutoupdater guards the local (non-pod) path:
+// gc's default Claude settings and the embedded config/claude.json carry
+// neither the pod-only autoupdater switch nor any unattended state value.
+func TestDefaultClaudeSettingsHaveNoAutoupdater(t *testing.T) {
+	fs := fsys.NewFake()
+	rendered, _, err := desiredClaudeSettings(fs, "/city")
+	if err != nil {
+		t.Fatalf("desiredClaudeSettings: %v", err)
+	}
+	raw, err := readEmbedded("config/claude.json")
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"rendered defaults", rendered},
+		{"embedded config/claude.json", raw},
+	} {
+		var settings map[string]any
+		if err := json.Unmarshal(tc.data, &settings); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.name, err)
+		}
+		if envMap, ok := settings["env"].(map[string]any); ok {
+			if _, found := envMap["DISABLE_AUTOUPDATER"]; found {
+				t.Errorf("%s sets env.DISABLE_AUTOUPDATER", tc.name)
+			}
+		}
+		for _, key := range []string{"hasCompletedOnboarding", "theme", "bypassPermissionsModeAccepted"} {
+			if _, found := settings[key]; found {
+				t.Errorf("%s sets Claude state key %q", tc.name, key)
+			}
+		}
+	}
+	if strings.Contains(string(raw), "DISABLE_AUTOUPDATER") {
+		t.Error("embedded config/claude.json mentions DISABLE_AUTOUPDATER")
+	}
+}

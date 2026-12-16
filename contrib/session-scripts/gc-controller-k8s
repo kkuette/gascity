@@ -75,8 +75,9 @@ validate_explicit_dolt_target() {
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 
 # sync_creds compares local Claude credentials with the K8s secret and
-# updates the secret if they differ. Called during deploy and available
-# as a standalone operation.
+# updates the secret if they differ. The Secret carries only
+# .credentials.json. Called during deploy and available as a standalone
+# operation.
 sync_creds() {
   local cred_file="$CLAUDE_DIR/.credentials.json"
   if [ ! -f "$cred_file" ]; then
@@ -84,11 +85,7 @@ sync_creds() {
     return 0
   fi
 
-  # Build --from-file args from available credential files.
-  local args=()
-  for f in .credentials.json settings.json .claude.json; do
-    [ -f "$CLAUDE_DIR/$f" ] && args+=(--from-file="$f=$CLAUDE_DIR/$f")
-  done
+  local args=(--from-file=".credentials.json=$cred_file")
 
   # Compare local token with K8s secret token.
   local local_token k8s_token
