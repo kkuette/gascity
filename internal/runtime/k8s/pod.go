@@ -249,25 +249,37 @@ func podPreTrustsClaude(cfg runtime.Config) bool {
 
 // podCredCopy is the entrypoint step that seeds the pinned CLAUDE_CONFIG_DIR,
 // configDir, from the mounted credentials, so the copy and the pin agree for any
-// HOME. For a dynamic user the copy runs as root, so when the launcher
-// pre-trusts the work directory it also hands the directory to that user, who
-// must be able to write Claude's state file there.
+// HOME. For a dynamic user the copy runs as root: each file it writes from the
+// Secret is handed to that user in the loop, so the agent can read the
+// credentials, and when the launcher pre-trusts the work directory the whole
+// directory is also handed to that user, who must be able to write Claude's
+// state file there.
 //
-// The pod-local default directory dies with the pod, so every start rewrites it
-// from the Secret. A directory the operator declared on a volume
-// (podClaudeConfigDir) outlives the pod and holds the agent's own CLAUDE.md,
-// settings and state: the copy there passes -n, so it adds only what the
-// directory lacks and a credential renewed in the Secret does not replace the
-// file already on the volume. -n is in coreutils and busybox cp; it needs no
-// extra shell logic and the step's exit status is ignored either way.
+// The Secret volume also carries Kubernetes' own internal entries (..data,
+// ..<timestamp>); the copy walks only the visible keys, which are flat files
+// or symlinks through ..data, follows the key links with cp -L, and sets each
+// copied file to 0600. The pod-local default directory dies with the pod, so
+// every start rewrites it from the Secret. A directory the operator declared
+// on a volume (podClaudeConfigDir) outlives the pod and holds the agent's own
+// CLAUDE.md, settings and state: there the copy always replaces
+// .credentials.json from the Secret, seeds missing files in 0600, and keeps
+// existing files untouched in content and mode, writing one line on stderr
+// for each kept file whose content differs from the Secret. The global git
+// safe.directory wildcard is added only when it is missing, so repeated
+// starts on a persistent HOME leave a single entry. The step's exit status is
+// ignored either way.
 func podCredCopy(cfg runtime.Config, configDir string) string {
 	user := cfg.Env["LINUX_USERNAME"]
 	claudeDir := shellquote.Quote(configDir)
-	copyFlags := "-rL"
-	if configDir != claudeConfigDir(user) {
-		copyFlags = "-rLn"
+	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null`
+	if user != "" {
+		body += ` && chown ` + shellquote.Quote(user) + ` "$d/$n" 2>/dev/null`
 	}
-	script := fmt.Sprintf(`mkdir -p %s && cp %s /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, copyFlags, claudeDir)
+	body += `; `
+	if configDir != claudeConfigDir(user) {
+		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
+	}
+	script := fmt.Sprintf(`d=%s; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; %sdone; git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*' || git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, body)
 	if user != "" && podPreTrustsClaude(cfg) {
 		script += fmt.Sprintf(`chown -R %s %s; `, shellquote.Quote(user), claudeDir)
 	}

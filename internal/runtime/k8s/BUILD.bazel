@@ -58,6 +58,7 @@ go_test(
         "informer_test.go",
         "name_test.go",
         "pod_bootstrap_test.go",
+        "pod_cred_copy_test.go",
         "pod_prompt_test.go",
         "pod_test.go",
         "pod_trust_test.go",

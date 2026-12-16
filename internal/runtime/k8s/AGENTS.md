@@ -59,13 +59,21 @@ these invariants when touching the staging or readiness path:
 `podCredCopy` seeds it from the `claude-credentials` Secret at entrypoint time
 (the only caller; `Relaunch` respawns in the warm pod and copies nothing).
 
+- The copy walks only the visible entries of the Secret (flat keys or symlinks
+  through `..data`; the `..`-prefixed volume internals never reach the
+  directory), follows key links, and sets every file written from the Secret
+  to `0600`. Under `LINUX_USERNAME` the entrypoint runs as root, so each file
+  written from the Secret is also chowned to that user in the loop (the
+  directory-wide `chown -R` stays for the pre-trust case).
 - The pod-local default (`claudeConfigDir`) is ephemeral: every start rewrites
-  it from the Secret (`cp -rL`).
+  it from the Secret.
 - A directory the operator declared on a volume outlives the pod and holds the
-  agent's own `CLAUDE.md`, settings and state: the copy there is `cp -rLn`,
-  which seeds only the missing files. A credential renewed in the Secret does
-  not replace the file already on the volume. Documented in
-  `contrib/session-scripts/README.md`.
+  agent's own `CLAUDE.md`, settings and state. There `.credentials.json` always
+  follows the Secret and is replaced at every start (`0600`); other missing
+  files are seeded in `0600`; existing files are kept untouched in content and
+  mode, and each kept file whose content differs from the Secret writes one
+  line on stderr naming the file and the directory, never its content.
+  Documented in `contrib/session-scripts/README.md`.
 
 `ControllerConversationLocation` and `ResolveVolumeMounts` are the boundary
 between `cmd/gc` and this package for a pod session's conversation. A pod's agent
