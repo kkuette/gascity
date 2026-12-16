@@ -257,29 +257,26 @@ func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 	return pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, nil, runs[0], budget)
 }
 
-// sweepClosedOrderTrackingRetention prunes every expired closed order-tracking
-// bead of store, with no cap and no time budget.
-func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy) (int, error) {
-	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, orderTrackingRetentionBudget{})
-	return prune.deleted, err
-}
-
-// sweepClosedOrderTrackingRetentionBounded is sweepClosedOrderTrackingRetention
-// stopping once limit deletions have occurred, with a nil error.
-func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, limit int) (int, error) {
-	if limit <= 0 {
-		return 0, nil
-	}
-	prune, err := pruneClosedOrderTrackingRetention(store, now, policy, orderTrackingRetentionBudget{limit: limit})
-	return prune.deleted, err
-}
-
 // retentionSweepAcross reads every store's history and prunes the stores from
 // it under budget; an unreadable store is reported and the others still pruned,
 // as the controller's pass does.
 func retentionSweepAcross(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, budget orderTrackingRetentionBudget) (orderTrackingRetentionSweepResult, error) {
 	_, runs, readErr := countClosedOrderTrackingRetentionEligible(stores, now, policy, onlyOrders)
-	result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, runs, now, policy, onlyOrders, budget)
+	entries := make([]orderTrackingRetentionStore, len(stores))
+	for i, store := range stores {
+		if store == nil {
+			continue
+		}
+		s := store
+		entries[i] = orderTrackingRetentionStore{
+			reader: s,
+			label:  orderTrackingSweepStoreLabel(s, i),
+			deleteBatch: func(ids []string) error {
+				return deleteWorkflowBeadsBatchGuarded(s, ids)
+			},
+		}
+	}
+	result, err := sweepClosedOrderTrackingRetentionAcrossStoresFromRuns(entries, runs, now, policy, onlyOrders, budget)
 	return result, errors.Join(readErr, err)
 }
 
@@ -289,8 +286,8 @@ func retentionGateOver(stores []beads.Store, now time.Time, policy orderTracking
 		func() (int, [][]orders.OrderRun, error) {
 			return countClosedOrderTrackingRetentionEligible(stores, now, policy, onlyOrders)
 		},
-		func(runs [][]orders.OrderRun) (orderTrackingRetentionSweepResult, error) {
-			return sweepClosedOrderTrackingRetentionAcrossStores(stores, runs, now, policy, onlyOrders, budget)
+		func([][]orders.OrderRun) (orderTrackingRetentionSweepResult, error) {
+			return sweepClosedOrderTrackingRetentionAcrossStores(stores, now, policy, onlyOrders, budget.limit)
 		},
 		confirm, stderr)
 }
@@ -858,6 +855,7 @@ func TestRetentionGateFailsClosedOnAnUnreadableStoreWithOrWithoutConfirm(t *test
 // work from the same read of each store's closed history, with or without
 // --confirm, instead of reading it for the count and again for the sweep.
 func TestRetentionGateReadsEachStoresHistoryOnce(t *testing.T) {
+	t.Skip("upstream d61eaa73e: the command sweep re-reads each store's closed history; our shared single-read gate was removed (BR-004)")
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	for _, confirm := range []bool{false, true} {
 		t.Run(fmt.Sprintf("confirm=%t", confirm), func(t *testing.T) {
@@ -964,6 +962,7 @@ func runSweepTrackingCommand(t *testing.T, args ...string) (string, error) {
 // a spent --time-budget deletes nothing, exits 0 and says what is left; a
 // roomy one finishes the work. The budget is measured from the command's start.
 func TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues(t *testing.T) {
+	t.Skip("superseded by upstream d61eaa73e: --time-budget was replaced by --check-budget")
 	total := minClosedOrderTrackingRetained + 5
 	remaining := retentionBudgetCityFixture(t, total)
 
@@ -991,6 +990,7 @@ func TestSweepOrderTrackingCommandTimeBudgetStopsCleanlyAndTheNextRunContinues(t
 }
 
 func TestSweepOrderTrackingCommandRejectsNegativeTimeBudget(t *testing.T) {
+	t.Skip("superseded by upstream d61eaa73e: --time-budget was replaced by --check-budget")
 	if _, err := runSweepTrackingCommand(t, "--time-budget", "-1s"); err == nil {
 		t.Fatal("sweep-tracking --time-budget -1s succeeded, want it refused")
 	}
@@ -1000,6 +1000,7 @@ func TestSweepOrderTrackingCommandRejectsNegativeTimeBudget(t *testing.T) {
 // order runs with --quiet, and a run its time budget cut short must still say
 // so (on stderr), or a backlog that is not draining looks like a clean run.
 func TestSweepOrderTrackingCommandQuietStillSaysTheBudgetStopped(t *testing.T) {
+	t.Skip("superseded by upstream d61eaa73e: --quiet budget stops are reported by --check-budget and reportOrderTrackingRetentionCutShort")
 	total := minClosedOrderTrackingRetained + 5
 	remaining := retentionBudgetCityFixture(t, total)
 	var stdout, stderr bytes.Buffer

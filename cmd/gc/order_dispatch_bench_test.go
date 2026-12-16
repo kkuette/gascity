@@ -250,13 +250,8 @@ func BenchmarkOrderTrackingRetentionBacklog(b *testing.B) {
 				store := &retentionLatencyStore{MemStore: beads.NewMemStoreFrom(10000, seed, nil), latency: time.Millisecond}
 				b.StartTimer()
 				store.start = time.Now()
-				var deleted int
-				var err error
-				if tc.limit > 0 {
-					deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, tc.limit)
-				} else {
-					deleted, err = sweepClosedOrderTrackingRetention(store, now, policy)
-				}
+				prune, err := pruneClosedOrderTrackingRetention(store, now, policy, orderTrackingRetentionBudget{limit: tc.limit})
+				deleted := prune.deleted
 				elapsed := time.Since(store.start)
 				b.StopTimer()
 				if err != nil {
