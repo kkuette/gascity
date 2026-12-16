@@ -3,6 +3,12 @@
 > **Incident context:** ga-pqfk8t documents the production journal corruption event that
 > motivated this runbook. Read it before executing these steps if time permits.
 
+> **Assumes gc-managed backups.** The `dolt backup init` registration and the
+> automatic backup described below assume `[dolt] backup` omitted or `managed`
+> (the default). With `[dolt] backup = "external"`, the `mol-dog-backup` order
+> is not run: gc makes no backup and there is no registration from it to
+> restore from here. Recovery then relies on the backup kept outside gc.
+
 This runbook covers fail-closed journal corruption: the Dolt server refuses to start because
 a write-ahead journal file is corrupt. The `gc doctor` check `dolt-journal-size` warns when
 journals approach the compaction threshold (default 4 GB warn / 6 GB error). If the server

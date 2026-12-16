@@ -47,6 +47,8 @@ type BdBackupFreshnessCheck struct {
 	// was explicitly suspended. A zero time means the scope is not an
 	// explicitly suspended rig, so the age horizon applies unchanged.
 	suspension map[string]time.Time
+	// backupMode is the city's [dolt] backup owner; "" behaves as "managed".
+	backupMode string
 }
 
 // NewBdBackupFreshnessCheckForConfig creates a freshness check across the city
@@ -58,6 +60,7 @@ func NewBdBackupFreshnessCheckForConfig(cityPath string, cfg *config.City, cfgEr
 		scopeRoots: managedDoltScopeRootsForConfig(cityPath, cfg, cfgErr),
 		maxAge:     defaultBackupFreshnessMaxAge,
 		now:        time.Now,
+		backupMode: doltBackupModeForConfig(cfg, cfgErr),
 	}
 	if cfg != nil {
 		c.suspension = suspensionTimesForConfig(cityPath, cfg)
@@ -105,6 +108,9 @@ func (c *BdBackupFreshnessCheck) Fix(_ *CheckContext) error { return nil }
 // skipped — "no backup at all" is reported by DoltBackupCheck /
 // BdBackupSizeCheck, not here.
 func (c *BdBackupFreshnessCheck) Run(_ *CheckContext) *CheckResult {
+	if c.backupMode == config.DoltBackupExternal {
+		return externalDoltBackupResult(c.Name())
+	}
 	r := &CheckResult{Name: c.Name()}
 	now := c.now()
 

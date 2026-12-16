@@ -30,6 +30,8 @@ import (
 type BdBackupStateCheck struct {
 	cityPath   string
 	scopeRoots []string
+	// backupMode is the city's [dolt] backup owner; "" behaves as "managed".
+	backupMode string
 }
 
 // NewBdBackupStateCheckForConfig creates a backup-state check across the city
@@ -39,6 +41,7 @@ func NewBdBackupStateCheckForConfig(cityPath string, cfg *config.City, cfgErr er
 	return &BdBackupStateCheck{
 		cityPath:   cityPath,
 		scopeRoots: managedDoltScopeRootsForConfig(cityPath, cfg, cfgErr),
+		backupMode: doltBackupModeForConfig(cfg, cfgErr),
 	}
 }
 
@@ -54,6 +57,9 @@ func (c *BdBackupStateCheck) Name() string { return "bd-backup-state" }
 // Run scans each scope's .beads directory for corrupt-store quarantines and
 // stale backup registrations.
 func (c *BdBackupStateCheck) Run(_ *CheckContext) *CheckResult {
+	if c.backupMode == config.DoltBackupExternal {
+		return externalDoltBackupResult(c.Name())
+	}
 	r := &CheckResult{Name: c.Name()}
 
 	var findings []string

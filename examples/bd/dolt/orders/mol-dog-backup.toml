@@ -15,3 +15,7 @@ timeout = "1800s"
 # Dolt-server work: never dispatched for a scope on another backend (http,
 # postgres, doltlite); gc reports it there as inapplicable, not failed.
 requires_backend = ["dolt"]
+# Only applies when gc owns the Dolt backup ([dolt] backup omitted or
+# "managed"). With [dolt] backup = "external", gc reports the order
+# inapplicable and never runs it (no bd backup, no offsite rsync, no alerts).
+requires_managed_dolt_backup = true
