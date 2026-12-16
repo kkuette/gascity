@@ -29,8 +29,12 @@
 //     removes those exact-shape stubs once before its first symlink
 //     pass.
 //
-// Per the spec, this package does not perform fingerprint hashing or
-// PreStart injection — those land in Phase 3 callers.
+// A fourth responsibility is optional: with Request.Delivery set to
+// DeliverCopy the materializer writes real copies of skill trees instead
+// of symlinks, for sessions that cannot follow a link into the
+// controller's pack cache. Copies carry a content fingerprint in the
+// ownership manifest so repeated passes stay idempotent. The package does
+// not inject PreStart entries — that lands in the callers.
 package materialize
 
 import (
@@ -386,12 +390,19 @@ type Request struct {
 	// directory, symlink, removal, or ownership manifest. The Result
 	// reports what a real pass would do.
 	DryRun bool
+	// Delivery selects how each desired skill is put into the sink: a
+	// symlink to its source (DeliverLink, the zero value) or a real copy of
+	// its tree (DeliverCopy). In copy mode the ownership manifest records a
+	// content fingerprint per copied skill, so a pass rewrites an entry
+	// only when the source content, or the copy on disk, differs.
+	Delivery Delivery
 }
 
 // SkippedConflict records a name in the desired set that could not be
 // materialized because the destination is occupied by user-owned
 // content (a regular file or directory the materializer must not
-// touch).
+// touch), or, in copy mode, because the source tree cannot be copied
+// safely (an existing entry is then left as it is).
 type SkippedConflict struct {
 	// Name is the desired skill name.
 	Name string
@@ -404,8 +415,9 @@ type SkippedConflict struct {
 // Result records the outcome of a single MaterializeAgent
 // invocation. Lists are sorted for deterministic test/log output.
 type Result struct {
-	// Materialized is the list of names whose symlinks now point at the
-	// desired source (created or already correct); after a DryRun, would.
+	// Materialized is the list of names whose entry (symlink, or copy in
+	// copy mode) now serves the desired source (created or already
+	// correct); after a DryRun, would.
 	Materialized []string
 	// Skipped lists desired names that were not materialized because
 	// user content occupies the target path.
@@ -418,12 +430,16 @@ type Result struct {
 	// (typically I/O errors on individual entries). The pass continued
 	// past each warning.
 	Warnings []string
-	// Created, Relinked, and Removed list the names whose symlink the
-	// pass created, re-pointed at a new target, or deleted (in a DryRun:
-	// would have).
+	// Created, Relinked, and Removed list the names whose entry the pass
+	// created, re-pointed at a new target (link mode only), or deleted, in
+	// either delivery mode (in a DryRun: would have).
 	Created  []string
 	Relinked []string
 	Removed  []string
+	// Refreshed lists the copy-mode names whose existing gc entry was
+	// rewritten: a stale or damaged copy, or a gc symlink replaced by a
+	// copy (in a DryRun: would have). It is always empty in link mode.
+	Refreshed []string
 }
 
 // ownershipManifestFile is the name of the small bookkeeping file the
@@ -448,8 +464,28 @@ const ownershipManifestFile = ".gc-skill-ownership.json"
 // so there is no migration step and no new failure mode for existing
 // sinks — self-healing only starts working going forward from the first
 // pass that writes a manifest entry for a given name.
+//
+// Copy-mode entries are recorded in Copies instead, keyed by name, with the
+// fingerprint of the source tree each copy was made from. A name is in at
+// most one of Targets and Copies. The field is omitted when empty, so a
+// link-only manifest is byte-identical to what earlier versions wrote, and
+// an older manifest (targets only) loads unchanged.
 type ownershipManifest struct {
-	Targets map[string]string `json:"targets"`
+	Targets map[string]string     `json:"targets"`
+	Copies  map[string]copyRecord `json:"copies,omitempty"`
+}
+
+// recordTarget notes that name is a gc symlink to canonTarget.
+func (m *ownershipManifest) recordTarget(name, canonTarget string) {
+	m.Targets[name] = canonTarget
+	delete(m.Copies, name)
+}
+
+// recordCopy notes that name is a gc copy of a source tree with the given
+// fingerprint.
+func (m *ownershipManifest) recordCopy(name, fingerprint string) {
+	m.Copies[name] = copyRecord{Fingerprint: fingerprint}
+	delete(m.Targets, name)
 }
 
 // loadOwnershipManifest is best-effort: any read or parse failure (file
@@ -459,11 +495,14 @@ type ownershipManifest struct {
 func loadOwnershipManifest(absSink string) ownershipManifest {
 	data, err := os.ReadFile(filepath.Join(absSink, ownershipManifestFile))
 	if err != nil {
-		return ownershipManifest{Targets: map[string]string{}}
+		return ownershipManifest{Targets: map[string]string{}, Copies: map[string]copyRecord{}}
 	}
 	var m ownershipManifest
 	if err := json.Unmarshal(data, &m); err != nil || m.Targets == nil {
-		return ownershipManifest{Targets: map[string]string{}}
+		return ownershipManifest{Targets: map[string]string{}, Copies: map[string]copyRecord{}}
+	}
+	if m.Copies == nil {
+		m.Copies = map[string]copyRecord{}
 	}
 	return m
 }
@@ -504,6 +543,14 @@ func manifestRecordsTarget(m ownershipManifest, name, canonTarget string) bool {
 //     files/dirs and external-target symlinks alone).
 //  4. For each desired entry not yet present and not blocked by user
 //     content: atomic-create the symlink via tmp-then-rename.
+//
+// With Request.Delivery == DeliverCopy, steps 3 and 4 deliver a real copy
+// of the skill tree instead of a symlink (see skills_copy.go): a gc
+// symlink at a desired name is replaced by a copy, a copy recorded in the
+// ownership manifest is refreshed only when its source fingerprint or its
+// on-disk shape differs and is pruned when no longer desired, and a
+// directory the manifest does not record is user content and is never
+// touched.
 //
 // MaterializeAgent is idempotent: a second invocation with the same
 // request observes a converged sink and creates nothing new. Errors
@@ -549,6 +596,70 @@ func Run(req Request) (Result, error) {
 	manifest := loadOwnershipManifest(absSink)
 	manifestDirty := false
 
+	copyMode := req.Delivery == DeliverCopy
+	// desiredNames is the immutable set of requested names (desiredByName
+	// shrinks as entries are satisfied).
+	desiredNames := make(map[string]bool, len(req.Desired))
+	for _, e := range req.Desired {
+		desiredNames[e.Name] = true
+	}
+	// Source trees are validated and fingerprinted at most once per pass.
+	copySources := make(map[string]copySource)
+	sourceFor := func(name string, e SkillEntry) copySource {
+		cs, ok := copySources[name]
+		if !ok {
+			cs = loadCopySource(e.Source)
+			copySources[name] = cs
+		}
+		return cs
+	}
+	skipUncopyable := func(name, path string, err error) {
+		reason := fmt.Sprintf("source tree not copyable: %v", err)
+		result.Skipped = append(result.Skipped, SkippedConflict{Name: name, Path: path, Reason: reason})
+		result.Warnings = append(result.Warnings, fmt.Sprintf("skill %q: %s", name, reason))
+	}
+	// writeCopy writes (or, in a DryRun, plans) the copy of one skill at
+	// path and files the name under bucket (Created or Refreshed).
+	writeCopy := func(name, path string, cs copySource, bucket *[]string) {
+		if !req.DryRun {
+			if err := writeSkillCopy(path, cs.entries); err != nil {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("copying skill %q to %q: %v", name, path, err))
+				return
+			}
+			manifest.recordCopy(name, cs.fingerprint)
+			manifestDirty = true
+		}
+		*bucket = append(*bucket, name)
+		result.Materialized = append(result.Materialized, name)
+	}
+	// dropStaleCopyRecord forgets a recorded copy whose entry user content
+	// replaced (a file or an external symlink). It is for the case where a
+	// link replaces a recorded copy and only the Copies entry is stale.
+	dropStaleCopyRecord := func(name string) {
+		if _, ok := manifest.Copies[name]; ok {
+			delete(manifest.Copies, name)
+			manifestDirty = true
+		}
+	}
+	// dropStaleRecord forgets any manifest record for a name whose entry is
+	// no longer gc's own (user content replaced it), in either Targets or
+	// Copies, so a stale record never hides user content from the ignore
+	// block.
+	dropStaleRecord := func(name string) {
+		changed := false
+		if _, ok := manifest.Targets[name]; ok {
+			delete(manifest.Targets, name)
+			changed = true
+		}
+		if _, ok := manifest.Copies[name]; ok {
+			delete(manifest.Copies, name)
+			changed = true
+		}
+		if changed {
+			manifestDirty = true
+		}
+	}
+
 	legacyOwned := make([]string, 0, len(req.LegacyOwnedRoots))
 	for _, root := range req.LegacyOwnedRoots {
 		if root == "" {
@@ -564,6 +675,10 @@ func Run(req Request) (Result, error) {
 
 	// Step 2: legacy stub migration.
 	for _, name := range req.LegacyNames {
+		if _, recorded := manifest.Copies[name]; recorded {
+			// A recorded copy is gc's own, even when its bytes equal a stub.
+			continue
+		}
 		path := filepath.Join(absSink, name)
 		if removed, warn := tryRemoveLegacyStub(path, name, req.DryRun); removed {
 			result.LegacyMigrated = append(result.LegacyMigrated, name)
@@ -587,7 +702,79 @@ func Run(req Request) (Result, error) {
 			continue
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			// Regular file or directory — not ours, leave alone.
+			if !info.IsDir() {
+				// A file where a copy was recorded is user content.
+				dropStaleRecord(name)
+				continue
+			}
+			if base, ok := copyLeftoverBase(name); ok {
+				// Hidden temp/aside directory left by an interrupted copy
+				// write of one of our names; any other dot-name is not ours.
+				_, recorded := manifest.Copies[base]
+				if (copyMode && desiredNames[base]) || recorded {
+					if !req.DryRun {
+						if rmErr := os.RemoveAll(path); rmErr != nil {
+							result.Warnings = append(result.Warnings, fmt.Sprintf("removing copy leftover %q: %v", path, rmErr))
+						}
+					}
+				}
+				continue
+			}
+			rec, recorded := manifest.Copies[name]
+			if !recorded {
+				// Regular directory — user content, leave alone. A record for
+				// this name in Targets (a link the user replaced with a
+				// directory) is stale and must not linger.
+				dropStaleRecord(name)
+				continue
+			}
+			desired, want := desiredByName[name]
+			switch {
+			case !want:
+				// A recorded copy of a skill that is no longer desired.
+				if !req.DryRun {
+					if rmErr := os.RemoveAll(path); rmErr != nil {
+						result.Warnings = append(result.Warnings, fmt.Sprintf("removing stale skill copy %q: %v", path, rmErr))
+						continue
+					}
+					delete(manifest.Copies, name)
+					manifestDirty = true
+				}
+				result.Removed = append(result.Removed, name)
+			case copyMode:
+				cs := sourceFor(name, desired)
+				delete(desiredByName, name)
+				switch {
+				case cs.err != nil:
+					skipUncopyable(name, path, cs.err)
+				case rec.Fingerprint == cs.fingerprint && copyShapeMatches(path, cs.entries):
+					result.Materialized = append(result.Materialized, name)
+				default:
+					writeCopy(name, path, cs, &result.Refreshed)
+				}
+			default:
+				// Link mode: converge the recorded copy back to a link.
+				desiredAbs, terr := filepath.Abs(desired.Source)
+				if terr != nil {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("resolving desired target %q: %v", desired.Source, terr))
+					continue
+				}
+				delete(desiredByName, name)
+				if !req.DryRun {
+					if rerr := replaceDirWithSymlink(desiredAbs, path); rerr != nil {
+						result.Warnings = append(result.Warnings, fmt.Sprintf("replacing skill copy %q with a symlink: %v", path, rerr))
+						continue
+					}
+					if canonDesired, cerr := canonicalizePath(desiredAbs); cerr == nil {
+						manifest.recordTarget(name, canonDesired)
+					} else {
+						dropStaleCopyRecord(name)
+					}
+					manifestDirty = true
+				}
+				result.Relinked = append(result.Relinked, name)
+				result.Materialized = append(result.Materialized, name)
+			}
 			continue
 		}
 		target, rerr := os.Readlink(path)
@@ -602,6 +789,7 @@ func Run(req Request) (Result, error) {
 		// directory (a misleading base) and may misclassify a
 		// user-placed link as gc-owned.
 		if !filepath.IsAbs(target) {
+			dropStaleRecord(name)
 			continue
 		}
 		canonTarget, terr := canonicalizePath(target)
@@ -619,6 +807,7 @@ func Run(req Request) (Result, error) {
 			// target orphaned by the config-only retirement migration.
 			if !targetUnderOwnedRoot(canonTarget, legacyOwned) {
 				// External target — symlink the user placed themselves.
+				dropStaleRecord(name)
 				continue
 			}
 			legacyTarget = true
@@ -649,6 +838,17 @@ func Run(req Request) (Result, error) {
 			}
 			continue
 		}
+		if copyMode {
+			// A gc symlink at a desired name becomes a copy.
+			cs := sourceFor(name, desired)
+			delete(desiredByName, name)
+			if cs.err != nil {
+				skipUncopyable(name, path, cs.err)
+				continue
+			}
+			writeCopy(name, path, cs, &result.Refreshed)
+			continue
+		}
 		desiredAbs, terr := filepath.Abs(desired.Source)
 		if terr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("resolving desired target %q: %v", desired.Source, terr))
@@ -664,7 +864,7 @@ func Run(req Request) (Result, error) {
 			// will see this name has been satisfied via desiredByName
 			// removal below.
 			if manifest.Targets[name] != canonTarget {
-				manifest.Targets[name] = canonTarget
+				manifest.recordTarget(name, canonTarget)
 				manifestDirty = true
 			}
 			result.Materialized = append(result.Materialized, name)
@@ -679,7 +879,7 @@ func Run(req Request) (Result, error) {
 				result.Warnings = append(result.Warnings, fmt.Sprintf("replacing symlink %q: %v", path, rerr))
 				continue
 			}
-			manifest.Targets[name] = canonDesired
+			manifest.recordTarget(name, canonDesired)
 			manifestDirty = true
 		}
 		result.Relinked = append(result.Relinked, name)
@@ -732,12 +932,21 @@ func Run(req Request) (Result, error) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("lstat %q: %v", path, lerr))
 			continue
 		}
+		if copyMode {
+			cs := sourceFor(name, desired)
+			if cs.err != nil {
+				skipUncopyable(name, path, cs.err)
+				continue
+			}
+			writeCopy(name, path, cs, &result.Created)
+			continue
+		}
 		if !req.DryRun {
 			if cerr := atomicSymlink(desiredAbs, path); cerr != nil {
 				return result, fmt.Errorf("creating symlink %q -> %q: %w", path, desiredAbs, cerr)
 			}
 			if canonDesired, cerr := canonicalizePath(desiredAbs); cerr == nil {
-				manifest.Targets[name] = canonDesired
+				manifest.recordTarget(name, canonDesired)
 				manifestDirty = true
 			}
 		}
@@ -745,9 +954,25 @@ func Run(req Request) (Result, error) {
 		result.Materialized = append(result.Materialized, name)
 	}
 
-	if manifestDirty && !req.DryRun {
-		if serr := saveOwnershipManifest(absSink, manifest); serr != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("saving ownership manifest: %v", serr))
+	if !req.DryRun {
+		if len(manifest.Targets) == 0 && len(manifest.Copies) == 0 {
+			// No gc-owned entry remains: drop an emptied manifest too, so the
+			// sink leaves no gc-generated file behind.
+			if rerr := os.Remove(filepath.Join(absSink, ownershipManifestFile)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("removing empty ownership manifest: %v", rerr))
+			}
+		} else if manifestDirty {
+			if serr := saveOwnershipManifest(absSink, manifest); serr != nil {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("saving ownership manifest: %v", serr))
+			}
+		}
+		// Reconcile gc's block in the enclosing repository's local exclude
+		// file from the post-pass manifest. The hook sits after the manifest
+		// save: an early fatal return mid-pass skips both, so the exclude file
+		// never claims entries the manifest did not record. DryRun writes
+		// nothing.
+		if warn := reconcileGitExclude(absSink, manifest, req.OwnedRoots, req.LegacyOwnedRoots); warn != "" {
+			result.Warnings = append(result.Warnings, warn)
 		}
 	}
 
@@ -758,6 +983,7 @@ func Run(req Request) (Result, error) {
 	sort.Strings(result.Created)
 	sort.Strings(result.Relinked)
 	sort.Strings(result.Removed)
+	sort.Strings(result.Refreshed)
 	return result, nil
 }
 

@@ -322,3 +322,51 @@ func TestCloneKeepsHostCapabilities(t *testing.T) {
 		t.Fatalf("clone fallback HostCapabilities = %+v, want %+v", caps, want)
 	}
 }
+
+func TestHostCapabilitiesForSession(t *testing.T) {
+	r := New()
+	f := func(string, config.SessionConfig, string, string) (runtime.Provider, error) { return nil, nil }
+	volume := runtime.HostCapabilities{SharesCityVolume: true}
+	shared := runtime.HostCapabilities{SharesHostFilesystem: true}
+	sessionAware := WithSessionHostCapabilities(func(name string, sc config.SessionConfig, _, _ string) runtime.HostCapabilities {
+		if len(sc.K8s.VolumeMounts) > 0 && name == "podded" {
+			return volume
+		}
+		return runtime.HostCapabilities{}
+	})
+	if err := r.Register("podded", f, sessionAware, WithHostCapabilities(StaticHostCapabilities(shared))); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register("plain", f, WithHostCapabilities(StaticHostCapabilities(shared))); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register("bare", f); err != nil {
+		t.Fatal(err)
+	}
+	mounted := config.SessionConfig{K8s: config.K8sConfig{VolumeMounts: []config.K8sVolumeMount{{Claim: "c", MountPath: "/workspace"}}}}
+
+	cases := []struct {
+		name string
+		sc   config.SessionConfig
+		want runtime.HostCapabilities
+	}{
+		{"podded", mounted, volume},
+		{"podded", config.SessionConfig{}, runtime.HostCapabilities{}}, // the session function wins over the static one
+		{"plain", mounted, shared},                                     // no session function: the static one answers
+		{"bare", mounted, runtime.HostCapabilities{}},
+		{"unregistered", mounted, runtime.HostCapabilities{}},
+	}
+	for _, c := range cases {
+		if got := r.HostCapabilitiesForSession(c.name, c.sc, "city", "/city"); got != c.want {
+			t.Errorf("HostCapabilitiesForSession(%q) = %+v, want %+v", c.name, got, c.want)
+		}
+	}
+	// The session-less reader is unchanged: it never sees the session function.
+	if got := r.HostCapabilities("podded", "city", "/city"); got != shared {
+		t.Errorf("HostCapabilities(podded) = %+v, want the static %+v", got, shared)
+	}
+	// Clone copies registrations by value, so the session function follows.
+	if got := r.Clone().HostCapabilitiesForSession("podded", mounted, "city", "/city"); got != volume {
+		t.Errorf("clone: HostCapabilitiesForSession(podded) = %+v, want %+v", got, volume)
+	}
+}

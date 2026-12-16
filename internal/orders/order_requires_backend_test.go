@@ -80,6 +80,40 @@ func TestValidateRequiresBackendRejectsUnknownValues(t *testing.T) {
 	}
 }
 
+func TestParseRequiresManagedDoltBackup(t *testing.T) {
+	a, err := Parse([]byte(`
+[order]
+exec = "gc dolt health"
+trigger = "cooldown"
+interval = "6h"
+requires_managed_dolt_backup = true
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !a.RequiresManagedDoltBackup {
+		t.Fatal("RequiresManagedDoltBackup = false, want true")
+	}
+	if err := Validate(a); err != nil {
+		t.Fatalf("Validate(true): %v", err)
+	}
+
+	absent, err := Parse([]byte(`
+[order]
+exec = "true"
+trigger = "manual"
+`))
+	if err != nil {
+		t.Fatalf("Parse(absent): %v", err)
+	}
+	if absent.RequiresManagedDoltBackup {
+		t.Fatal("RequiresManagedDoltBackup = true when omitted, want false")
+	}
+	if err := Validate(absent); err != nil {
+		t.Fatalf("Validate(absent): %v", err)
+	}
+}
+
 func TestOrderAppliesToBackend(t *testing.T) {
 	a := Order{RequiresBackend: []string{"dolt"}}
 	if !a.AppliesToBackend("dolt") {

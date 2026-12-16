@@ -166,6 +166,18 @@ mounted volume at each Pod start; `OnRootMismatch` skips that when the volume
 root already has the expected owner and mode. Valid values are `Always` and
 `OnRootMismatch`; unset leaves the field out of the Pod.
 
+`[session.k8s] api_url` (or `GC_K8S_API_URL`, which overrides it) is the base
+address of the city supervisor's HTTP API as the session Pods reach it, for
+example `http://<service>.<namespace>.svc:<port>`. The provider sets it in every
+Pod as `GC_REMOTE_STAGE_API_URL`, next to `GC_REMOTE_STAGE_CONTROLLER` and
+`GC_REMOTE_STAGE_CITY`, and sets nothing when the key is unset. The form is
+`http(s)://<host>[:<port>]`: no credentials, path, query or fragment. The value
+is a literal in the Pod definition, which anyone who can `get` Pods can read, so
+it must not carry a secret. `gc-session-k8s` sets the variable from
+`GC_K8S_API_URL` the same way (it validates nothing), and `gc-controller-k8s`
+relays `GC_K8S_API_URL` to the controller Pod. A Pod created before the key was
+set keeps its environment: it has no address until it is recreated.
+
 `[session.k8s] volume_mounts` mounts existing PersistentVolumeClaims of the
 session namespace into the agent container, for example a persistent city
 directory:
@@ -224,17 +236,57 @@ environment declared for an agent (`[workspace].env`, `[providers.*].env` or
 writable volume, the Pod receives that path as is: it pins the variable to it,
 creates the directory, and copies the credentials and the work-directory trust
 record there. A resumed session then finds its transcript on the volume. The
-copy never overwrites a file the directory already holds (`cp -n`): the agent's
-own `CLAUDE.md`, `settings.json` and `.claude.json` survive every Pod start, and
-only a missing file is seeded, so a first start on an empty directory gets the
-whole Secret. The cost is that a credential renewed in the `claude-credentials`
-Secret does not replace the file already on the volume: delete that file there
-(for example `.credentials.json`) to have the next start seed the new one. The
-default pod-local directory is rewritten from the Secret at every start, as
-before. An unset, relative or `~` value, a path outside every volume (or on a
-`read_only` one), or a value that only the controller inherited keeps the
-default, and so does a pod that uses `LINUX_USERNAME`, whose `su -` login clears
-the variable.
+copy carries only the visible entries of the `claude-credentials` Secret and
+sets every file it writes to `0600`. In that declared directory
+`.credentials.json` always follows the Secret and is replaced at every Pod
+start; a missing file is seeded from the Secret; every other file the directory
+already holds (the agent's own `CLAUDE.md`, `settings.json`, `.claude.json`) is
+kept untouched in content and mode. Each kept file whose content differs from
+the Secret writes one line on stderr naming the file and the directory, never
+its content. The default pod-local directory is rewritten from the Secret at
+every start, as before. An unset, relative or `~` value, a path outside every
+volume (or on a `read_only` one), or a value that only the controller
+inherited keeps the default, and so does a pod that uses `LINUX_USERNAME`,
+whose `su -` login clears the variable.
+
+The expected `claude-credentials` Secret carries `.credentials.json` only:
+`make k8s-secret`, `gc-controller-k8s sync-creds` and the kind harness no
+longer add `settings.json` or `.claude.json`. A Secret that still carries
+other visible files is accepted and follows the copy rules above, and every
+Pod start writes one line on stderr naming them, never their content:
+
+```text
+gc: claude-credentials Secret carries extra files: <name1>, <name2>
+```
+
+A Claude session Pod also prepares Claude's state file at startup: it trusts
+the Pod work directory and fills the absent root keys
+`hasCompletedOnboarding = true`, `theme = "dark"` and
+`bypassPermissionsModeAccepted = true`. Precedence, strongest first: a value
+declared by the city, the value the configuration directory already holds
+(persistent directory, or a value the agent wrote), the `gc` default. A
+declared value is applied on every start, ephemeral or persistent; a default
+fills only an absent key, and nothing is rewritten when the result is identical
+to the file. The Pod launcher exports `DISABLE_AUTOUPDATER=1` for the agent
+process in Pods only; local tmux sessions on the host keep their behavior. A
+city declares the overrides in its environment layers (`[workspace.env]`,
+`[providers.*].env` or `[[agent]].env`), never in the Secret: `GC_CLAUDE_THEME`
+(non-empty string), `GC_CLAUDE_HAS_COMPLETED_ONBOARDING` and
+`GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED` (exact `"true"` or `"false"`), and
+`DISABLE_AUTOUPDATER` (e.g. `"0"` to re-enable the autoupdater). Any other
+boolean value is ignored as undeclared.
+
+```toml
+[workspace.env]
+GC_CLAUDE_THEME = "light"
+DISABLE_AUTOUPDATER = "0"
+
+[[agent]]
+name = "worker"
+[agent.env]
+GC_CLAUDE_HAS_COMPLETED_ONBOARDING = "true"
+GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED = "true"
+```
 
 ```toml
 [session.k8s]

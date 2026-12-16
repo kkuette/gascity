@@ -42,6 +42,12 @@ func StaticHostCapabilities(caps runtime.HostCapabilities) HostCapabilitiesFunc 
 	return func(_, _, _ string) runtime.HostCapabilities { return caps }
 }
 
+// SessionHostCapabilitiesFunc is a HostCapabilitiesFunc that also sees the
+// session configuration, for a runtime whose guarantees depend on how the
+// city declared it (a k8s city that mounts the city volume into its pods).
+// It receives the full selection name, as [HostCapabilitiesFunc] does.
+type SessionHostCapabilitiesFunc func(name string, sc config.SessionConfig, cityName, cityPath string) runtime.HostCapabilities
+
 // Option configures one registration.
 type Option func(*entry)
 
@@ -51,10 +57,19 @@ func WithHostCapabilities(f HostCapabilitiesFunc) Option {
 	return func(e *entry) { e.host = f }
 }
 
+// WithSessionHostCapabilities declares host capabilities that depend on the
+// session configuration. [Registry.HostCapabilitiesForSession] prefers it to
+// the function given to [WithHostCapabilities]; [Registry.HostCapabilities],
+// which has no session configuration, keeps using the latter.
+func WithSessionHostCapabilities(f SessionHostCapabilitiesFunc) Option {
+	return func(e *entry) { e.hostSession = f }
+}
+
 // entry is one registration: the factory and what its runtime declares.
 type entry struct {
-	factory Factory
-	host    HostCapabilitiesFunc
+	factory     Factory
+	host        HostCapabilitiesFunc
+	hostSession SessionHostCapabilitiesFunc
 }
 
 func newEntry(f Factory, opts []Option) entry {
@@ -155,6 +170,22 @@ func (r *Registry) HostCapabilities(name, cityName, cityPath string) runtime.Hos
 		return runtime.HostCapabilities{}
 	}
 	return host(name, cityName, cityPath)
+}
+
+// HostCapabilitiesForSession is [Registry.HostCapabilities] for a caller that
+// holds the session configuration: it resolves the selection name the same
+// way, and asks the registration's [WithSessionHostCapabilities] function
+// when it declares one, else its [WithHostCapabilities] function, else
+// reports the zero value.
+func (r *Registry) HostCapabilitiesForSession(name string, sc config.SessionConfig, cityName, cityPath string) runtime.HostCapabilities {
+	e := r.lookup(name)
+	if e.hostSession != nil {
+		return e.hostSession(name, sc, cityName, cityPath)
+	}
+	if e.host == nil {
+		return runtime.HostCapabilities{}
+	}
+	return e.host(name, cityName, cityPath)
 }
 
 func (r *Registry) lookup(name string) entry {

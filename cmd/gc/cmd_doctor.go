@@ -360,6 +360,8 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(doctor.NewServiceSecretsPermsCheck(cfg, cityPath))
 		register(doctor.NewSkillCollisionCheck(cfg, cityPath))
 		register(doctor.NewSkillDanglingSinkCheck(doctorSkillStaticSinks(cityPath, cfg), materialize.LegacyOwnedRootsFor(cityPath), liveSessionSinks))
+		register(doctor.NewSkillIgnoreCheck(doctorSkillStaticSinks(cityPath, cfg), liveSessionSinks))
+		register(doctor.NewCommitWorthyFilesCheck(cityPath, cfg.Rigs))
 		registerCityStoreCheck(doctor.NewOrderFiringCurrentCheck(cfg, cityPath,
 			doctor.WithOrderFiringCurrentLastRunFunc(
 				storeGate.OrderLastRun(cityPath, cfg, doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, opts.Stderr))),
@@ -621,7 +623,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	if storeOK {
 		coverageCfg := cfg
 		if cfgErr == nil && cfg != nil {
-			coverageCfg = &config.City{Rigs: activeRigs}
+			coverageCfg = &config.City{Rigs: activeRigs, Dolt: cfg.Dolt}
 		}
 		if c := doctor.NewProxiedBackupCoverageCheckForConfig(cityPath, coverageCfg, cfgErr, func(scopeRoot string) string {
 			return doctorScopeBdBinary(cityPath, scopeRoot)
@@ -694,7 +696,11 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			// automation. Gated to match the sibling dolt-server check:
 			// skip non-managed-bdstore rigs and GC_DOLT=skip environments.
 			if rigUsesManagedBdStoreContract(cityPath, rig) && !opts.SkipRigDoltChecks {
-				register(newDoctorDoltBackupCheck(cityPath, rig, managedDoltDataDir))
+				backupCheck := newDoctorDoltBackupCheck(cityPath, rig, managedDoltDataDir)
+				if cfgErr == nil && cfg != nil {
+					backupCheck.SetBackupMode(cfg.Dolt.EffectiveBackup())
+				}
+				register(backupCheck)
 				register(newDoctorDoltLocalOnlyCheck(cityPath, rig, managedDoltDataDir))
 			}
 		}

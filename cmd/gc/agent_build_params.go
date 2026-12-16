@@ -183,6 +183,22 @@ type agentBuildParams struct {
 	// etc.). Used by the skill materialization integration to decide
 	// stage-2 eligibility.
 	sessionProvider string
+
+	// materializationProvider is the effective session runtime selection
+	// (GC_SESSION first, then cfg.Session.Provider), the name provider
+	// construction resolves. The skill and MCP materialization gates read it
+	// through materializationProviderName. Empty on hand-built params.
+	materializationProvider string
+}
+
+// materializationProviderName is the runtime name the materialization gates
+// ask about: the effective selection when the params were built from config,
+// else sessionProvider (hand-built params carry no ambient environment).
+func (p *agentBuildParams) materializationProviderName() string {
+	if p.materializationProvider != "" {
+		return p.materializationProvider
+	}
+	return p.sessionProvider
 }
 
 // hasCompleteSessionSnapshot reports whether a store-backed build has a
@@ -328,6 +344,8 @@ func baseAgentBuildParams(cityName, cityPath string, cfg *config.City, sp runtim
 		beadNames:       make(map[string]string),
 		stderr:          stderr,
 		sessionProvider: cfg.Session.Provider,
+
+		materializationProvider: effectiveProviderName(cfg.Session.Provider),
 	}
 }
 

@@ -52,7 +52,7 @@ func sessionProviderLegs(sp runtime.Provider) sessionLegs {
 // carriedSessionLegs returns the legs of the running provider that a provider
 // swap carries into the new one (CONTRACT P7): the base when its selection
 // name, pack runtime declaration, socket/endpoint configuration, k8s
-// Secret projections, volume mounts and k8s pod identity are unchanged, and the ACP leg when its configuration is. A carried leg is the
+// Secret projections, volume mounts, k8s pod identity and k8s supervisor API address are unchanged, and the ACP leg when its configuration is. A carried leg is the
 // same instance, so every runtime it serves stays reachable.
 func carriedSessionLegs(old sessionLegs, oldCfg, newCfg *config.City, oldName, newName string) sessionLegs {
 	var carried sessionLegs
@@ -63,6 +63,7 @@ func carriedSessionLegs(old sessionLegs, oldCfg, newCfg *config.City, oldName, n
 		!k8sSecretProjectionChanged(oldCfg, newCfg, newName) &&
 		!k8sVolumeMountsChanged(oldCfg, newCfg, newName) &&
 		!k8sPodIdentityChanged(oldCfg, newCfg, newName) &&
+		!k8sSupervisorAPIURLChanged(oldCfg, newCfg, newName) &&
 		oldCfg.Session.Socket == newCfg.Session.Socket && oldCfg.Session.RemoteMatch == newCfg.Session.RemoteMatch {
 		carried.base = old.base
 	}

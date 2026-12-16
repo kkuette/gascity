@@ -39,6 +39,8 @@ type BdBackupSizeCheck struct {
 	cityPath   string
 	measureDir func(string) (int64, bool, error)
 	scopeRoots []string
+	// backupMode is the city's [dolt] backup owner; "" behaves as "managed".
+	backupMode string
 }
 
 // NewBdBackupSizeCheck creates a size check against managed
@@ -54,6 +56,7 @@ func NewBdBackupSizeCheckForConfig(cityPath string, cfg *config.City, cfgErr err
 		cityPath:   cityPath,
 		measureDir: duDirBytes,
 		scopeRoots: managedDoltScopeRootsForConfig(cityPath, cfg, cfgErr),
+		backupMode: doltBackupModeForConfig(cfg, cfgErr),
 	}
 }
 
@@ -63,6 +66,9 @@ func (c *BdBackupSizeCheck) Name() string { return "bd-backup-size" }
 // Run measures the bd auto-backup directories and compares them against
 // warning/error thresholds.
 func (c *BdBackupSizeCheck) Run(_ *CheckContext) *CheckResult {
+	if c.backupMode == config.DoltBackupExternal {
+		return externalDoltBackupResult(c.Name())
+	}
 	r := &CheckResult{Name: c.Name()}
 
 	measure := c.measureDir

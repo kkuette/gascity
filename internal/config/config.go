@@ -2198,6 +2198,13 @@ type K8sConfig struct {
 	// changing every file at every pod start. When unset, the pod does not set
 	// the field.
 	FSGroupChangePolicy string `toml:"fs_group_change_policy,omitempty" jsonschema:"enum=Always,enum=OnRootMismatch"`
+	// APIURL is the base address of the city supervisor's HTTP API, as session
+	// pods reach it: http or https, a host and an optional port, with no
+	// credentials, path, query or fragment. When set, every session pod gets it
+	// in GC_REMOTE_STAGE_API_URL; when unset, nothing is set. The environment
+	// variable GC_K8S_API_URL overrides it. It is one address per city, not per
+	// session, and a literal value: an address is not a secret.
+	APIURL string `toml:"api_url,omitempty"`
 	// CPURequest is the pod CPU request. Default: "500m".
 	CPURequest string `toml:"cpu_request,omitempty" jsonschema:"default=500m"`
 	// MemRequest is the pod memory request. Default: "1Gi".
@@ -2577,6 +2584,35 @@ type DoltConfig struct {
 	// GC_DOLT_LOCK_RELEASE_TIMEOUT_MS (milliseconds), so both paths honor
 	// the configured window.
 	DoltLockReleaseTimeout string `toml:"dolt_lock_release_timeout,omitempty" jsonschema:"default=1m"`
+	// Backup says who owns the Dolt data backup. "managed" (the default when
+	// omitted) means gc owns it: the mol-dog-backup order registers and syncs
+	// backups, and gc doctor checks them. "external" means the Dolt data is
+	// backed up outside gc (for example by volume/PVC snapshots or a
+	// Dolt-managed backup): gc reports mol-dog-backup as inapplicable and
+	// every Dolt backup doctor check returns OK assuming a backup exists
+	// outside gc. Nothing is backed up, deleted or created by gc in this mode.
+	Backup string `toml:"backup,omitempty" jsonschema:"default=managed,enum=managed,enum=external"`
+}
+
+const (
+	// DoltBackupManaged means gc owns the Dolt data backup.
+	DoltBackupManaged = "managed"
+	// DoltBackupExternal means the Dolt data is backed up outside gc.
+	DoltBackupExternal = "external"
+)
+
+// EffectiveBackup returns the configured Dolt backup owner, defaulting an
+// omitted value to "managed".
+func (d DoltConfig) EffectiveBackup() string {
+	if d.Backup == "" {
+		return DoltBackupManaged
+	}
+	return d.Backup
+}
+
+// BackupsExternal reports whether Dolt backups are declared external.
+func (d DoltConfig) BackupsExternal() bool {
+	return d.Backup == DoltBackupExternal
 }
 
 // EffectiveArchiveLevel returns the configured Dolt archive level, defaulting
@@ -5573,6 +5609,9 @@ func Parse(data []byte) (*City, error) {
 	if err := validateOpsModes(cfg.Ops); err != nil {
 		return nil, err
 	}
+	if err := validateDoltBackup(cfg.Dolt); err != nil {
+		return nil, err
+	}
 	if err := validateProgramStatus(&cfg); err != nil {
 		return nil, err
 	}
@@ -5664,6 +5703,20 @@ func validateNativeTransport(raw string) error {
 		return fmt.Errorf("beads.native_transport: invalid mode %q: want one of off, auto", raw)
 	}
 	return nil
+}
+
+// validateDoltBackup rejects an unknown [dolt] backup value at load time: a
+// typo must not silently read as the managed default while the operator
+// believes backups are handled outside gc. "" (omitted), "managed" and
+// "external" are valid; any other value (including whitespace or a
+// differently cased spelling) fails with the key and both allowed values.
+func validateDoltBackup(d DoltConfig) error {
+	switch d.Backup {
+	case "", DoltBackupManaged, DoltBackupExternal:
+		return nil
+	default:
+		return fmt.Errorf("dolt.backup: invalid value %q: want one of managed, external", d.Backup)
+	}
 }
 
 // validateLedgerFeed rejects an out-of-enum beads.ledger_feed value at load

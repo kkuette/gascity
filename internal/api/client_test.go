@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/api/genclient"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/session"
@@ -821,6 +823,97 @@ func TestClientKillSession(t *testing.T) {
 	}
 }
 
+// TestClientSessionLifecycleMethods covers the session wake, reset and kill
+// methods: each posts to its existing route with the anti-CSRF header, sends
+// an Idempotency-Key only when asked, and keeps a 409's detail in its error.
+func TestClientSessionLifecycleMethods(t *testing.T) {
+	type seen struct{ method, path, query, xgc, key string }
+	var (
+		mu   sync.Mutex
+		last seen
+	)
+	ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		last = seen{
+			method: r.Method,
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			xgc:    r.Header.Get("X-GC-Request"),
+			key:    r.Header.Get("Idempotency-Key"),
+		}
+		mu.Unlock()
+		if strings.Contains(r.URL.Path, "/sess-conflict/") {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				"title":  "Conflict",
+				"status": http.StatusConflict,
+				"detail": "conflict: session is held by an operator",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "id": "sess-a"}) //nolint:errcheck
+	})))
+	defer ts.Close()
+
+	c := NewCityScopedClient(ts.URL, "pod-city")
+	calls := []struct {
+		name      string
+		call      func(id string) error
+		route     string
+		wantQuery string
+		wantKey   string
+	}{
+		{"wake", func(id string) error { return c.WakeSessionWithKey(id, "") }, "wake", "", ""},
+		{"wake with key", func(id string) error { return c.WakeSessionWithKey(id, "k-1") }, "wake", "", "k-1"},
+		{"reset", func(id string) error { return c.ResetSessionWithKey(id, "") }, "reset", "", ""},
+		{"reset with key", func(id string) error { return c.ResetSessionWithKey(id, "k-2") }, "reset", "", "k-2"},
+		{"kill", func(id string) error { return c.KillSessionWithOptions(id, false, "") }, "kill", "", ""},
+		{"kill forced", func(id string) error { return c.KillSessionWithOptions(id, true, "") }, "kill", "force=true", ""},
+		{"kill forced with key", func(id string) error { return c.KillSessionWithOptions(id, true, "k-3") }, "kill", "force=true", "k-3"},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call("sess-a"); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			mu.Lock()
+			got := last
+			mu.Unlock()
+			want := seen{
+				method: http.MethodPost,
+				path:   "/v0/city/pod-city/session/sess-a/" + tc.route,
+				query:  tc.wantQuery,
+				xgc:    "true",
+				key:    tc.wantKey,
+			}
+			if got != want {
+				t.Errorf("request = %+v, want %+v", got, want)
+			}
+
+			err := tc.call("sess-conflict")
+			if err == nil || !strings.Contains(err.Error(), "session is held by an operator") {
+				t.Errorf("409 error = %v, want one carrying the server's detail", err)
+			}
+			if IsConnError(err) {
+				t.Errorf("IsConnError = true for a 409: %v", err)
+			}
+		})
+	}
+
+	// KillSession is unchanged: a plain kill, no force.
+	if err := c.KillSession("sess-a"); err != nil {
+		t.Fatalf("KillSession: %v", err)
+	}
+	mu.Lock()
+	got := last
+	mu.Unlock()
+	if got.path != "/v0/city/pod-city/session/sess-a/kill" || got.query != "" {
+		t.Errorf("KillSession request = %+v, want a plain kill", got)
+	}
+}
+
 func TestClientSendSessionMessageWaitsForResultEvent(t *testing.T) {
 	var gotBody struct {
 		Message string `json:"message"`
@@ -987,6 +1080,88 @@ func TestClientSubmitSessionWaitsForResultEvent(t *testing.T) {
 	}
 	if resp.Status != "accepted" || resp.ID != "sess-123" || !resp.Queued || resp.Intent != session.SubmitIntentInterruptNow {
 		t.Fatalf("response = %#v, want accepted queued interrupt_now for sess-123", resp)
+	}
+}
+
+func TestClientSubmitSessionQueuedSendsNoResumeAndReportsWillStart(t *testing.T) {
+	var gotBody map[string]any
+	var gotKey string
+	ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/city/alpha/session/sess-a/submit":
+			gotKey = r.Header.Get("Idempotency-Key")
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Fatalf("decode submit body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(w).Encode(map[string]string{"request_id": "req-q", "event_cursor": "3"}) //nolint:errcheck
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/city/alpha/events/stream":
+			willStart := false
+			writeSSEEnvelope(t, w, events.RequestResultSessionSubmit, SessionSubmitSucceededPayload{
+				RequestID:          "req-q",
+				SessionID:          "sess-a",
+				Queued:             true,
+				Intent:             string(session.SubmitIntentFollowUp),
+				WillStart:          &willStart,
+				WillNotStartReason: "held by an operator",
+			})
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	})))
+	defer ts.Close()
+
+	c := NewCityScopedClient(ts.URL, "alpha")
+	resp, err := c.SubmitSessionQueued("sess-a", "hello", session.SubmitIntentFollowUp, "k1")
+	if err != nil {
+		t.Fatalf("SubmitSessionQueued: %v", err)
+	}
+	if _, present := gotBody["resume"]; present {
+		t.Fatalf("body = %v, want no resume field: a message does not override an operator's hold", gotBody)
+	}
+	if gotKey != "k1" {
+		t.Fatalf("Idempotency-Key = %q, want k1", gotKey)
+	}
+	if resp.WillStart == nil || *resp.WillStart || resp.WillNotStartReason != "held by an operator" || !resp.Queued {
+		t.Fatalf("response = %#v, want queued, will_start=false and the reason", resp)
+	}
+}
+
+func TestClientGetSessionReportsFollowUpSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps map[string]any
+		want *bool
+	}{
+		{name: "supported", caps: map[string]any{"supports_follow_up": true, "supports_interrupt_now": true, "supports_steer": false}, want: new(true)},
+		{name: "unsupported", caps: map[string]any{"supports_follow_up": false, "supports_interrupt_now": true, "supports_steer": false}, want: new(false)},
+		{name: "not reported", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(testutil.IgnoreForeignLoopbackProbes(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				body := map[string]any{
+					"id": "sess-a", "template": "worker", "state": "active", "title": "", "session_name": "sess-a",
+					"provider": "claude", "created_at": "2026-04-23T10:00:00Z", "attached": false, "running": true,
+				}
+				if tc.caps != nil {
+					body["submission_capabilities"] = tc.caps
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(body) //nolint:errcheck
+			})))
+			defer ts.Close()
+			got, err := NewCityScopedClient(ts.URL, "alpha").GetSession("sess-a", false, 0)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			switch {
+			case tc.want == nil && got.Body.SupportsFollowUp != nil:
+				t.Fatalf("SupportsFollowUp = %v, want nil", *got.Body.SupportsFollowUp)
+			case tc.want != nil && (got.Body.SupportsFollowUp == nil || *got.Body.SupportsFollowUp != *tc.want):
+				t.Fatalf("SupportsFollowUp = %v, want %v", got.Body.SupportsFollowUp, *tc.want)
+			}
+		})
 	}
 }
 
@@ -2265,5 +2440,50 @@ func TestListWaitsViaBeadsCarriesPartial(t *testing.T) {
 	}
 	if !res.Body.Partial || !slices.Equal(res.Body.PartialErrors, []string{"rig x: down"}) {
 		t.Fatalf("WaitList = %+v, want Partial with [rig x: down]", res.Body)
+	}
+}
+
+func TestErrorStatusReadsTheServerAnswer(t *testing.T) {
+	detail := func(d string) *genclient.ErrorModel { return &genclient.ErrorModel{Detail: &d} }
+	title := "Forbidden"
+	tests := []struct {
+		name       string
+		status     int
+		pd         *genclient.ErrorModel
+		wantDetail string
+		wantMsg    string
+	}{
+		{"grant refused", http.StatusForbidden, detail("write grant rejected"), "write grant rejected", "API error: write grant rejected"},
+		{"read only", http.StatusForbidden, detail("read_only: mutations disabled"), "read_only: mutations disabled", "read_only: mutations disabled"},
+		{"not found", http.StatusNotFound, detail("not_found: city not found or not running: pod-city"), "not_found: city not found or not running: pod-city", "API error: not_found: city not found or not running: pod-city"},
+		{"conflict", http.StatusConflict, detail("live_subagents: sess-a has 1 live subagent"), "live_subagents: sess-a has 1 live subagent", "API error: live_subagents: sess-a has 1 live subagent"},
+		{"server error", http.StatusBadGateway, detail("upstream"), "upstream", "API error: upstream"},
+		{"no detail, a title", http.StatusForbidden, &genclient.ErrorModel{Title: &title}, "", "API error: Forbidden"},
+		{"no body", http.StatusUnauthorized, nil, "", "API returned 401"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := apiErrorFromResponse(tt.status, tt.pd)
+			if err == nil || err.Error() != tt.wantMsg {
+				t.Fatalf("apiErrorFromResponse(%d) = %v, want message %q", tt.status, err, tt.wantMsg)
+			}
+			status, gotDetail, ok := ErrorStatus(err)
+			if !ok || status != tt.status || gotDetail != tt.wantDetail {
+				t.Fatalf("ErrorStatus = (%d, %q, %v), want (%d, %q, true)", status, gotDetail, ok, tt.status, tt.wantDetail)
+			}
+			// The classification a caller already relies on is still found below the wrapper.
+			if got, want := IsServerError(err), tt.status >= 500; got != want {
+				t.Fatalf("IsServerError = %v, want %v", got, want)
+			}
+		})
+	}
+	if err := apiErrorFromResponse(http.StatusOK, nil); err != nil {
+		t.Fatalf("a 2xx answer is not an error, got %v", err)
+	}
+	if _, _, ok := ErrorStatus(&connError{err: errors.New("refused")}); ok {
+		t.Fatal("a transport failure is not a server answer")
+	}
+	if _, _, ok := ErrorStatus(nil); ok {
+		t.Fatal("nil is not a server answer")
 	}
 }

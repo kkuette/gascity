@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -195,15 +196,18 @@ func claudeConfigDirPod(t *testing.T, inherited string, operator map[string]stri
 	return pod
 }
 
-// credentialCopyTarget is the entrypoint's credential copy into dir: a
-// directory the operator declared keeps every file already in it (cp -n), the
-// pod-local default is rewritten from the Secret at every start.
+// credentialCopyTarget is the entrypoint's visible-entry copy into dir: every
+// file written from the Secret is 0600, the pod-local default is rewritten at
+// every start, and a declared directory replaces .credentials.json, seeds the
+// files it lacks, and keeps the files it has, logging each kept file whose
+// content differs from the Secret. After the loop one line names the visible
+// Secret files other than .credentials.json, without their content.
 func credentialCopyTarget(dir string, declared bool) string {
-	flags := "-rL"
+	body := `cp -fL "$f" "$d/$n" 2>/dev/null && chmod 0600 "$d/$n" 2>/dev/null; `
 	if declared {
-		flags = "-rLn"
+		body = `if [ "$n" = .credentials.json ]; then ` + body + `elif [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then ` + body + `else cmp -s "$d/$n" "$f" 2>/dev/null || printf 'gc: kept existing %s in %s (differs from Secret)\n' "$n" "$d" >&2; fi; `
 	}
-	return "mkdir -p '" + dir + "' && cp " + flags + " /tmp/claude-secret/. '" + dir + "'/"
+	return `x=; d='` + dir + `'; mkdir -p "$d" && for f in /tmp/claude-secret/* /tmp/claude-secret/.[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; n=${f##*/}; [ "$n" = .credentials.json ] || x="${x:+$x, }$n"; ` + body + `done; [ -n "$x" ] && printf 'gc: claude-credentials Secret carries extra files: %s\n' "$x" >&2;`
 }
 
 func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
@@ -230,8 +234,25 @@ func TestBuildPodPinsDeclaredClaudeConfigDirOnAVolume(t *testing.T) {
 	if strings.Contains(entrypoint, podLocalClaudeDir) {
 		t.Errorf("entrypoint still names the pod-local %s", podLocalClaudeDir)
 	}
-	if strings.Contains(entrypoint, "cp -rL /tmp/claude-secret") {
-		t.Errorf("entrypoint still copies the Secret over the declared %s:\n%s", dir, entrypoint)
+	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", "cp -rLn /tmp/claude-secret/."} {
+		if strings.Contains(entrypoint, unwanted) {
+			t.Errorf("entrypoint still contains %q:\n%s", unwanted, entrypoint)
+		}
+	}
+	for _, wanted := range []string{
+		"/tmp/claude-secret/*",
+		"/tmp/claude-secret/.[!.]*",
+		`cp -fL "$f"`,
+		"chmod 0600",
+		`[ "$n" = .credentials.json ]`,
+		`x="${x:+$x, }$n"`,
+		`cmp -s "$d/$n" "$f"`,
+		"gc: kept existing %s in %s (differs from Secret)",
+		"gc: claude-credentials Secret carries extra files: %s",
+	} {
+		if !strings.Contains(entrypoint, wanted) {
+			t.Errorf("entrypoint lacks %q:\n%s", wanted, entrypoint)
+		}
 	}
 }
 
@@ -273,38 +294,35 @@ func TestPodWritesTheDirectoryTheResumeProbeReads(t *testing.T) {
 	}
 }
 
-// runCredCopy runs podCredCopy's script in a real shell. The Secret mount and
-// the Claude directory are remapped to a scratch tree; dir is the directory the
-// pod would pin. It returns the Secret and the directory on disk.
-func runCredCopy(t *testing.T, cfg runtime.Config, dir string, seed func(secret, claude string)) (secret, claude string) {
+// runCredCopy runs podCredCopy's script in a real shell against a Secret
+// volume tree. The Secret mount and the Claude directory are remapped to a
+// scratch tree; dir is the directory the pod would pin. It returns the Secret,
+// the directory on disk and the command's stdout and stderr.
+func runCredCopy(t *testing.T, cfg runtime.Config, dir string, seed func(secret, claude string)) (secret, claude, stdout, stderr string) {
 	t.Helper()
+	if _, err := exec.LookPath("cmp"); err != nil {
+		t.Skipf("credential copy test needs cmp on PATH: %v", err)
+	}
 	base := t.TempDir()
-	secret = filepath.Join(base, "secret")
+	secret = secretVolumeFixture(t)
 	claude = filepath.Join(base, "claude")
 	home := filepath.Join(base, "home")
-	for _, d := range []string{secret, home} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for name, content := range map[string]string{
-		".credentials.json": `{"token":"from-secret"}`,
-		"settings.json":     `{"from":"secret"}`,
-		".claude.json":      `{"from":"secret"}`,
-		"CLAUDE.md":         "from the secret\n",
-	} {
-		if err := os.WriteFile(filepath.Join(secret, name), []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if seed != nil {
+		seed(secret, claude)
 	}
-	seed(secret, claude)
-	script := strings.NewReplacer("/tmp/claude-secret", secret, dir, claude).Replace(podCredCopy(cfg, dir))
+	script := "umask 022; " + strings.NewReplacer("/tmp/claude-secret", secret, dir, claude).Replace(podCredCopy(cfg, dir))
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + filepath.Join(home, ".gitconfig")}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("credential copy failed: %v\n%s", err, out)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("credential copy failed: %v\nstdout: %s\nstderr: %s", err, outBuf.String(), errBuf.String())
 	}
-	return secret, claude
+	return secret, claude, outBuf.String(), errBuf.String()
 }
 
 func readFileString(t *testing.T, path string) string {
@@ -316,12 +334,25 @@ func readFileString(t *testing.T, path string) string {
 	return string(data)
 }
 
-// A declared directory keeps what the agent put there: the copy adds the files
-// the directory lacks and rewrites none of those it has.
+func assertNoSecretInternals(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "..") {
+			t.Errorf("secret-internal entry %q reached %s", entry.Name(), dir)
+		}
+	}
+}
+
+// A declared directory keeps what the agent put there, content and mode: the
+// copy adds the files the directory lacks and rewrites none of those it has.
 func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
 	const dir = "/workspace/.claude-state/worker"
 	cfg := runtime.Config{Command: "/bin/bash"}
-	_, claude := runCredCopy(t, cfg, dir, func(_, claude string) {
+	_, claude, stdout, stderr := runCredCopy(t, cfg, dir, func(_, claude string) {
 		if err := os.MkdirAll(claude, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -330,7 +361,11 @@ func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
 			"settings.json": `{"mine":true}`,
 			".claude.json":  `{"mine":true}`,
 		} {
-			if err := os.WriteFile(filepath.Join(claude, name), []byte(content), 0o600); err != nil {
+			path := filepath.Join(claude, name)
+			if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o640); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -340,38 +375,121 @@ func TestCredCopyKeepsFilesInADeclaredClaudeConfigDir(t *testing.T) {
 		"settings.json": `{"mine":true}`,
 		".claude.json":  `{"mine":true}`,
 	} {
-		if got := readFileString(t, filepath.Join(claude, name)); got != want {
+		path := filepath.Join(claude, name)
+		if got := readFileString(t, path); got != want {
 			t.Errorf("%s = %q, want the kept %q", name, got, want)
 		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o640 {
+			t.Errorf("%s mode = %#o, want the kept 0640", name, info.Mode().Perm())
+		}
 	}
-	if got := readFileString(t, filepath.Join(claude, ".credentials.json")); got != `{"token":"from-secret"}` {
+	credPath := filepath.Join(claude, ".credentials.json")
+	if got := readFileString(t, credPath); got != `{"token":"from-secret"}` {
 		t.Errorf("missing .credentials.json was not seeded: %q", got)
+	}
+	if info, err := os.Lstat(credPath); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Errorf(".credentials.json mode = %#o, want 0600", info.Mode().Perm())
+	}
+	assertNoSecretInternals(t, claude)
+	wantLines := map[string]bool{
+		"gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json": true,
+	}
+	for _, name := range []string{"CLAUDE.md", "settings.json", ".claude.json"} {
+		wantLines["gc: kept existing "+name+" in "+claude+" (differs from Secret)"] = true
+	}
+	if !strings.HasSuffix(stderr, "\n") {
+		t.Fatalf("stderr = %q, want newline-terminated lines", stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	if len(lines) != len(wantLines) {
+		t.Errorf("stderr has %d lines, want %d:\n%s", len(lines), len(wantLines), stderr)
+	}
+	seen := map[string]bool{}
+	for _, line := range lines {
+		if !wantLines[line] {
+			t.Errorf("unexpected stderr line %q", line)
+		}
+		if seen[line] {
+			t.Errorf("duplicate stderr line %q", line)
+		}
+		seen[line] = true
+	}
+	for line := range wantLines {
+		if !seen[line] {
+			t.Errorf("missing stderr line %q", line)
+		}
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
 	}
 }
 
-// The first start on an empty declared directory seeds all of the Secret.
+// The first start on an empty declared directory seeds all visible entries of
+// the Secret in 0600.
 func TestCredCopySeedsAnEmptyDeclaredClaudeConfigDir(t *testing.T) {
-	secret, claude := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, "/workspace/.claude-state/worker", func(_, _ string) {})
+	secret, claude, stdout, stderr := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, "/workspace/.claude-state/worker", func(_, _ string) {})
 	for _, name := range []string{".credentials.json", "settings.json", ".claude.json", "CLAUDE.md"} {
-		if got, want := readFileString(t, filepath.Join(claude, name)), readFileString(t, filepath.Join(secret, name)); got != want {
+		path := filepath.Join(claude, name)
+		if got, want := readFileString(t, path), readFileString(t, filepath.Join(secret, name)); got != want {
 			t.Errorf("%s = %q, want the Secret's %q", name, got, want)
 		}
+		if info, err := os.Lstat(path); err != nil {
+			t.Fatal(err)
+		} else if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %#o, want 0600", name, info.Mode().Perm())
+		}
+	}
+	assertNoSecretInternals(t, claude)
+	if want := "gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json\n"; stderr != want {
+		t.Errorf("stderr = %q, want exactly %q", stderr, want)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
 	}
 }
 
 // The pod-local default is ephemeral and is refreshed from the Secret at every
-// start, as before.
+// start, as before, in 0600.
 func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
-	_, claude := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, podLocalClaudeDir, func(_, claude string) {
+	_, claude, stdout, stderr := runCredCopy(t, runtime.Config{Command: "/bin/bash"}, podLocalClaudeDir, func(_, claude string) {
 		if err := os.MkdirAll(claude, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(claude, ".credentials.json"), []byte(`{"token":"stale"}`), 0o600); err != nil {
-			t.Fatal(err)
+		for name, content := range map[string]string{
+			".credentials.json": `{"token":"stale"}`,
+			"settings.json":     `{"mine":true}`,
+		} {
+			if err := os.WriteFile(filepath.Join(claude, name), []byte(content), 0o640); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
-	if got := readFileString(t, filepath.Join(claude, ".credentials.json")); got != `{"token":"from-secret"}` {
-		t.Errorf(".credentials.json = %q, want the Secret's", got)
+	for name, want := range map[string]string{
+		".credentials.json": `{"token":"from-secret"}`,
+		"settings.json":     `{"from":"secret"}`,
+	} {
+		path := filepath.Join(claude, name)
+		if got := readFileString(t, path); got != want {
+			t.Errorf("%s = %q, want the Secret's %q", name, got, want)
+		}
+		if info, err := os.Lstat(path); err != nil {
+			t.Fatal(err)
+		} else if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %#o, want 0600", name, info.Mode().Perm())
+		}
+	}
+	assertNoSecretInternals(t, claude)
+	if want := "gc: claude-credentials Secret carries extra files: CLAUDE.md, settings.json, .claude.json\n"; stderr != want {
+		t.Errorf("stderr = %q, want exactly %q", stderr, want)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
 	}
 }
 
@@ -379,8 +497,25 @@ func TestCredCopyRewritesThePodLocalClaudeConfigDir(t *testing.T) {
 // rewritten too.
 func TestCredCopyTreatsADynamicUsersDefaultAsPodLocal(t *testing.T) {
 	cfg := runtime.Config{Command: "/bin/bash", Env: map[string]string{"LINUX_USERNAME": "dev"}}
-	if got := podCredCopy(cfg, claudeConfigDir("dev")); !strings.Contains(got, "cp -rL /tmp/claude-secret/.") {
-		t.Errorf("dynamic user's default directory is not rewritten: %s", got)
+	got := podCredCopy(cfg, claudeConfigDir("dev"))
+	for _, wanted := range []string{
+		"x=; d=",
+		"/tmp/claude-secret/*",
+		"/tmp/claude-secret/.[!.]*",
+		`[ "$n" = .credentials.json ] || x="${x:+$x, }$n"`,
+		`cp -fL "$f" "$d/$n"`,
+		"chmod 0600",
+		`chown 'dev' "$d/$n"`,
+		`[ -n "$x" ] && printf 'gc: claude-credentials Secret carries extra files: %s\n' "$x" >&2`,
+	} {
+		if !strings.Contains(got, wanted) {
+			t.Errorf("dynamic user's default directory copy lacks %q: %s", wanted, got)
+		}
+	}
+	for _, unwanted := range []string{"cp -rL", "cp -rLn", "cp -rL /tmp/claude-secret/.", `if [ "$n" = .credentials.json ]; then`, `[ ! -e "$d/$n" ]`, "cmp -s"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("dynamic user's default directory copy contains %q: %s", unwanted, got)
+		}
 	}
 }
 

@@ -1692,6 +1692,15 @@
           "type": "string",
           "description": "DoltLockReleaseTimeout is how long managed-dolt lifecycle operations\nwait for dolt's on-disk exclusive store locks (the root-level\n`\u003cdata_dir\u003e/.dolt/noms/LOCK` and per-database\n`\u003cdata_dir\u003e/\u003cdb\u003e/.dolt/noms/LOCK` forms) to be released by a prior\nserver process before failing closed. The start path refuses to launch a\nsecond `dolt sql-server` against a data_dir whose lock is still held —\na prior instance that is shutting down holds the lock until its chunk\njournal is flushed, and binding before release corrupts the journal\n(see gastownhall/gascity#3174). The stop path uses the same window to\nwait for lock release after process exit before reporting success.\nDuration string (e.g., \"1m\", \"90s\"). Defaults to \"1m\", which covers\nthe flush window of multi-GB journals on commodity SSDs. Set to \"0s\"\nto probe once with no wait (still fail-closed when held). Negative\nvalues are rejected at config load. The managed lifecycle also\nprojects this value into the gc-beads-bd.sh shell fallback as\nGC_DOLT_LOCK_RELEASE_TIMEOUT_MS (milliseconds), so both paths honor\nthe configured window.",
           "default": "1m"
+        },
+        "backup": {
+          "type": "string",
+          "enum": [
+            "managed",
+            "external"
+          ],
+          "description": "Backup says who owns the Dolt data backup. \"managed\" (the default when\nomitted) means gc owns it: the mol-dog-backup order registers and syncs\nbackups, and gc doctor checks them. \"external\" means the Dolt data is\nbacked up outside gc (for example by volume/PVC snapshots or a\nDolt-managed backup): gc reports mol-dog-backup as inapplicable and\nevery Dolt backup doctor check returns OK assuming a backup exists\noutside gc. Nothing is backed up, deleted or created by gc in this mode.",
+          "default": "managed"
         }
       },
       "additionalProperties": false,
@@ -2067,6 +2076,10 @@
             "OnRootMismatch"
           ],
           "description": "FSGroupChangePolicy sets securityContext.fsGroupChangePolicy on generated\nagent pods and applies only when fs_group is set. \"OnRootMismatch\" makes\nkubelet skip the recursive ownership and mode change when the volume root\nalready matches fs_group; \"Always\" keeps the Kubernetes default of\nchanging every file at every pod start. When unset, the pod does not set\nthe field."
+        },
+        "api_url": {
+          "type": "string",
+          "description": "APIURL is the base address of the city supervisor's HTTP API, as session\npods reach it: http or https, a host and an optional port, with no\ncredentials, path, query or fragment. When set, every session pod gets it\nin GC_REMOTE_STAGE_API_URL; when unset, nothing is set. The environment\nvariable GC_K8S_API_URL overrides it. It is one address per city, not per\nsession, and a literal value: an address is not a secret."
         },
         "cpu_request": {
           "type": "string",

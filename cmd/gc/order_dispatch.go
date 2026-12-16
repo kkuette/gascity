@@ -764,9 +764,12 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			logDispatchError(m.stderr, "gc: order dispatch: resolving target for %s: %v", a.ScopedName(), err)
 			continue
 		}
-		// An order that requires a backend its scope does not use is never
-		// dispatched there, and never counted as a failure: it is reported
-		// once as inapplicable and skipped before any store is opened.
+		// An order that requires a backend its scope does not use, or
+		// gc-managed Dolt backups in a city that declares them external, is
+		// never dispatched there, and never counted as a failure: it is
+		// reported once as inapplicable and skipped before any store is opened.
+		var inapp orderInapplicability
+		inapplicable := false
 		if a.RequiresBackend != nil {
 			backend, ok := scopeBackends[target.ScopeRoot]
 			if !ok {
@@ -774,9 +777,16 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 				scopeBackends[target.ScopeRoot] = backend
 			}
 			if !a.AppliesToBackend(backend) {
-				m.reportInapplicable(a, target, backend)
-				continue
+				inapp = orderBackendInapplicability(a, backend)
+				inapplicable = true
 			}
+		}
+		if !inapplicable {
+			inapp, inapplicable = orderDoltBackupInapplicability(a, m.cfg)
+		}
+		if inapplicable {
+			m.reportInapplicable(a, target, inapp)
+			continue
 		}
 
 		storeKey := orderStoreTargetKey(target)
@@ -1664,11 +1674,15 @@ func (m *memoryOrderDispatcher) inapplicableReports() *inapplicableReportSet {
 }
 
 // reportInapplicable records one order.inapplicable event for an order its
-// scope's backend rules out, the first time this controller boot sees that
-// order on that backend.
-func (m *memoryOrderDispatcher) reportInapplicable(a orders.Order, target execStoreTarget, backend string) {
+// scope does not admit (backend mismatch or external Dolt backups), the first
+// time this controller boot sees that order for that cause.
+func (m *memoryOrderDispatcher) reportInapplicable(a orders.Order, target execStoreTarget, inapp orderInapplicability) {
 	scoped := a.ScopedName()
-	if !m.inapplicableReports().claim(scoped + "\x00" + backend) {
+	reasonKey := inapp.Backend
+	if inapp.BackupExternal {
+		reasonKey = "dolt-backup-external"
+	}
+	if !m.inapplicableReports().claim(scoped + "\x00" + reasonKey) {
 		return
 	}
 
@@ -1676,18 +1690,25 @@ func (m *memoryOrderDispatcher) reportInapplicable(a orders.Order, target execSt
 	if target.ScopeKind == "rig" && target.RigName != "" {
 		scope = "rig:" + target.RigName
 	}
+	message := fmt.Sprintf("%s: requires backend %s; %s scope uses %s, so it is not dispatched there",
+		inapp.Label, strings.Join(a.RequiresBackend, " or "), scope, inapp.Backend)
+	payload := events.OrderInapplicablePayload{
+		OrderName:       scoped,
+		Scope:           scope,
+		Backend:         inapp.Backend,
+		RequiresBackend: append([]string(nil), a.RequiresBackend...),
+	}
+	if inapp.BackupExternal {
+		message = fmt.Sprintf("%s: [dolt] backup = \"external\", so it is not dispatched there", inapp.Label)
+		payload.Backend = ""
+		payload.RequiresBackend = []string{}
+	}
 	m.rec.Record(events.Event{
 		Type:    events.OrderInapplicable,
 		Actor:   "controller",
 		Subject: scoped,
-		Message: fmt.Sprintf("%s: requires backend %s; %s scope uses %s, so it is not dispatched there",
-			orderInapplicableLabel(backend), strings.Join(a.RequiresBackend, " or "), scope, backend),
-		Payload: events.OrderInapplicablePayloadJSON(events.OrderInapplicablePayload{
-			OrderName:       scoped,
-			Scope:           scope,
-			Backend:         backend,
-			RequiresBackend: append([]string(nil), a.RequiresBackend...),
-		}),
+		Message: message,
+		Payload: events.OrderInapplicablePayloadJSON(payload),
 	})
 }
 

@@ -68,12 +68,7 @@ func sessionProviderContextForCity(cfg *config.City, cityPath, providerOverride 
 	ctx.cityName = loadedCityName(cfg, cityPath)
 	ctx.agents = cfg.Agents
 	ctx.sessionTemplate = cfg.Workspace.SessionTemplate
-	if ctx.providerName == "" {
-		ctx.providerName = cfg.Session.Provider
-	}
-	if ctx.providerName == "" {
-		ctx.providerName = sessionProviderRuntimeDefault
-	}
+	ctx.providerName = resolveSessionRuntimeName(providerOverride, cfg.Session.Provider)
 	return ctx
 }
 
@@ -1435,15 +1430,31 @@ func hybridRemoteMatcher(sc config.SessionConfig) func(name string) bool {
 
 func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Provider, error) {
 	secretEnv, secretMounts := k8sSecretProjectionFromConfig(cfg)
-	return newSeamBackedK8sProvider(k8sPodSecurityFromConfig(cfg), secretEnv, secretMounts, k8sVolumeMountsFromConfig(cfg), cityName)
+	return newSeamBackedK8sProvider(k8sPodSecurityFromConfig(cfg), secretEnv, secretMounts, k8sVolumeMountsFromConfig(cfg), cityName, cfg.APIURL)
 }
 
 // newSeamBackedK8sProvider keeps provider construction behind the same narrow
 // seam for builtin and hybrid routing, and lets wiring tests verify the exact
-// pod identity, projections and city name passed to the K8s provider without
+// pod identity, projections, city name and supervisor API address ([session.k8s]
+// api_url, empty when the city sets none) passed to the K8s provider without
 // creating a cluster client.
-var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount, cityName string) (runtime.Provider, error) {
-	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, volumeMounts, sessionk8s.WithCityName(cityName))
+var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount, cityName, supervisorAPIURL string) (runtime.Provider, error) {
+	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, volumeMounts, sessionk8s.WithCityName(cityName), sessionk8s.WithSupervisorAPIURL(supervisorAPIURL))
+}
+
+// k8sHostCapabilities reports what a k8s session guarantees about the
+// controller's host, read from the session configuration alone (it never
+// reads the cluster). A pod reads the controller's city directory through a
+// shared volume when the mounts the provider would run with, the environment
+// override included, put a volume at /workspace. An unresolvable mount list
+// declares nothing: the provider fails to construct on it, so no pod runs.
+func k8sHostCapabilities(sc config.SessionConfig) runtime.HostCapabilities {
+	_, secretMounts := k8sSecretProjectionFromConfig(sc.K8s)
+	mounts, err := sessionk8s.ResolveVolumeMounts(k8sVolumeMountsFromConfig(sc.K8s), secretMounts)
+	if err != nil {
+		return runtime.HostCapabilities{}
+	}
+	return runtime.HostCapabilities{SharesCityVolume: sessionk8s.MountsCityVolume(mounts)}
 }
 
 func k8sVolumeMountsFromConfig(cfg config.K8sConfig) []runtime.K8sVolumeMount {

@@ -741,6 +741,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateK8sFSGroupChangePolicyConfig(root, path); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateK8sAPIURLConfig(root, path); err != nil {
+		return nil, nil, err
+	}
 
 	// Validate all duration strings in the fully-merged config.
 	prov.Warnings = append(prov.Warnings, ValidateDurations(root, path)...)
@@ -846,6 +849,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 		return nil, nil, err
 	}
 	if err := validateOpsModes(root.Ops); err != nil {
+		return nil, nil, err
+	}
+	if err := validateDoltBackup(root.Dolt); err != nil {
 		return nil, nil, err
 	}
 	if err := validateProgramStatus(root); err != nil {

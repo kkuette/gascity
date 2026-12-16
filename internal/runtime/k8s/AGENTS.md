@@ -59,13 +59,59 @@ these invariants when touching the staging or readiness path:
 `podCredCopy` seeds it from the `claude-credentials` Secret at entrypoint time
 (the only caller; `Relaunch` respawns in the warm pod and copies nothing).
 
+- The copy walks only the visible entries of the Secret (flat keys or symlinks
+  through `..data`; the `..`-prefixed volume internals never reach the
+  directory), follows key links, and sets every file written from the Secret
+  to `0600`. Under `LINUX_USERNAME` the entrypoint runs as root, so each file
+  written from the Secret is also chowned to that user in the loop (the
+  directory-wide `chown -R` stays for the pre-trust case).
 - The pod-local default (`claudeConfigDir`) is ephemeral: every start rewrites
-  it from the Secret (`cp -rL`).
+  it from the Secret.
 - A directory the operator declared on a volume outlives the pod and holds the
-  agent's own `CLAUDE.md`, settings and state: the copy there is `cp -rLn`,
-  which seeds only the missing files. A credential renewed in the Secret does
-  not replace the file already on the volume. Documented in
-  `contrib/session-scripts/README.md`.
+  agent's own `CLAUDE.md`, settings and state. There `.credentials.json` always
+  follows the Secret and is replaced at every start (`0600`); other missing
+  files are seeded in `0600`; existing files are kept untouched in content and
+  mode, and each kept file whose content differs from the Secret writes one
+  line on stderr naming the file and the directory, never its content.
+  Documented in `contrib/session-scripts/README.md`.
+- The expected `claude-credentials` Secret carries `.credentials.json` only.
+  `podCredCopy` writes one line on stderr naming every other visible file of
+  the Secret, once per start on an ephemeral or declared directory alike, never
+  their content: `gc: claude-credentials Secret carries extra files: <name1>,
+  <name2>`. A Secret with extra files is still accepted and follows the copy
+  rules above.
+- The Claude launch file (`agentLaunchFileWriteFor`) exports
+  `DISABLE_AUTOUPDATER=1` ahead of the exec for pods only, never in the shared
+  default settings, and, unless startup dialog handling is opted out, runs
+  `claudePodStatePrep` first. That filter trusts the current directory and
+  fills the absent root keys of Claude's state file (`hasCompletedOnboarding =
+  true`, `theme = "dark"`, `bypassPermissionsModeAccepted = true`). Precedence,
+  strongest first: a value the city declares, the value the config directory
+  already holds (persistent directory, or a value the agent wrote), the `gc`
+  default. A declared value applies on every start, ephemeral or persistent; a
+  default fills only an absent key, and nothing is rewritten when the result is
+  identical to the file.
+- A city declares these values through the existing operator environment
+  layers (`[workspace.env]`, `[providers.*].env`, `[[agent]].env`, merged into
+  `runtime.Config.OperatorEnv`), not through the Secret: `GC_CLAUDE_THEME` (a
+  non-empty string), `GC_CLAUDE_HAS_COMPLETED_ONBOARDING` and
+  `GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED` (exact `"true"` or `"false"`
+  after trimming; any other value is ignored as undeclared), and
+  `DISABLE_AUTOUPDATER` (a non-empty value, e.g. `"0"` to re-enable the
+  autoupdater). The three `GC_CLAUDE_*` names are consumed when the pod is
+  built and stay out of the container environment.
+
+  ```toml
+  [workspace.env]
+  GC_CLAUDE_THEME = "light"
+  DISABLE_AUTOUPDATER = "0"
+
+  [[agent]]
+  name = "worker"
+  [agent.env]
+  GC_CLAUDE_HAS_COMPLETED_ONBOARDING = "true"
+  GC_CLAUDE_BYPASS_PERMISSIONS_MODE_ACCEPTED = "true"
+  ```
 
 `ControllerConversationLocation` and `ResolveVolumeMounts` are the boundary
 between `cmd/gc` and this package for a pod session's conversation. A pod's agent
@@ -135,6 +181,30 @@ its `valueFrom.secretKeyRef` entry, never also as a literal `value`:
 forwarded environment. Pod definitions are readable by anyone who can `get`
 pods, so keep credential values out of every serialized field of the pod, and
 test for the value in the whole marshaled pod, not only in `env`.
+
+## Supervisor API address
+
+`[session.k8s] api_url` (or `GC_K8S_API_URL`, which wins when non-blank) is the
+base address of the city supervisor's HTTP API as session Pods reach it, one per
+city. `resolveSupervisorAPIURL` is its one resolver: the environment alone in
+`NewProviderWithConfig`, then again in `NewSeamBackedWithConfig` once
+`WithSupervisorAPIURL` has carried the configured value (options cannot fail,
+so the refusal waits for them). `config.ValidateK8sAPIURL` is the one rule set,
+run at configuration load and by the provider for either source. Keep these
+invariants:
+
+- **The variable is `GC_REMOTE_STAGE_API_URL`**, set by `remoteStageEnv` beside
+  `GC_REMOTE_STAGE_CONTROLLER` and `GC_REMOTE_STAGE_CITY` and only with them (a
+  pod without a controller city carries no address), re-exported by
+  `suRemoteStageExports` for `LINUX_USERNAME` pods and kept by the cleared-env
+  `gc init` of `initCityInPod`. With no address, no name appears anywhere in the
+  pod or the init command. Keep the name in step with `cmd/gc`.
+- **A literal value, never a `secretKeyRef`.** An address is not a secret, and
+  the form `http(s)://<host>[:<port>]` refuses credentials, a path, a query and
+  a fragment precisely because a pod definition is readable by anyone who can
+  `get` pods. An error message names the setting and the rule, never the value.
+- **Created pods keep their environment.** A pod started before the key was set
+  has no address until it is recreated; nothing patches a running pod.
 
 ## Pod informer (controller only)
 

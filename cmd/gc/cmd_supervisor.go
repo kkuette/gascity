@@ -3182,17 +3182,25 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	return nil
 }
 
+// resolveSessionRuntimeName is the one rule that names a city's session
+// runtime: the override (GC_SESSION) when set, else the configured [session]
+// provider, else the platform default. The name is returned as written, so
+// provider construction and every materialization gate hand the runtime
+// registry the same string.
+func resolveSessionRuntimeName(override, configured string) string {
+	if override != "" {
+		return override
+	}
+	if configured != "" {
+		return configured
+	}
+	return sessionProviderRuntimeDefault
+}
+
 // effectiveProviderName returns the runtime provider selection after applying
 // the GC_SESSION override and the platform default.
 func effectiveProviderName(configured string) string {
-	result := configured
-	if v := os.Getenv("GC_SESSION"); v != "" {
-		result = v
-	}
-	if result == "" {
-		return sessionProviderRuntimeDefault
-	}
-	return result
+	return resolveSessionRuntimeName(os.Getenv("GC_SESSION"), configured)
 }
 
 // supervisorBuildAgentsFn returns a buildFn suitable for CityRuntimeParams.

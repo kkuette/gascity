@@ -52,6 +52,11 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 	for _, opt := range opts {
 		opt(raw)
 	}
+	// Options cannot fail, so the configured address is judged once they have
+	// all run: GC_K8S_API_URL over [session.k8s] api_url, a bad value refused.
+	if raw.supervisorAPIURL, err = resolveSupervisorAPIURL(raw.configuredAPIURL); err != nil {
+		return nil, err
+	}
 	return newSeamBacked(raw), nil
 }
 
@@ -238,4 +243,12 @@ type Option func(*Provider)
 // remote-stage record.
 func WithCityName(cityName string) Option {
 	return func(p *Provider) { p.cityName = cityName }
+}
+
+// WithSupervisorAPIURL carries [session.k8s] api_url: the base address of the
+// city supervisor's API, set in every session pod as GC_REMOTE_STAGE_API_URL.
+// GC_K8S_API_URL overrides it, and a value that is not an address (see
+// config.ValidateK8sAPIURL) fails the construction. Empty sets nothing.
+func WithSupervisorAPIURL(configured string) Option {
+	return func(p *Provider) { p.configuredAPIURL = configured }
 }

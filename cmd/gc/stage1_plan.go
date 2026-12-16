@@ -159,7 +159,8 @@ func planStage1SkillMaterialization(cityPath string, cfg *config.City, stderr io
 		return nil
 	}
 	type sinkPlan struct {
-		created, relinked, removed, stubs map[string]bool
+		created, relinked, refreshed, removed, stubs map[string]bool
+		copies                                       bool
 	}
 	sinks := make(map[string]*sinkPlan)
 	for _, req := range stage1SkillRequests(cityPath, cfg, stderr) {
@@ -171,8 +172,14 @@ func planStage1SkillMaterialization(cityPath string, cfg *config.City, stderr io
 		}
 		plan := sinks[req.Request.SinkDir]
 		if plan == nil {
-			plan = &sinkPlan{created: map[string]bool{}, relinked: map[string]bool{}, removed: map[string]bool{}, stubs: map[string]bool{}}
+			plan = &sinkPlan{created: map[string]bool{}, relinked: map[string]bool{}, refreshed: map[string]bool{}, removed: map[string]bool{}, stubs: map[string]bool{}}
 			sinks[req.Request.SinkDir] = plan
+		}
+		if req.Request.Delivery == materialize.DeliverCopy {
+			plan.copies = true
+		}
+		for _, name := range res.Refreshed {
+			plan.refreshed[name] = true
 		}
 		for _, name := range res.Created {
 			plan.created[name] = true
@@ -197,13 +204,24 @@ func planStage1SkillMaterialization(cityPath string, cfg *config.City, stderr io
 		plan := sinks[dir]
 		var parts []string
 		if n := len(plan.created); n > 0 {
-			parts = append(parts, fmt.Sprintf("link %d skill%s", n, plural(n)))
+			verb := "link"
+			if plan.copies {
+				verb = "copy"
+			}
+			parts = append(parts, fmt.Sprintf("%s %d skill%s", verb, n, plural(n)))
 		}
 		if n := len(plan.relinked); n > 0 {
 			parts = append(parts, fmt.Sprintf("re-point %d skill link%s", n, plural(n)))
 		}
+		if n := len(plan.refreshed); n > 0 {
+			parts = append(parts, fmt.Sprintf("refresh %d skill %s", n, pluralNoun(n, "copy", "copies")))
+		}
 		if n := len(plan.removed); n > 0 {
-			parts = append(parts, fmt.Sprintf("remove %d stale skill link%s", n, plural(n)))
+			noun := pluralNoun(n, "link", "links")
+			if plan.copies {
+				noun = pluralNoun(n, "entry", "entries")
+			}
+			parts = append(parts, fmt.Sprintf("remove %d stale skill %s", n, noun))
 		}
 		if n := len(plan.stubs); n == 1 {
 			parts = append(parts, "remove 1 legacy skill stub directory")
@@ -215,6 +233,13 @@ func planStage1SkillMaterialization(cityPath string, cfg *config.City, stderr io
 		}
 	}
 	return lines
+}
+
+func pluralNoun(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 func plural(n int) string {

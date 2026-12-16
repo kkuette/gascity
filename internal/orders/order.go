@@ -117,6 +117,12 @@ type Order struct {
 	// other value, or an empty list, fails validation. An older gc that does
 	// not know the key ignores it and keeps dispatching the order.
 	RequiresBackend []string `toml:"requires_backend,omitempty"`
+	// RequiresManagedDoltBackup restricts the order to cities where gc owns the
+	// Dolt data backup ([dolt] backup omitted or "managed"). With
+	// [dolt] backup = "external" the dispatcher never runs it and reports it
+	// inapplicable, like requires_backend. An older gc that does not know the
+	// key ignores it and keeps dispatching the order.
+	RequiresManagedDoltBackup bool `toml:"requires_managed_dolt_backup,omitempty"`
 	// Params declares the named arguments this order accepts through the
 	// dispatch args channel (webhook rules and `gc order run --var`). A param
 	// marked required must be present in the dispatch vars or the order refuses
@@ -150,28 +156,29 @@ func (a *Order) ScopedName() string {
 }
 
 type orderDecode struct {
-	Description      string                `toml:"description,omitempty"`
-	Formula          string                `toml:"formula,omitempty"`
-	Exec             string                `toml:"exec,omitempty"`
-	Scope            string                `toml:"scope,omitempty"`
-	Trigger          string                `toml:"trigger,omitempty"`
-	Gate             string                `toml:"gate,omitempty"`
-	Interval         string                `toml:"interval,omitempty"`
-	Schedule         string                `toml:"schedule,omitempty"`
-	TZ               string                `toml:"tz,omitempty"`
-	Check            string                `toml:"check,omitempty"`
-	On               string                `toml:"on,omitempty"`
-	Pool             string                `toml:"pool,omitempty"`
-	Timeout          string                `toml:"timeout,omitempty"`
-	CheckTimeout     string                `toml:"check_timeout,omitempty"`
-	Enabled          *bool                 `toml:"enabled,omitempty"`
-	Idempotent       bool                  `toml:"idempotent,omitempty"`
-	NoWorkGate       bool                  `toml:"no_work_gate,omitempty"`
-	ReservedDispatch bool                  `toml:"reserved_dispatch,omitempty"`
-	Env              map[string]string     `toml:"env,omitempty"`
-	Params           map[string]OrderParam `toml:"params,omitempty"`
-	RequiresBackend  []string              `toml:"requires_backend,omitempty"`
-	SkipAliases      []string              `toml:"skip_aliases,omitempty"`
+	Description               string                `toml:"description,omitempty"`
+	Formula                   string                `toml:"formula,omitempty"`
+	Exec                      string                `toml:"exec,omitempty"`
+	Scope                     string                `toml:"scope,omitempty"`
+	Trigger                   string                `toml:"trigger,omitempty"`
+	Gate                      string                `toml:"gate,omitempty"`
+	Interval                  string                `toml:"interval,omitempty"`
+	Schedule                  string                `toml:"schedule,omitempty"`
+	TZ                        string                `toml:"tz,omitempty"`
+	Check                     string                `toml:"check,omitempty"`
+	On                        string                `toml:"on,omitempty"`
+	Pool                      string                `toml:"pool,omitempty"`
+	Timeout                   string                `toml:"timeout,omitempty"`
+	CheckTimeout              string                `toml:"check_timeout,omitempty"`
+	Enabled                   *bool                 `toml:"enabled,omitempty"`
+	Idempotent                bool                  `toml:"idempotent,omitempty"`
+	NoWorkGate                bool                  `toml:"no_work_gate,omitempty"`
+	ReservedDispatch          bool                  `toml:"reserved_dispatch,omitempty"`
+	Env                       map[string]string     `toml:"env,omitempty"`
+	Params                    map[string]OrderParam `toml:"params,omitempty"`
+	RequiresBackend           []string              `toml:"requires_backend,omitempty"`
+	RequiresManagedDoltBackup bool                  `toml:"requires_managed_dolt_backup,omitempty"`
+	SkipAliases               []string              `toml:"skip_aliases,omitempty"`
 }
 
 func (d orderDecode) normalized() Order {
@@ -180,27 +187,28 @@ func (d orderDecode) normalized() Order {
 		trigger = d.Gate
 	}
 	return Order{
-		Description:      d.Description,
-		Formula:          d.Formula,
-		Exec:             d.Exec,
-		Scope:            d.Scope,
-		Trigger:          trigger,
-		Interval:         d.Interval,
-		Schedule:         d.Schedule,
-		TZ:               d.TZ,
-		Check:            d.Check,
-		On:               d.On,
-		Pool:             d.Pool,
-		Timeout:          d.Timeout,
-		CheckTimeout:     d.CheckTimeout,
-		Enabled:          d.Enabled,
-		Idempotent:       d.Idempotent,
-		NoWorkGate:       d.NoWorkGate,
-		ReservedDispatch: d.ReservedDispatch,
-		Env:              d.Env,
-		Params:           d.Params,
-		RequiresBackend:  d.RequiresBackend,
-		skipAliases:      d.SkipAliases,
+		Description:               d.Description,
+		Formula:                   d.Formula,
+		Exec:                      d.Exec,
+		Scope:                     d.Scope,
+		Trigger:                   trigger,
+		Interval:                  d.Interval,
+		Schedule:                  d.Schedule,
+		TZ:                        d.TZ,
+		Check:                     d.Check,
+		On:                        d.On,
+		Pool:                      d.Pool,
+		Timeout:                   d.Timeout,
+		CheckTimeout:              d.CheckTimeout,
+		Enabled:                   d.Enabled,
+		Idempotent:                d.Idempotent,
+		NoWorkGate:                d.NoWorkGate,
+		ReservedDispatch:          d.ReservedDispatch,
+		Env:                       d.Env,
+		Params:                    d.Params,
+		RequiresBackend:           d.RequiresBackend,
+		RequiresManagedDoltBackup: d.RequiresManagedDoltBackup,
+		skipAliases:               d.SkipAliases,
 	}
 }
 

@@ -23,6 +23,60 @@ bd), the growth is fast enough to fill the disk in days.
 workspace and managed rig scope roots, reporting the largest individual
 `.beads/backup/` directory and the aggregate backup footprint.
 
+## Backups outside gc (`[dolt] backup = "external"`)
+
+By default gc owns the Dolt data backup: the `mol-dog-backup` order registers
+and syncs backups into `<city>/.dolt-backup/<dbname>`, and `gc doctor` checks
+them. Set `[dolt] backup = "external"` in `city.toml` when someone or something
+else backs up the Dolt data, for example volume or PVC snapshots, or a
+Dolt-managed backup:
+
+```toml
+[dolt]
+backup = "external"   # "managed" (default when omitted) or "external"
+```
+
+`backup` accepts `managed` and `external`; any other value fails config
+validation with `dolt.backup: invalid value ...: want one of managed,
+external`.
+
+With `external`:
+
+- The `mol-dog-backup` order declares `requires_managed_dolt_backup = true`
+  and becomes inapplicable: gc never dispatches it, so it runs no `bd backup`,
+  no offsite rsync and raises no alert from that order. `gc order list`,
+  `gc order check` and `gc doctor` show it as
+  `inapplicable (dolt backup external)`; an inapplicable order is neither a
+  failure nor counted as stale.
+- The five Dolt backup `gc doctor` checks — `rig:<name>:dolt-backup`,
+  `bd-backup-size`, `bd-backup-state`, `bd-backup-freshness` and
+  `proxied-backup-coverage` — return OK with the message `Dolt backups are
+  managed outside gc ([dolt] backup = "external"); this assumes a backup of
+  the Dolt data exists outside gc`. They report no warning, error, fix hint or
+  detail.
+
+The setting states an **assumption**: a backup of the Dolt data really exists
+outside gc. gc neither verifies it nor performs, deletes or creates any backup
+in this mode. The "no alert" promise here covers the `mol-dog-backup` order and
+the five backup doctor checks, not backup alerting in general.
+
+What does not change:
+
+- bd auto-backup is still forced off at city stop, and the `.beads/backup/`
+  cleanup described on this page is unaffected.
+- Other orders and non-backup `gc doctor` checks behave as before.
+- The bulk-delete freshness guard (`BulkDeleteSafe`) still reads local backup
+  state, so a stale local backup state keeps blocking bulk deletion.
+- The `mol-dog-doctor` order still reports its `backup remote missing` and
+  `backup freshness` warnings for local databases with no registered backup;
+  this key does not cut them. When Dolt runs in its own pod with an empty local
+  `DOLT_DATA_DIR`, that warning does not fire.
+- The order field ships in the city's installed `dolt` pack: update the pack
+  with gc so `mol-dog-backup.toml` carries
+  `requires_managed_dolt_backup = true`. With an older installed pack the
+  order has no such field and still runs under `external`, even though the
+  doctor checks return OK.
+
 ## Why it matters — the disk-full cascade
 
 `bd auto-backup`'s unbounded growth was the proximate root cause of a

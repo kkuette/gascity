@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"sort"
@@ -1034,6 +1035,18 @@ func sessionViewProgramStatus(ps *api.SessionProgramStatus, now time.Time) strin
 // through the API when sessionListAPIClient resolves a client for the state
 // filter and falls back to the local iterator otherwise.
 func cmdSessionList(stateFilter, templateFilter string, jsonOutput bool, stdout, stderr io.Writer) int {
+	// A session pod given the supervisor's address asks the supervisor, the
+	// only reader of live state; its registry mount has states that lag.
+	sup, viaSupervisor, err := podSupervisorTarget()
+	if err != nil {
+		return writeSessionListReadFailure(fmt.Sprintf("gc session list: %v", err), jsonOutput, stdout, stderr)
+	}
+	if note := podSupervisorNoAPINote("session list", sup); note != "" {
+		fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+	}
+	if viaSupervisor {
+		return podSessionList(sup, stateFilter, templateFilter, jsonOutput, stdout, stderr)
+	}
 	localClient := func(cityPath string) (*api.Client, string) {
 		return sessionListAPIClient(cityPath, stateFilter)
 	}
@@ -3636,6 +3649,27 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, json
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", errWorkerSiteDeliveryNeedsController) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// A session pod given the supervisor's address cannot type into another
+	// pod's terminal: the supervisor delivers the live modes and records them.
+	// queue stays the volume's file queue, which the supervisor distributes.
+	if delivery != nudgeDeliveryQueue {
+		sup, viaSupervisor, err := podSupervisorTarget()
+		if err != nil {
+			fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		if note := podSupervisorNoAPINote("session nudge", sup); note != "" {
+			fmt.Fprintln(stderr, note) //nolint:errcheck // best-effort stderr
+		}
+		if viaSupervisor {
+			podTarget, err := resolveNudgeTargetAfter(target, false, nil, stderr)
+			if err != nil {
+				fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			return podSessionNudge(sup, podTarget, message, delivery, key, jsonOutput, stdout, stderr)
+		}
+	}
 	targetInfo, err := resolveSessionNudgeTarget(target, sessionNudgeOpRequest(message, delivery, key, jsonOutput, stdout, stderr), stderr)
 	if errors.Is(err, errMessageOpRefused) {
 		return 1
@@ -3644,7 +3678,29 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, json
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if podLiveNudgeToAnotherSession(delivery, targetInfo) {
+		fmt.Fprintf(stderr, "gc session nudge: %v\n", errSessionPodLiveNudgeNeedsSupervisor) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	return deliverSessionNudge(targetInfo, message, delivery, key, jsonOutput, stdout, stderr)
+}
+
+// podLiveNudgeToAnotherSession reports whether a nudge asks a session pod to
+// type into another session's runtime, which the pod does not hold. It is
+// reached only after the supervisor path was passed over (podSupervisorTarget
+// said false: no address, or GC_NO_API), so it relies on that result and on
+// remoteStageFromEnv rather than recomputing the detection. The queue mode is
+// the volume's file queue and is always deliverable; a pod nudging its own
+// session types into its own tmux, which works.
+func podLiveNudgeToAnotherSession(delivery nudgeDeliveryMode, target nudgeTarget) bool {
+	if delivery == nudgeDeliveryQueue {
+		return false
+	}
+	if _, inPod := remoteStageFromEnv(); !inPod {
+		return false
+	}
+	caller := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	return caller == "" || caller != target.sessionID
 }
 
 // resolveWorkDir determines the working directory for a session based on the

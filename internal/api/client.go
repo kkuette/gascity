@@ -354,6 +354,12 @@ type SessionSubmitResponse struct {
 	Replayed bool                 `json:"replayed,omitempty"`
 	Message  string               `json:"message,omitempty"`
 	OpID     string               `json:"op_id,omitempty"`
+	// WillStart is set when the message was queued because the session is not
+	// running or is held: whether the controller will start it to deliver the
+	// message. WillNotStartReason says why not, with the remedy. Both are
+	// absent for a delivered message and for a replay.
+	WillStart          *bool  `json:"will_start,omitempty"`
+	WillNotStartReason string `json:"will_not_start_reason,omitempty"`
 }
 
 // sseEvent is a parsed SSE frame from the event stream.
@@ -1623,10 +1629,59 @@ func (c *Client) postRigAction(name, action string) error {
 
 // KillSession force-kills a session via POST /v0/session/{id}/kill.
 func (c *Client) KillSession(id string) error {
+	return c.KillSessionWithOptions(id, false, "")
+}
+
+// KillSessionWithOptions is KillSession with the route's own options: force
+// asks the server to kill past live background subagents or a hung holder of
+// the session's runtime lease (as gc session kill --force does), and a
+// non-empty key is sent as the request's Idempotency-Key. KillSession is the
+// call with neither.
+func (c *Client) KillSessionWithOptions(id string, force bool, key string) error {
 	if err := c.requireCityScope(); err != nil {
 		return err
 	}
-	resp, err := c.cw.PostV0CityByCityNameSessionByIdKillWithResponse(context.Background(), c.cityName, id, nil)
+	params := &genclient.PostV0CityByCityNameSessionByIdKillParams{XGCRequest: "true"}
+	if force {
+		params.Force = &force
+	}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdKillWithResponse(context.Background(), c.cityName, id, params)
+	return checkMutation(resp, err)
+}
+
+// WakeSessionWithKey wakes a session via POST /v0/city/{cityName}/session/{id}/wake,
+// the route behind gc session wake. A non-empty key is sent as the request's
+// Idempotency-Key. A refusal (409, e.g. a session the controller will not
+// wake) keeps the server's detail in the error.
+func (c *Client) WakeSessionWithKey(id, key string) error {
+	if err := c.requireCityScope(); err != nil {
+		return err
+	}
+	params := &genclient.PostV0CityByCityNameSessionByIdWakeParams{XGCRequest: "true"}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdWakeWithResponse(context.Background(), c.cityName, id, params)
+	return checkMutation(resp, err)
+}
+
+// ResetSessionWithKey records a fresh restart of a session via
+// POST /v0/city/{cityName}/session/{id}/reset, the route behind gc session
+// reset. A non-empty key is sent as the request's Idempotency-Key, so a retry
+// under the same key is answered from the first request instead of resetting
+// again.
+func (c *Client) ResetSessionWithKey(id, key string) error {
+	if err := c.requireCityScope(); err != nil {
+		return err
+	}
+	params := &genclient.PostV0CityByCityNameSessionByIdResetParams{XGCRequest: "true"}
+	if key != "" {
+		params.IdempotencyKey = &key
+	}
+	resp, err := c.cw.PostV0CityByCityNameSessionByIdResetWithResponse(context.Background(), c.cityName, id, params)
 	return checkMutation(resp, err)
 }
 
@@ -1672,7 +1727,7 @@ func (c *Client) SendSessionMessage(id, message string) error {
 // handles the async protocol: POST → 202 + request_id → SSE event. It sends
 // no Idempotency-Key.
 func (c *Client) SubmitSession(id, message string, intent session.SubmitIntent) (SessionSubmitResponse, error) {
-	return c.submitSession(id, message, intent, "")
+	return c.submitSession(id, message, intent, "", true)
 }
 
 // SubmitSessionWithKey is SubmitSession under an Idempotency-Key. When the
@@ -1695,14 +1750,24 @@ func (c *Client) SubmitSession(id, message string, intent session.SubmitIntent) 
 // operator hold placed before the message (request_id rule 6). An empty key
 // sends none, as SubmitSession does.
 func (c *Client) SubmitSessionWithKey(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
-	return c.submitSession(id, message, intent, key)
+	return c.submitSession(id, message, intent, key, true)
 }
 
-func (c *Client) submitSession(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
+// SubmitSessionQueued is SubmitSessionWithKey without resume: it is a message,
+// not an operator's own send. A session that is not running gets the message
+// queued for its next run and the controller asked to start it, unless an
+// operator holds the session, which the message does not override; the
+// response's WillStart and WillNotStartReason say which. A caller that wants a
+// held session started uses SubmitSessionWithKey.
+func (c *Client) SubmitSessionQueued(id, message string, intent session.SubmitIntent, key string) (SessionSubmitResponse, error) {
+	return c.submitSession(id, message, intent, key, false)
+}
+
+func (c *Client) submitSession(id, message string, intent session.SubmitIntent, key string, resume bool) (SessionSubmitResponse, error) {
 	if err := c.requireCityScope(); err != nil {
 		return SessionSubmitResponse{}, err
 	}
-	accepted, err := c.postSubmitSession(id, message, intent, key)
+	accepted, err := c.postSubmitSession(id, message, intent, key, resume)
 	if err != nil {
 		return SessionSubmitResponse{}, err
 	}
@@ -1728,10 +1793,12 @@ func (c *Client) submitSession(id, message string, intent session.SubmitIntent, 
 		return SessionSubmitResponse{}, fmt.Errorf("decode submit result: %w", err)
 	}
 	out := SessionSubmitResponse{
-		Status: "accepted",
-		ID:     p.SessionID,
-		Queued: p.Queued,
-		Intent: session.SubmitIntent(p.Intent),
+		Status:             "accepted",
+		ID:                 p.SessionID,
+		Queued:             p.Queued,
+		Intent:             session.SubmitIntent(p.Intent),
+		WillStart:          p.WillStart,
+		WillNotStartReason: p.WillNotStartReason,
 	}
 	if accepted.Op != nil {
 		out.OpID = accepted.Op.Id
@@ -1740,12 +1807,14 @@ func (c *Client) submitSession(id, message string, intent session.SubmitIntent, 
 }
 
 // postSubmitSession posts one submit request and returns its 202 body; key,
-// when set, is the request's Idempotency-Key.
-func (c *Client) postSubmitSession(id, message string, intent session.SubmitIntent, key string) (*genclient.AsyncAcceptedBody, error) {
-	// `gc session submit` is an operator's own send, so it resumes a held
-	// session (CONTRACT v5.9 D8).
-	resume := true
-	body := genclient.SubmitSessionJSONRequestBody{Message: message, Resume: &resume}
+// when set, is the request's Idempotency-Key. resume is the request's
+// resume field: `gc session submit` is an operator's own send, so it resumes a
+// held session (CONTRACT v5.9 D8); a message sent on someone's behalf does not.
+func (c *Client) postSubmitSession(id, message string, intent session.SubmitIntent, key string, resume bool) (*genclient.AsyncAcceptedBody, error) {
+	body := genclient.SubmitSessionJSONRequestBody{Message: message}
+	if resume {
+		body.Resume = &resume
+	}
 	if intent != "" {
 		i := genclient.SubmitIntent(intent)
 		body.Intent = &i
@@ -2104,6 +2173,41 @@ func apiErrorFromResponse(status int, pd *genclient.ErrorModel) error {
 	if status >= 200 && status < 300 {
 		return nil
 	}
+	var detail string
+	if pd != nil && pd.Detail != nil {
+		detail = *pd.Detail
+	}
+	return &statusError{status: status, detail: detail, err: classifyAPIError(status, pd)}
+}
+
+// statusError carries the HTTP status and Problem Details detail of an error
+// response next to the error the client already classified for it. It changes
+// neither the message nor what errors.As finds below it; it only lets
+// ErrorStatus read the status back.
+type statusError struct {
+	status int
+	detail string
+	err    error
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
+
+// ErrorStatus reports the HTTP status and the Problem Details detail of an
+// error the server answered with (a 4xx or 5xx response). ok is false for an
+// error that is not a server answer: a transport failure, a client that could
+// not be built, or nil. The detail is the server's text, empty when the
+// response carried none; the title is not substituted for it.
+func ErrorStatus(err error) (status int, detail string, ok bool) {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return 0, "", false
+	}
+	return se.status, se.detail, true
+}
+
+// classifyAPIError maps a non-2xx response to the client's error types.
+func classifyAPIError(status int, pd *genclient.ErrorModel) error {
 	var detail, title string
 	if pd != nil {
 		if pd.Detail != nil {

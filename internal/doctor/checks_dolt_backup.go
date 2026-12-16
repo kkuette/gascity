@@ -45,6 +45,29 @@ type DoltBackupCheck struct {
 	cityPath    string
 	rig         config.Rig
 	doltDataDir string
+	// backupMode is the city's [dolt] backup owner; "" behaves as "managed".
+	backupMode string
+}
+
+// externalDoltBackupMessage is the single OK message every Dolt backup doctor
+// check returns when city.toml sets [dolt] backup = "external". It states
+// both what the setting means and what the check has to assume.
+const externalDoltBackupMessage = `Dolt backups are managed outside gc ([dolt] backup = "external"); this assumes a backup of the Dolt data exists outside gc`
+
+// externalDoltBackupResult builds the OK result all five backup checks return
+// in external mode: OK, no FixHint, no Details, no Payload.
+func externalDoltBackupResult(name string) *CheckResult {
+	return &CheckResult{Name: name, Status: StatusOK, Message: externalDoltBackupMessage}
+}
+
+// doltBackupModeForConfig returns the backup mode a ForConfig constructor
+// should carry: the configured [dolt] backup owner when config loaded
+// cleanly, otherwise "" (managed), matching today's behavior.
+func doltBackupModeForConfig(cfg *config.City, cfgErr error) string {
+	if cfg == nil || cfgErr != nil {
+		return ""
+	}
+	return cfg.Dolt.EffectiveBackup()
 }
 
 // NewDoltBackupCheck creates a per-rig dolt-backup registration check.
@@ -55,6 +78,13 @@ func NewDoltBackupCheck(cityPath string, rig config.Rig, doltDataDir string) *Do
 	return &DoltBackupCheck{cityPath: cityPath, rig: rig, doltDataDir: doltDataDir}
 }
 
+// SetBackupMode sets the city's [dolt] backup owner ("managed" or
+// "external"); "" behaves as "managed". With "external" Run returns the shared
+// OK message before reading local backup signals.
+func (c *DoltBackupCheck) SetBackupMode(mode string) {
+	c.backupMode = mode
+}
+
 // Name returns the check identifier ("rig:<name>:dolt-backup").
 func (c *DoltBackupCheck) Name() string {
 	return "rig:" + c.rig.Name + ":dolt-backup"
@@ -62,6 +92,9 @@ func (c *DoltBackupCheck) Name() string {
 
 // Run executes the check.
 func (c *DoltBackupCheck) Run(_ *CheckContext) *CheckResult {
+	if c.backupMode == config.DoltBackupExternal {
+		return externalDoltBackupResult(c.Name())
+	}
 	r := &CheckResult{Name: c.Name()}
 
 	rigPath := c.normalizedRigPath()

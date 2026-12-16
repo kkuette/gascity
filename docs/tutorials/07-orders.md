@@ -492,6 +492,27 @@ evaluates the order's trigger and can report the order as due, though gc never
 dispatches it. An inapplicable order is not a failure and is never counted as a
 stale order.
 
+An order can also require that gc manage the Dolt backup:
+
+```toml
+[order]
+exec = "$PACK_DIR/assets/scripts/mol-dog-backup.sh"
+trigger = "cooldown"
+interval = "6h"
+requires_backend = ["dolt"]
+requires_managed_dolt_backup = true
+```
+
+The value is a boolean; `false` or an omitted key places no backup condition on
+the order. When a city sets `[dolt] backup = "external"`, an order carrying
+`requires_managed_dolt_backup = true` is never dispatched. It is shown as
+`inapplicable (dolt backup external)` by `gc order list`, `gc order check` and
+`gc doctor`; `gc order check` reports it as never due, a webhook that targets
+it is rejected, and `gc order run` refuses it unless you pass `--force`. Like
+the backend case, such an order is neither a failure nor counted as stale. See
+[Clean Up bd Auto-Backups](/troubleshooting/bd-backup-cleanup) for the
+`[dolt] backup` key and what `external` assumes.
+
 ## Rig-scoped orders
 
 When a pack is applied to a rig, that pack's orders come along and run scoped to

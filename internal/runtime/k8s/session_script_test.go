@@ -387,14 +387,28 @@ func TestSessionScriptStartRecordsTheRemoteStage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n\n[[agent]]\nname = \"mayor\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, workDir string }{{"staged rig work dir", rigDir}, {"city root", cityDir}} {
+	// The supervisor's API address rides with the remote-stage pair: set in the
+	// first case's script environment, absent from the second's.
+	for _, tc := range []struct{ name, workDir, apiURL string }{
+		{"staged rig work dir", rigDir, "http://supervisor.test:8372"},
+		{"city root", cityDir, ""},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
+			processEnv := map[string]string{}
+			if tc.apiURL != "" {
+				processEnv["GC_K8S_API_URL"] = tc.apiURL
+			}
 			result := runSessionScriptStart(t, sessionScriptStartOptions{
+				ProcessEnv: processEnv,
 				PayloadEnv: map[string]string{"GC_CITY": cityDir, "GC_DIR": tc.workDir},
 				WorkDir:    tc.workDir,
 			})
 			if result.err != nil {
 				t.Fatalf("start: %v\n%s", result.err, result.output)
+			}
+			got, ok := result.manifestEnv["GC_REMOTE_STAGE_API_URL"]
+			if ok != (tc.apiURL != "") || got != tc.apiURL {
+				t.Errorf("pod env GC_REMOTE_STAGE_API_URL = %q (set: %v), want %q", got, ok, tc.apiURL)
 			}
 			if got := result.manifestEnv["GC_REMOTE_STAGE_CONTROLLER"]; got != cityDir {
 				t.Errorf("pod env GC_REMOTE_STAGE_CONTROLLER = %q, want %q", got, cityDir)

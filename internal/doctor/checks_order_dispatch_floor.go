@@ -16,6 +16,13 @@ const orderDispatchFloorName = "order-dispatch-floor"
 // never runs such an order there, so it does not occupy a dispatch slot.
 type OrderDispatchFloorInapplicableFunc func(order orders.Order) (backend string, inapplicable bool)
 
+// orderDoltBackupExternalInapplicable reports whether the order requires
+// gc-managed Dolt backups while the city declares them external, the second
+// inapplicability cause the dispatcher enforces.
+func orderDoltBackupExternalInapplicable(order orders.Order, cfg *config.City) bool {
+	return order.RequiresManagedDoltBackup && cfg != nil && cfg.Dolt.BackupsExternal()
+}
+
 // OrderDispatchFloorOption configures the dispatch-floor check.
 type OrderDispatchFloorOption func(*OrderDispatchFloorCheck)
 
@@ -111,6 +118,16 @@ func (c *OrderDispatchFloorCheck) Run(ctx *CheckContext) *CheckResult {
 			if _, ok := c.inapplicable(order); !ok {
 				applicable = append(applicable, order)
 			}
+		}
+		allOrders = applicable
+	}
+	if c.cfg.Dolt.BackupsExternal() {
+		applicable := allOrders[:0:0]
+		for _, order := range allOrders {
+			if orderDoltBackupExternalInapplicable(order, c.cfg) {
+				continue
+			}
+			applicable = append(applicable, order)
 		}
 		allOrders = applicable
 	}

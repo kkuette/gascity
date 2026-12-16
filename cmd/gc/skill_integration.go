@@ -19,20 +19,22 @@ const sharedSkillCatalogSnapshotEnvVar = "GC_SHARED_SKILL_CATALOG_SNAPSHOT"
 // materialization gates see it: what the runtime guarantees about the
 // controller's host, read from its registry registration.
 type materializationRuntime struct {
-	// name is the [session] provider selection. Only the legacy admission
+	// name is the effective session runtime selection, as provider
+	// construction resolves it. Only the legacy admission
 	// path reads it (legacyStage1RuntimeNames, legacyStage2RuntimeNames).
 	name string
 	// host is what the selected runtime guarantees about the host.
 	host runtime.HostCapabilities
 }
 
-// cityMaterializationRuntime returns the materialization view of cfg's
-// [session] provider.
+// cityMaterializationRuntime returns the materialization view of the runtime
+// the city's sessions run on: the effective selection (GC_SESSION first, then
+// [session] provider), the same name provider construction resolves.
 func cityMaterializationRuntime(cfg *config.City, cityPath string) materializationRuntime {
 	if cfg == nil {
-		return materializationRuntimeFor(nil, "", cityPath, "")
+		return materializationRuntimeFor(nil, "", cityPath, effectiveProviderName(""))
 	}
-	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, cfg.Session.Provider)
+	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, effectiveProviderName(cfg.Session.Provider))
 }
 
 // materializationRuntimeFor returns the materialization view of a session
@@ -44,12 +46,15 @@ func cityMaterializationRuntime(cfg *config.City, cityPath string) materializati
 // that (validatePackRuntimeRegistrations), and claiming nothing is the safe
 // reading meanwhile.
 func materializationRuntimeFor(cfg *config.City, cityName, cityPath, name string) materializationRuntime {
-	name = strings.TrimSpace(name)
 	reg, err := runtimeRegistryForCity(cfg)
 	if err != nil {
 		return materializationRuntime{name: name}
 	}
-	return materializationRuntime{name: name, host: reg.HostCapabilities(name, cityName, cityPath)}
+	var sc config.SessionConfig
+	if cfg != nil {
+		sc = cfg.Session
+	}
+	return materializationRuntime{name: name, host: reg.HostCapabilitiesForSession(name, sc, cityName, cityPath)}
 }
 
 // legacyStage1RuntimeNames and legacyStage2RuntimeNames are the selection
@@ -74,6 +79,11 @@ var (
 // (whose sessions may route to k8s at spawn time) and every other exec
 // runtime do not.
 //
+// This is the host-filesystem predicate: MCP stage 1 and link-mode skills
+// share it. Skills on a runtime that only shares the city volume are decided
+// by stage1SkillDelivery, which never admits MCP (the capability says nothing
+// about the files an MCP target names).
+//
 // Separate from isStage2EligibleSession, which also requires the runtime to
 // execute PreStart on the host.
 //
@@ -87,6 +97,52 @@ func canStage1Materialize(rt materializationRuntime, agent *config.Agent) bool {
 		return false
 	}
 	return rt.host.SharesHostFilesystem || legacyStage1RuntimeNames[rt.name]
+}
+
+// stage1SkillDelivery reports how stage 1 delivers skills to the agent's scope
+// root, and whether it does at all. A runtime that reads the controller's host
+// filesystem gets links into the pack cache (canStage1Materialize; a runtime
+// declaring both capabilities stays on links). A runtime that only shares the
+// city volume cannot follow those links, so it gets copies, and only for an
+// agent whose scope root lies inside the city directory: that is the part of
+// the controller's filesystem the pod sees. Anything else gets nothing.
+func stage1SkillDelivery(rt materializationRuntime, agent *config.Agent, cityPath string, rigs []config.Rig) (materialize.Delivery, bool) {
+	if agent == nil || agent.Session == "acp" {
+		return materialize.DeliverLink, false
+	}
+	if canStage1Materialize(rt, agent) {
+		return materialize.DeliverLink, true
+	}
+	if rt.host.SharesCityVolume && scopeRootOnCityVolume(resolveAgentScopeRoot(agent, cityPath, rigs), cityPath) {
+		return materialize.DeliverCopy, true
+	}
+	return materialize.DeliverLink, false
+}
+
+// scopeRootOnCityVolume reports whether scopeRoot lies inside the city
+// directory, by the lexical rule the pod uses to project controller paths
+// (internal/runtime/k8s remapRigRootToPod): both made absolute and cleaned, no
+// symlink resolution, because that is what the pod's mount sees.
+func scopeRootOnCityVolume(scopeRoot, cityPath string) bool {
+	if scopeRoot == "" || cityPath == "" {
+		return false
+	}
+	city, err := filepath.Abs(cityPath)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(scopeRoot) {
+		scopeRoot = filepath.Join(city, scopeRoot)
+	}
+	root, err := filepath.Abs(scopeRoot)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(city, root)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // isStage2EligibleSession reports whether stage-2 skill/MCP materialization
