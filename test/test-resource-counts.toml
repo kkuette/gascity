@@ -2415,6 +2415,11 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "internal/materialize/skills_exclude_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "internal/orders/runtime_helpers_test.go"
 resource = "fixed_sleep"
 calls = 2
@@ -2775,6 +2780,11 @@ calls = 1
 medium = 1
 
 [[count]]
+path = "internal/runtime/k8s/pod_cred_copy_test.go"
+resource = "subprocess"
+calls = 6
+
+[[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
 resource = "subprocess"
 calls = 1
@@ -2782,9 +2792,13 @@ medium = 1
 
 [[count]]
 path = "internal/runtime/k8s/pod_trust_test.go"
+resource = "fixed_sleep"
+calls = 2
+
+[[count]]
+path = "internal/runtime/k8s/pod_trust_test.go"
 resource = "subprocess"
 calls = 1
-medium = 1
 
 [[count]]
 path = "internal/runtime/k8s/probe_test.go"
