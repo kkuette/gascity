@@ -139,3 +139,26 @@ func TestSkillDanglingSinkCheckDeduplicatesSinks(t *testing.T) {
 		t.Fatalf("message = %q, want exactly one report", r.Message)
 	}
 }
+
+// A skill delivered by copy is a real directory: the check, which looks only
+// at symlinks, never flags it, while a dangling link next to it still is.
+func TestSkillDanglingSinkCheckIgnoresCopiedSkillDirectories(t *testing.T) {
+	t.Parallel()
+	sink := t.TempDir()
+	copied := filepath.Join(sink, "plan")
+	if err := os.MkdirAll(copied, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copied, "SKILL.md"), []byte("---\nname: plan\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := NewSkillDanglingSinkCheck([]string{sink}, nil, nil)
+	if r := c.Run(&CheckContext{}); r.Status != StatusOK {
+		t.Fatalf("copied skill directory flagged: status = %v (%s)", r.Status, r.Message)
+	}
+	mkDanglingLink(t, sink, "review", filepath.Join(t.TempDir(), "gone"))
+	r := c.Run(&CheckContext{})
+	if r.Status == StatusOK || strings.Contains(strings.Join(r.Details, "\n"), copied) {
+		t.Fatalf("status = %v, details = %v; want only the dangling link flagged", r.Status, r.Details)
+	}
+}

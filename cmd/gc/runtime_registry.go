@@ -89,7 +89,9 @@ func buildRuntimeRegistry() *registry.Registry {
 	// (RUNTIME-SEL-006) — the delivery-independence boundary (RUNTIME-PLAN-004).
 	must(r.Register("k8s", func(_ string, sc config.SessionConfig, cityName, _ string) (runtime.Provider, error) {
 		return k8sProviderFromSession(sc.K8s, cityName)
-	}))
+	}, registry.WithSessionHostCapabilities(func(_ string, sc config.SessionConfig, _, _ string) runtime.HostCapabilities {
+		return k8sHostCapabilities(sc)
+	})))
 	// herdr (https://herdr.dev): opt-in multiplexer backend. One shared herdr
 	// session-server per city; one workspace per rig/town, one tab per agent.
 	// tmux stays the default; select "herdr" per-agent/city to pilot it. See

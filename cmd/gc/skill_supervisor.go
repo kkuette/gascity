@@ -105,7 +105,8 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 	rt := cityMaterializationRuntime(cfg, cityPath)
 	for i := range cfg.Agents {
 		agent := &cfg.Agents[i]
-		if !canStage1Materialize(rt, agent) {
+		delivery, ok := stage1SkillDelivery(rt, agent, cityPath, cfg.Rigs)
+		if !ok {
 			continue
 		}
 		provider := effectiveAgentProviderFamily(agent, cfg.Workspace.Provider, cfg.Providers)
@@ -155,6 +156,7 @@ func stage1SkillRequests(cityPath string, cfg *config.City, stderr io.Writer) []
 				OwnedRoots:       owned,
 				LegacyNames:      materialize.LegacyStubNames(),
 				LegacyOwnedRoots: materialize.LegacyOwnedRootsFor(cityPath),
+				Delivery:         delivery,
 			},
 		})
 	}

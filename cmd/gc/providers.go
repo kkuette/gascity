@@ -68,12 +68,7 @@ func sessionProviderContextForCity(cfg *config.City, cityPath, providerOverride 
 	ctx.cityName = loadedCityName(cfg, cityPath)
 	ctx.agents = cfg.Agents
 	ctx.sessionTemplate = cfg.Workspace.SessionTemplate
-	if ctx.providerName == "" {
-		ctx.providerName = cfg.Session.Provider
-	}
-	if ctx.providerName == "" {
-		ctx.providerName = sessionProviderRuntimeDefault
-	}
+	ctx.providerName = resolveSessionRuntimeName(providerOverride, cfg.Session.Provider)
 	return ctx
 }
 
@@ -1444,6 +1439,21 @@ func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Prov
 // creating a cluster client.
 var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, volumeMounts []runtime.K8sVolumeMount, cityName string) (runtime.Provider, error) {
 	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, volumeMounts, sessionk8s.WithCityName(cityName))
+}
+
+// k8sHostCapabilities reports what a k8s session guarantees about the
+// controller's host, read from the session configuration alone (it never
+// reads the cluster). A pod reads the controller's city directory through a
+// shared volume when the mounts the provider would run with, the environment
+// override included, put a volume at /workspace. An unresolvable mount list
+// declares nothing: the provider fails to construct on it, so no pod runs.
+func k8sHostCapabilities(sc config.SessionConfig) runtime.HostCapabilities {
+	_, secretMounts := k8sSecretProjectionFromConfig(sc.K8s)
+	mounts, err := sessionk8s.ResolveVolumeMounts(k8sVolumeMountsFromConfig(sc.K8s), secretMounts)
+	if err != nil {
+		return runtime.HostCapabilities{}
+	}
+	return runtime.HostCapabilities{SharesCityVolume: sessionk8s.MountsCityVolume(mounts)}
 }
 
 func k8sVolumeMountsFromConfig(cfg config.K8sConfig) []runtime.K8sVolumeMount {
