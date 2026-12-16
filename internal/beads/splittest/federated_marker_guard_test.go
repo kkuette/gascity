@@ -79,7 +79,6 @@ var reviewedMarkers = map[string]reviewedMarker{
 	// (pre-cutover tracking history).
 	"cmd/gc/order_dispatch.go sweepStaleOrderTrackingWithOptionsLimitMode": {"relic", 1, "stale tracking sweep's list probe on a scope leg"},
 	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetention":           {"relic", 1, "retention prune's list probe on a scope leg"},
-	"cmd/gc/order_dispatch.go sweepClosedOrderTrackingRetentionBounded":    {"relic", 1, "bounded retention prune's list probe on a scope leg"},
 	"cmd/gc/order_dispatch.go countClosedOrderTrackingRetentionEligible":   {"relic", 1, "retention count's list probe on a scope leg"},
 }
 

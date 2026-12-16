@@ -257,6 +257,22 @@ func pruneClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 	return pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, nil, runs[0], budget)
 }
 
+// sweepClosedOrderTrackingRetentionBounded prunes store's expired closed
+// order-tracking beads through the controller pass engine, stopping once limit
+// deletions have occurred, with a nil error.
+func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	_, runs, err := countClosedOrderTrackingRetentionEligible([]beads.Store{store}, now, policy, onlyOrders)
+	if err != nil {
+		return 0, fmt.Errorf("listing closed order-tracking beads: %w", err)
+	}
+	del := func(ids []string) error { return deleteWorkflowBeadsBatchGuarded(store, ids) }
+	prune, err := pruneClosedOrderTrackingRetentionFrom(store, del, now, policy, onlyOrders, runs[0], orderTrackingRetentionBudget{limit: limit})
+	return prune.deleted, err
+}
+
 // retentionSweepAcross reads every store's history and prunes the stores from
 // it under budget; an unreadable store is reported and the others still pruned,
 // as the controller's pass does.
